@@ -1,0 +1,1129 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-95f650674d2c",
+ "source": {
+  "kind": "git",
+  "commit": "95f650674d2ceea1ba6440a9b0ae89ed3867fd7e",
+  "date": "2025-03-03T12:43:44-05:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix broken handling of domains in atthasmissing logic.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- ALTER TABLE ADD COLUMN DEFAULT test\n--\n\nSET search_path = fast_default;\n",
+   "CREATE SCHEMA fast_default;\n",
+   "CREATE TABLE m(id OID);\n",
+   "INSERT INTO m VALUES (NULL::OID);\n",
+   "\nCREATE FUNCTION set(tabname name) RETURNS VOID\nAS $$\nBEGIN\n  UPDATE m\n  SET id = (SELECT c.relfilenode\n            FROM pg_class AS c, pg_namespace AS s\n            WHERE c.relname = tabname\n                AND c.relnamespace = s.oid\n                AND s.nspname = 'fast_default');\nEND;\n$$ LANGUAGE 'plpgsql';\n",
+   "\nCREATE FUNCTION comp() RETURNS TEXT\nAS $$\nBEGIN\n  RETURN (SELECT CASE\n               WHEN m.id = c.relfilenode THEN 'Unchanged'\n               ELSE 'Rewritten'\n               END\n           FROM m, pg_class AS c, pg_namespace AS s\n           WHERE c.relname = 't'\n               AND c.relnamespace = s.oid\n               AND s.nspname = 'fast_default');\nEND;\n$$ LANGUAGE 'plpgsql';\n",
+   "\nCREATE FUNCTION log_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql as\n$func$\n\ndeclare\n   this_schema text;\nbegin\n    select into this_schema relnamespace::regnamespace::text\n    from pg_class\n    where oid = pg_event_trigger_table_rewrite_oid();\n    if this_schema = 'fast_default'\n    then\n        RAISE NOTICE 'rewriting table % for reason %',\n          pg_event_trigger_table_rewrite_oid()::regclass,\n          pg_event_trigger_table_rewrite_reason();\n    end if;\nend;\n$func$;\n",
+   "\nCREATE TABLE has_volatile AS\nSELECT * FROM generate_series(1,10) id;\n",
+   "\n\nCREATE EVENT TRIGGER has_volatile_rewrite\n                  ON table_rewrite\n   EXECUTE PROCEDURE log_rewrite();\n",
+   "\n-- only the last of these should trigger a rewrite\nALTER TABLE has_volatile ADD col1 int;\n",
+   "ALTER TABLE has_volatile ADD col2 int DEFAULT 1;\n",
+   "ALTER TABLE has_volatile ADD col3 timestamptz DEFAULT current_timestamp;\n",
+   "ALTER TABLE has_volatile ADD col4 int DEFAULT (random() * 10000)::int;\n",
+   "\n-- virtual generated columns don't need a rewrite\nALTER TABLE has_volatile ADD col5 int GENERATED ALWAYS AS (tableoid::int + col2) VIRTUAL;\n",
+   "ALTER TABLE has_volatile ALTER COLUMN col5 TYPE float8;\n",
+   "ALTER TABLE has_volatile ALTER COLUMN col5 TYPE numeric;\n",
+   "ALTER TABLE has_volatile ALTER COLUMN col5 TYPE numeric;\n",
+   "-- here, we do need a rewrite\nALTER TABLE has_volatile ALTER COLUMN col1 SET DATA TYPE float8,\n  ADD COLUMN col6 float8 GENERATED ALWAYS AS (col1 * 4) VIRTUAL;\n",
+   "-- stored generated columns need a rewrite\nALTER TABLE has_volatile ADD col7 int GENERATED ALWAYS AS (55) stored;\n",
+   "\n\n\n-- Test a large sample of different datatypes\nCREATE TABLE T(pk INT NOT NULL PRIMARY KEY, c_int INT DEFAULT 1);\n",
+   "\nSELECT set('t');\n",
+   "\nINSERT INTO T VALUES (1), (2);\n",
+   "\nALTER TABLE T ADD COLUMN c_bpchar BPCHAR(5) DEFAULT 'hello',\n              ALTER COLUMN c_int SET DEFAULT 2;\n",
+   "\nINSERT INTO T VALUES (3), (4);\n",
+   "\n\nALTER TABLE T ADD COLUMN c_text TEXT  DEFAULT 'world',\n              ALTER COLUMN c_bpchar SET DEFAULT 'dog';\n",
+   "\nINSERT INTO T VALUES (5), (6);\n",
+   "\nALTER TABLE T ADD COLUMN c_date DATE DEFAULT '2016-06-02',\n              ALTER COLUMN c_text SET DEFAULT 'cat';\n",
+   "\nINSERT INTO T VALUES (7), (8);\n",
+   "\nALTER TABLE T ADD COLUMN c_timestamp TIMESTAMP DEFAULT '2016-09-01 12:00:00',\n              ADD COLUMN c_timestamp_null TIMESTAMP,\n              ALTER COLUMN c_date SET DEFAULT '2010-01-01';\n",
+   "\nINSERT INTO T VALUES (9), (10);\n",
+   "\nALTER TABLE T ADD COLUMN c_array TEXT[]\n                  DEFAULT '{\"This\", \"is\", \"the\", \"real\", \"world\"}',\n              ALTER COLUMN c_timestamp SET DEFAULT '1970-12-31 11:12:13',\n              ALTER COLUMN c_timestamp_null SET DEFAULT '2016-09-29 12:00:00';\n",
+   "\nINSERT INTO T VALUES (11), (12);\n",
+   "\nALTER TABLE T ADD COLUMN c_small SMALLINT DEFAULT -5,\n              ADD COLUMN c_small_null SMALLINT,\n              ALTER COLUMN c_array\n                  SET DEFAULT '{\"This\", \"is\", \"no\", \"fantasy\"}';\n",
+   "\nINSERT INTO T VALUES (13), (14);\n",
+   "\nALTER TABLE T ADD COLUMN c_big BIGINT DEFAULT 180000000000018,\n              ALTER COLUMN c_small SET DEFAULT 9,\n              ALTER COLUMN c_small_null SET DEFAULT 13;\n",
+   "\nINSERT INTO T VALUES (15), (16);\n",
+   "\nALTER TABLE T ADD COLUMN c_num NUMERIC DEFAULT 1.00000000001,\n              ALTER COLUMN c_big SET DEFAULT -9999999999999999;\n",
+   "\nINSERT INTO T VALUES (17), (18);\n",
+   "\nALTER TABLE T ADD COLUMN c_time TIME DEFAULT '12:00:00',\n              ALTER COLUMN c_num SET DEFAULT 2.000000000000002;\n",
+   "\nINSERT INTO T VALUES (19), (20);\n",
+   "\nALTER TABLE T ADD COLUMN c_interval INTERVAL DEFAULT '1 day',\n              ALTER COLUMN c_time SET DEFAULT '23:59:59';\n",
+   "\nINSERT INTO T VALUES (21), (22);\n",
+   "\nALTER TABLE T ADD COLUMN c_hugetext TEXT DEFAULT repeat('abcdefg',1000),\n              ALTER COLUMN c_interval SET DEFAULT '3 hours';\n",
+   "\nINSERT INTO T VALUES (23), (24);\n",
+   "\nALTER TABLE T ALTER COLUMN c_interval DROP DEFAULT,\n              ALTER COLUMN c_hugetext SET DEFAULT repeat('poiuyt', 1000);\n",
+   "\nINSERT INTO T VALUES (25), (26);\n",
+   "\nALTER TABLE T ALTER COLUMN c_bpchar    DROP DEFAULT,\n              ALTER COLUMN c_date      DROP DEFAULT,\n              ALTER COLUMN c_text      DROP DEFAULT,\n              ALTER COLUMN c_timestamp DROP DEFAULT,\n              ALTER COLUMN c_array     DROP DEFAULT,\n              ALTER COLUMN c_small     DROP DEFAULT,\n              ALTER COLUMN c_big       DROP DEFAULT,\n              ALTER COLUMN c_num       DROP DEFAULT,\n              ALTER COLUMN c_time      DROP DEFAULT,\n              ALTER COLUMN c_hugetext  DROP DEFAULT;\n",
+   "\nINSERT INTO T VALUES (27), (28);\n",
+   "\nSELECT pk, c_int, c_bpchar, c_text, c_date, c_timestamp,\n       c_timestamp_null, c_array, c_small, c_small_null,\n       c_big, c_num, c_time, c_interval,\n       c_hugetext = repeat('abcdefg',1000) as c_hugetext_origdef,\n       c_hugetext = repeat('poiuyt', 1000) as c_hugetext_newdef\nFROM T ORDER BY pk;\n",
+   "\nSELECT comp();\n",
+   "\nDROP TABLE T;\n",
+   "\n-- Test expressions in the defaults\nCREATE OR REPLACE FUNCTION foo(a INT) RETURNS TEXT AS $$\nDECLARE res TEXT := '';\n        i INT;\nBEGIN\n  i := 0;\n  WHILE (i < a) LOOP\n    res := res || chr(ascii('a') + i);\n    i := i + 1;\n  END LOOP;\n  RETURN res;\nEND; $$ LANGUAGE PLPGSQL STABLE;\n",
+   "\nCREATE TABLE T(pk INT NOT NULL PRIMARY KEY, c_int INT DEFAULT LENGTH(foo(6)));\n",
+   "\nSELECT set('t');\n",
+   "\nINSERT INTO T VALUES (1), (2);\n",
+   "\nALTER TABLE T ADD COLUMN c_bpchar BPCHAR(5) DEFAULT foo(4),\n              ALTER COLUMN c_int SET DEFAULT LENGTH(foo(8));\n",
+   "\nINSERT INTO T VALUES (3), (4);\n",
+   "\nALTER TABLE T ADD COLUMN c_text TEXT  DEFAULT foo(6),\n              ALTER COLUMN c_bpchar SET DEFAULT foo(3);\n",
+   "\nINSERT INTO T VALUES (5), (6);\n",
+   "\nALTER TABLE T ADD COLUMN c_date DATE\n                  DEFAULT '2016-06-02'::DATE  + LENGTH(foo(10)),\n              ALTER COLUMN c_text SET DEFAULT foo(12);\n",
+   "\nINSERT INTO T VALUES (7), (8);\n",
+   "\nALTER TABLE T ADD COLUMN c_timestamp TIMESTAMP\n                  DEFAULT '2016-09-01'::DATE + LENGTH(foo(10)),\n              ALTER COLUMN c_date\n                  SET DEFAULT '2010-01-01'::DATE - LENGTH(foo(4));\n",
+   "\nINSERT INTO T VALUES (9), (10);\n",
+   "\nALTER TABLE T ADD COLUMN c_array TEXT[]\n                  DEFAULT ('{\"This\", \"is\", \"' || foo(4) ||\n                           '\",\"the\", \"real\", \"world\"}')::TEXT[],\n              ALTER COLUMN c_timestamp\n                  SET DEFAULT '1970-12-31'::DATE + LENGTH(foo(30));\n",
+   "\nINSERT INTO T VALUES (11), (12);\n",
+   "\nALTER TABLE T ALTER COLUMN c_int DROP DEFAULT,\n              ALTER COLUMN c_array\n                  SET DEFAULT ('{\"This\", \"is\", \"' || foo(1) ||\n                               '\", \"fantasy\"}')::text[];\n",
+   "\nINSERT INTO T VALUES (13), (14);\n",
+   "\nALTER TABLE T ALTER COLUMN c_bpchar    DROP DEFAULT,\n              ALTER COLUMN c_date      DROP DEFAULT,\n              ALTER COLUMN c_text      DROP DEFAULT,\n              ALTER COLUMN c_timestamp DROP DEFAULT,\n              ALTER COLUMN c_array     DROP DEFAULT;\n",
+   "\nINSERT INTO T VALUES (15), (16);\n",
+   "\nSELECT * FROM T;\n",
+   "\nSELECT comp();\n",
+   "\nDROP TABLE T;\n",
+   "\n-- Test domains with default value for table rewrite.\nCREATE DOMAIN domain1 AS int DEFAULT 11;  -- constant\n",
+   "CREATE DOMAIN domain2 AS int DEFAULT random(min=>10, max=>100);  -- volatile\n",
+   "CREATE DOMAIN domain3 AS text DEFAULT foo(4);  -- stable\n",
+   "CREATE DOMAIN domain4 AS text[]\n  DEFAULT ('{\"This\", \"is\", \"' || foo(4) || '\",\"the\", \"real\", \"world\"}')::TEXT[];\n",
+   "\nCREATE TABLE t2 (a domain1);\n",
+   "INSERT INTO t2 VALUES (1),(2);\n",
+   "\n-- no table rewrite\nALTER TABLE t2 ADD COLUMN b domain1 default 3;\n",
+   "\nSELECT attnum, attname, atthasmissing, atthasdef, attmissingval\nFROM pg_attribute\nWHERE attnum > 0 AND attrelid = 't2'::regclass\nORDER BY attnum;\n",
+   "\n-- table rewrite should happen\nALTER TABLE t2 ADD COLUMN c domain3 default left(random()::text,3);\n",
+   "\n-- no table rewrite\nALTER TABLE t2 ADD COLUMN d domain4;\n",
+   "\nSELECT attnum, attname, atthasmissing, atthasdef, attmissingval\nFROM pg_attribute\nWHERE attnum > 0 AND attrelid = 't2'::regclass\nORDER BY attnum;\n",
+   "\n-- table rewrite should happen\nALTER TABLE t2 ADD COLUMN e domain2;\n",
+   "\nSELECT attnum, attname, atthasmissing, atthasdef, attmissingval\nFROM pg_attribute\nWHERE attnum > 0 AND attrelid = 't2'::regclass\nORDER BY attnum;\n",
+   "\nSELECT a, b, length(c) = 3 as c_ok, d, e >= 10 as e_ok FROM t2;\n",
+   "\nDROP TABLE t2;\n",
+   "DROP DOMAIN domain1;\n",
+   "DROP DOMAIN domain2;\n",
+   "DROP DOMAIN domain3;\n",
+   "DROP DOMAIN domain4;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "fast_default"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- ALTER TABLE ADD COLUMN DEFAULT test\n--\nSET search_path = fast_default;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE SCHEMA fast_default;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE m(id OID);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "INSERT INTO m VALUES (NULL::OID);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE FUNCTION set(tabname name) RETURNS VOID\nAS $$\nBEGIN\n  UPDATE m\n  SET id = (SELECT c.relfilenode\n            FROM pg_class AS c, pg_namespace AS s\n            WHERE c.relname = tabname\n                AND c.relnamespace = s.oid\n                AND s.nspname = 'fast_default');\nEND;\n$$ LANGUAGE 'plpgsql';\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE FUNCTION comp() RETURNS TEXT\nAS $$\nBEGIN\n  RETURN (SELECT CASE\n               WHEN m.id = c.relfilenode THEN 'Unchanged'\n               ELSE 'Rewritten'\n               END\n           FROM m, pg_class AS c, pg_namespace AS s\n           WHERE c.relname = 't'\n               AND c.relnamespace = s.oid\n               AND s.nspname = 'fast_default');\nEND;\n$$ LANGUAGE 'plpgsql';\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE FUNCTION log_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql as\n$func$\n\ndeclare\n   this_schema text;\nbegin\n    select into this_schema relnamespace::regnamespace::text\n    from pg_class\n    where oid = pg_event_trigger_table_rewrite_oid();\n    if this_schema = 'fast_default'\n    then\n        RAISE NOTICE 'rewriting table % for reason %',\n          pg_event_trigger_table_rewrite_oid()::regclass,\n          pg_event_trigger_table_rewrite_reason();\n    end if;\nend;\n$func$;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE TABLE has_volatile AS\nSELECT * FROM generate_series(1,10) id;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE EVENT TRIGGER has_volatile_rewrite\n                  ON table_rewrite\n   EXECUTE PROCEDURE log_rewrite();\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- only the last of these should trigger a rewrite\nALTER TABLE has_volatile ADD col1 int;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "ALTER TABLE has_volatile ADD col2 int DEFAULT 1;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "ALTER TABLE has_volatile ADD col3 timestamptz DEFAULT current_timestamp;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "ALTER TABLE has_volatile ADD col4 int DEFAULT (random() * 10000)::int;\nNOTICE:  rewriting table has_volatile for reason 2\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- virtual generated columns don't need a rewrite\nALTER TABLE has_volatile ADD col5 int GENERATED ALWAYS AS (tableoid::int + col2) VIRTUAL;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "ALTER TABLE has_volatile ALTER COLUMN col5 TYPE float8;\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "ALTER TABLE has_volatile ALTER COLUMN col5 TYPE numeric;\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "ALTER TABLE has_volatile ALTER COLUMN col5 TYPE numeric;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- here, we do need a rewrite\nALTER TABLE has_volatile ALTER COLUMN col1 SET DATA TYPE float8,\n  ADD COLUMN col6 float8 GENERATED ALWAYS AS (col1 * 4) VIRTUAL;\nNOTICE:  rewriting table has_volatile for reason 4\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- stored generated columns need a rewrite\nALTER TABLE has_volatile ADD col7 int GENERATED ALWAYS AS (55) stored;\nNOTICE:  rewriting table has_volatile for reason 2\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- Test a large sample of different datatypes\nCREATE TABLE T(pk INT NOT NULL PRIMARY KEY, c_int INT DEFAULT 1);\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT set('t');\n set \n-----\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "INSERT INTO T VALUES (1), (2);\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "ALTER TABLE T ADD COLUMN c_bpchar BPCHAR(5) DEFAULT 'hello',\n              ALTER COLUMN c_int SET DEFAULT 2;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "INSERT INTO T VALUES (3), (4);\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "ALTER TABLE T ADD COLUMN c_text TEXT  DEFAULT 'world',\n              ALTER COLUMN c_bpchar SET DEFAULT 'dog';\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "INSERT INTO T VALUES (5), (6);\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "ALTER TABLE T ADD COLUMN c_date DATE DEFAULT '2016-06-02',\n              ALTER COLUMN c_text SET DEFAULT 'cat';\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "INSERT INTO T VALUES (7), (8);\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "ALTER TABLE T ADD COLUMN c_timestamp TIMESTAMP DEFAULT '2016-09-01 12:00:00',\n              ADD COLUMN c_timestamp_null TIMESTAMP,\n              ALTER COLUMN c_date SET DEFAULT '2010-01-01';\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "INSERT INTO T VALUES (9), (10);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "ALTER TABLE T ADD COLUMN c_array TEXT[]\n                  DEFAULT '{\"This\", \"is\", \"the\", \"real\", \"world\"}',\n              ALTER COLUMN c_timestamp SET DEFAULT '1970-12-31 11:12:13',\n              ALTER COLUMN c_timestamp_null SET DEFAULT '2016-09-29 12:00:00';\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "INSERT INTO T VALUES (11), (12);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "ALTER TABLE T ADD COLUMN c_small SMALLINT DEFAULT -5,\n              ADD COLUMN c_small_null SMALLINT,\n              ALTER COLUMN c_array\n                  SET DEFAULT '{\"This\", \"is\", \"no\", \"fantasy\"}';\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO T VALUES (13), (14);\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "ALTER TABLE T ADD COLUMN c_big BIGINT DEFAULT 180000000000018,\n              ALTER COLUMN c_small SET DEFAULT 9,\n              ALTER COLUMN c_small_null SET DEFAULT 13;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "INSERT INTO T VALUES (15), (16);\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "ALTER TABLE T ADD COLUMN c_num NUMERIC DEFAULT 1.00000000001,\n              ALTER COLUMN c_big SET DEFAULT -9999999999999999;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "INSERT INTO T VALUES (17), (18);\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "ALTER TABLE T ADD COLUMN c_time TIME DEFAULT '12:00:00',\n              ALTER COLUMN c_num SET DEFAULT 2.000000000000002;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "INSERT INTO T VALUES (19), (20);\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "ALTER TABLE T ADD COLUMN c_interval INTERVAL DEFAULT '1 day',\n              ALTER COLUMN c_time SET DEFAULT '23:59:59';\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "INSERT INTO T VALUES (21), (22);\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "ALTER TABLE T ADD COLUMN c_hugetext TEXT DEFAULT repeat('abcdefg',1000),\n              ALTER COLUMN c_interval SET DEFAULT '3 hours';\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "INSERT INTO T VALUES (23), (24);\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "ALTER TABLE T ALTER COLUMN c_interval DROP DEFAULT,\n              ALTER COLUMN c_hugetext SET DEFAULT repeat('poiuyt', 1000);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "INSERT INTO T VALUES (25), (26);\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "ALTER TABLE T ALTER COLUMN c_bpchar    DROP DEFAULT,\n              ALTER COLUMN c_date      DROP DEFAULT,\n              ALTER COLUMN c_text      DROP DEFAULT,\n              ALTER COLUMN c_timestamp DROP DEFAULT,\n              ALTER COLUMN c_array     DROP DEFAULT,\n              ALTER COLUMN c_small     DROP DEFAULT,\n              ALTER COLUMN c_big       DROP DEFAULT,\n              ALTER COLUMN c_num       DROP DEFAULT,\n              ALTER COLUMN c_time      DROP DEFAULT,\n              ALTER COLUMN c_hugetext  DROP DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "INSERT INTO T VALUES (27), (28);\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SELECT pk, c_int, c_bpchar, c_text, c_date, c_timestamp,\n       c_timestamp_null, c_array, c_small, c_small_null,\n       c_big, c_num, c_time, c_interval,\n       c_hugetext = repeat('abcdefg',1000) as c_hugetext_origdef,\n       c_hugetext = repeat('poiuyt', 1000) as c_hugetext_newdef\nFROM T ORDER BY pk;\n pk | c_int | c_bpchar | c_text |   c_date   |       c_timestamp        |     c_timestamp_null     |         c_array          | c_small | c_small_null |       c_big       |       c_num       |  c_time  | c_interval | c_hugetext_origdef | c_hugetext_newdef \n----+-------+----------+--------+------------+--------------------------+--------------------------+--------------------------+---------+--------------+-------------------+-------------------+----------+------------+--------------------+-------------------\n  1 |     1 | hello    | world  | 06-02-2016 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n  2 |     1 | hello    | world  | 06-02-2016 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n  3 |     2 | hello    | world  | 06-02-2016 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n  4 |     2 | hello    | world  | 06-02-2016 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n  5 |     2 | dog      | world  | 06-02-2016 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n  6 |     2 | dog      | world  | 06-02-2016 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n  7 |     2 | dog      | cat    | 06-02-2016 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n  8 |     2 | dog      | cat    | 06-02-2016 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n  9 |     2 | dog      | cat    | 01-01-2010 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 10 |     2 | dog      | cat    | 01-01-2010 | Thu Sep 01 12:00:00 2016 |                          | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 11 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 12 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,the,real,world} |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 13 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 14 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |      -5 |              |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 15 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 16 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 |   180000000000018 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 17 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 18 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 |     1.00000000001 | 12:00:00 | @ 1 day    | t                  | f\n 19 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 | 2.000000000000002 | 12:00:00 | @ 1 day    | t                  | f\n 20 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 | 2.000000000000002 | 12:00:00 | @ 1 day    | t                  | f\n 21 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 | 2.000000000000002 | 23:59:59 | @ 1 day    | t                  | f\n 22 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 | 2.000000000000002 | 23:59:59 | @ 1 day    | t                  | f\n 23 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 | 2.000000000000002 | 23:59:59 | @ 3 hours  | t                  | f\n 24 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 | 2.000000000000002 | 23:59:59 | @ 3 hours  | t                  | f\n 25 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 | 2.000000000000002 | 23:59:59 |            | f                  | t\n 26 |     2 | dog      | cat    | 01-01-2010 | Thu Dec 31 11:12:13 1970 | Thu Sep 29 12:00:00 2016 | {This,is,no,fantasy}     |       9 |           13 | -9999999999999999 | 2.000000000000002 | 23:59:59 |            | f                  | t\n 27 |     2 |          |        |            |                          | Thu Sep 29 12:00:00 2016 |                          |         |           13 |                   |                   |          |            |                    | \n 28 |     2 |          |        |            |                          | Thu Sep 29 12:00:00 2016 |                          |         |           13 |                   |                   |          |            |                    | \n(28 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "SELECT comp();\n   comp    \n-----------\n Unchanged\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "DROP TABLE T;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "-- Test expressions in the defaults\nCREATE OR REPLACE FUNCTION foo(a INT) RETURNS TEXT AS $$\nDECLARE res TEXT := '';\n        i INT;\nBEGIN\n  i := 0;\n  WHILE (i < a) LOOP\n    res := res || chr(ascii('a') + i);\n    i := i + 1;\n  END LOOP;\n  RETURN res;\nEND; $$ LANGUAGE PLPGSQL STABLE;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "CREATE TABLE T(pk INT NOT NULL PRIMARY KEY, c_int INT DEFAULT LENGTH(foo(6)));\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT set('t');\n set \n-----\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "INSERT INTO T VALUES (1), (2);\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "ALTER TABLE T ADD COLUMN c_bpchar BPCHAR(5) DEFAULT foo(4),\n              ALTER COLUMN c_int SET DEFAULT LENGTH(foo(8));\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "INSERT INTO T VALUES (3), (4);\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "ALTER TABLE T ADD COLUMN c_text TEXT  DEFAULT foo(6),\n              ALTER COLUMN c_bpchar SET DEFAULT foo(3);\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "INSERT INTO T VALUES (5), (6);\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "ALTER TABLE T ADD COLUMN c_date DATE\n                  DEFAULT '2016-06-02'::DATE  + LENGTH(foo(10)),\n              ALTER COLUMN c_text SET DEFAULT foo(12);\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "INSERT INTO T VALUES (7), (8);\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "ALTER TABLE T ADD COLUMN c_timestamp TIMESTAMP\n                  DEFAULT '2016-09-01'::DATE + LENGTH(foo(10)),\n              ALTER COLUMN c_date\n                  SET DEFAULT '2010-01-01'::DATE - LENGTH(foo(4));\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "INSERT INTO T VALUES (9), (10);\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "ALTER TABLE T ADD COLUMN c_array TEXT[]\n                  DEFAULT ('{\"This\", \"is\", \"' || foo(4) ||\n                           '\",\"the\", \"real\", \"world\"}')::TEXT[],\n              ALTER COLUMN c_timestamp\n                  SET DEFAULT '1970-12-31'::DATE + LENGTH(foo(30));\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "INSERT INTO T VALUES (11), (12);\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "ALTER TABLE T ALTER COLUMN c_int DROP DEFAULT,\n              ALTER COLUMN c_array\n                  SET DEFAULT ('{\"This\", \"is\", \"' || foo(1) ||\n                               '\", \"fantasy\"}')::text[];\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "INSERT INTO T VALUES (13), (14);\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "ALTER TABLE T ALTER COLUMN c_bpchar    DROP DEFAULT,\n              ALTER COLUMN c_date      DROP DEFAULT,\n              ALTER COLUMN c_text      DROP DEFAULT,\n              ALTER COLUMN c_timestamp DROP DEFAULT,\n              ALTER COLUMN c_array     DROP DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "INSERT INTO T VALUES (15), (16);\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "SELECT * FROM T;\n pk | c_int | c_bpchar |    c_text    |   c_date   |       c_timestamp        |            c_array            \n----+-------+----------+--------------+------------+--------------------------+-------------------------------\n  1 |     6 | abcd     | abcdef       | 06-12-2016 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n  2 |     6 | abcd     | abcdef       | 06-12-2016 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n  3 |     8 | abcd     | abcdef       | 06-12-2016 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n  4 |     8 | abcd     | abcdef       | 06-12-2016 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n  5 |     8 | abc      | abcdef       | 06-12-2016 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n  6 |     8 | abc      | abcdef       | 06-12-2016 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n  7 |     8 | abc      | abcdefghijkl | 06-12-2016 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n  8 |     8 | abc      | abcdefghijkl | 06-12-2016 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n  9 |     8 | abc      | abcdefghijkl | 12-28-2009 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n 10 |     8 | abc      | abcdefghijkl | 12-28-2009 | Sun Sep 11 00:00:00 2016 | {This,is,abcd,the,real,world}\n 11 |     8 | abc      | abcdefghijkl | 12-28-2009 | Sat Jan 30 00:00:00 1971 | {This,is,abcd,the,real,world}\n 12 |     8 | abc      | abcdefghijkl | 12-28-2009 | Sat Jan 30 00:00:00 1971 | {This,is,abcd,the,real,world}\n 13 |       | abc      | abcdefghijkl | 12-28-2009 | Sat Jan 30 00:00:00 1971 | {This,is,a,fantasy}\n 14 |       | abc      | abcdefghijkl | 12-28-2009 | Sat Jan 30 00:00:00 1971 | {This,is,a,fantasy}\n 15 |       |          |              |            |                          | \n 16 |       |          |              |            |                          | \n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "SELECT comp();\n   comp    \n-----------\n Unchanged\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "DROP TABLE T;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "-- Test domains with default value for table rewrite.\nCREATE DOMAIN domain1 AS int DEFAULT 11;  -- constant\n",
+    "judged": true
+   },
+   {
+    "step": 73,
+    "expected": "CREATE DOMAIN domain2 AS int DEFAULT random(min=>10, max=>100);  -- volatile\n",
+    "judged": true
+   },
+   {
+    "step": 74,
+    "expected": "CREATE DOMAIN domain3 AS text DEFAULT foo(4);  -- stable\n",
+    "judged": true
+   },
+   {
+    "step": 75,
+    "expected": "CREATE DOMAIN domain4 AS text[]\n  DEFAULT ('{\"This\", \"is\", \"' || foo(4) || '\",\"the\", \"real\", \"world\"}')::TEXT[];\n",
+    "judged": true
+   },
+   {
+    "step": 76,
+    "expected": "CREATE TABLE t2 (a domain1);\n",
+    "judged": true
+   },
+   {
+    "step": 77,
+    "expected": "INSERT INTO t2 VALUES (1),(2);\n",
+    "judged": true
+   },
+   {
+    "step": 78,
+    "expected": "-- no table rewrite\nALTER TABLE t2 ADD COLUMN b domain1 default 3;\n",
+    "judged": true
+   },
+   {
+    "step": 79,
+    "expected": "SELECT attnum, attname, atthasmissing, atthasdef, attmissingval\nFROM pg_attribute\nWHERE attnum > 0 AND attrelid = 't2'::regclass\nORDER BY attnum;\n attnum | attname | atthasmissing | atthasdef | attmissingval \n--------+---------+---------------+-----------+---------------\n      1 | a       | f             | f         | \n      2 | b       | t             | t         | {3}\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 80,
+    "expected": "-- table rewrite should happen\nALTER TABLE t2 ADD COLUMN c domain3 default left(random()::text,3);\nNOTICE:  rewriting table t2 for reason 2\n",
+    "judged": true
+   },
+   {
+    "step": 81,
+    "expected": "-- no table rewrite\nALTER TABLE t2 ADD COLUMN d domain4;\n",
+    "judged": true
+   },
+   {
+    "step": 82,
+    "expected": "SELECT attnum, attname, atthasmissing, atthasdef, attmissingval\nFROM pg_attribute\nWHERE attnum > 0 AND attrelid = 't2'::regclass\nORDER BY attnum;\n attnum | attname | atthasmissing | atthasdef |           attmissingval           \n--------+---------+---------------+-----------+-----------------------------------\n      1 | a       | f             | f         | \n      2 | b       | f             | t         | \n      3 | c       | f             | t         | \n      4 | d       | t             | f         | {\"{This,is,abcd,the,real,world}\"}\n(4 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 83,
+    "expected": "-- table rewrite should happen\nALTER TABLE t2 ADD COLUMN e domain2;\nNOTICE:  rewriting table t2 for reason 2\n",
+    "judged": true
+   },
+   {
+    "step": 84,
+    "expected": "SELECT attnum, attname, atthasmissing, atthasdef, attmissingval\nFROM pg_attribute\nWHERE attnum > 0 AND attrelid = 't2'::regclass\nORDER BY attnum;\n attnum | attname | atthasmissing | atthasdef | attmissingval \n--------+---------+---------------+-----------+---------------\n      1 | a       | f             | f         | \n      2 | b       | f             | t         | \n      3 | c       | f             | t         | \n      4 | d       | f             | f         | \n      5 | e       | f             | f         | \n(5 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 85,
+    "expected": "SELECT a, b, length(c) = 3 as c_ok, d, e >= 10 as e_ok FROM t2;\n a | b | c_ok |               d               | e_ok \n---+---+------+-------------------------------+------\n 1 | 3 | t    | {This,is,abcd,the,real,world} | t\n 2 | 3 | t    | {This,is,abcd,the,real,world} | t\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 86,
+    "expected": "DROP TABLE t2;\n",
+    "judged": true
+   },
+   {
+    "step": 87,
+    "expected": "DROP DOMAIN domain1;\n",
+    "judged": true
+   },
+   {
+    "step": 88,
+    "expected": "DROP DOMAIN domain2;\n",
+    "judged": true
+   },
+   {
+    "step": 89,
+    "expected": "DROP DOMAIN domain3;\n",
+    "judged": true
+   },
+   {
+    "step": 90,
+    "expected": "DROP DOMAIN domain4;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "95f650674d2ceea1ba6440a9b0ae89ed3867fd7e",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- ALTER TABLE ADD COLUMN DEFAULT test\n--\n\nSET search_path = fast_default;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "CREATE SCHEMA fast_default;\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE TABLE m(id OID);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "INSERT INTO m VALUES (NULL::OID);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nCREATE FUNCTION set(tabname name) RETURNS VOID\nAS $$\nBEGIN\n  UPDATE m\n  SET id = (SELECT c.relfilenode\n            FROM pg_class AS c, pg_namespace AS s\n            WHERE c.relname = tabname\n                AND c.relnamespace = s.oid\n                AND s.nspname = 'fast_default');\nEND;\n$$ LANGUAGE 'plpgsql';\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nCREATE FUNCTION comp() RETURNS TEXT\nAS $$\nBEGIN\n  RETURN (SELECT CASE\n               WHEN m.id = c.relfilenode THEN 'Unchanged'\n               ELSE 'Rewritten'\n               END\n           FROM m, pg_class AS c, pg_namespace AS s\n           WHERE c.relname = 't'\n               AND c.relnamespace = s.oid\n               AND s.nspname = 'fast_default');\nEND;\n$$ LANGUAGE 'plpgsql';\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nCREATE FUNCTION log_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql as\n$func$\n\ndeclare\n   this_schema text;\nbegin\n    select into this_schema relnamespace::regnamespace::text\n    from pg_class\n    where oid = pg_event_trigger_table_rewrite_oid();\n    if this_schema = 'fast_default'\n    then\n        RAISE NOTICE 'rewriting table % for reason %',\n          pg_event_trigger_table_rewrite_oid()::regclass,\n          pg_event_trigger_table_rewrite_reason();\n    end if;\nend;\n$func$;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nCREATE TABLE has_volatile AS\nSELECT * FROM generate_series(1,10) id;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n\nCREATE EVENT TRIGGER has_volatile_rewrite\n                  ON table_rewrite\n   EXECUTE PROCEDURE log_rewrite();\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- only the last of these should trigger a rewrite\nALTER TABLE has_volatile ADD col1 int;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "ALTER TABLE has_volatile ADD col2 int DEFAULT 1;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "ALTER TABLE has_volatile ADD col3 timestamptz DEFAULT current_timestamp;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "ALTER TABLE has_volatile ADD col4 int DEFAULT (random() * 10000)::int;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- virtual generated columns don't need a rewrite\nALTER TABLE has_volatile ADD col5 int GENERATED ALWAYS AS (tableoid::int + col2) VIRTUAL;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "ALTER TABLE has_volatile ALTER COLUMN col5 TYPE float8;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "ALTER TABLE has_volatile ALTER COLUMN col5 TYPE numeric;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "ALTER TABLE has_volatile ALTER COLUMN col5 TYPE numeric;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "-- here, we do need a rewrite\nALTER TABLE has_volatile ALTER COLUMN col1 SET DATA TYPE float8,\n  ADD COLUMN col6 float8 GENERATED ALWAYS AS (col1 * 4) VIRTUAL;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "-- stored generated columns need a rewrite\nALTER TABLE has_volatile ADD col7 int GENERATED ALWAYS AS (55) stored;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n\n\n-- Test a large sample of different datatypes\nCREATE TABLE T(pk INT NOT NULL PRIMARY KEY, c_int INT DEFAULT 1);\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nSELECT set('t');\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\nINSERT INTO T VALUES (1), (2);\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nALTER TABLE T ADD COLUMN c_bpchar BPCHAR(5) DEFAULT 'hello',\n              ALTER COLUMN c_int SET DEFAULT 2;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nINSERT INTO T VALUES (3), (4);\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n\nALTER TABLE T ADD COLUMN c_text TEXT  DEFAULT 'world',\n              ALTER COLUMN c_bpchar SET DEFAULT 'dog';\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nINSERT INTO T VALUES (5), (6);\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nALTER TABLE T ADD COLUMN c_date DATE DEFAULT '2016-06-02',\n              ALTER COLUMN c_text SET DEFAULT 'cat';\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nINSERT INTO T VALUES (7), (8);\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nALTER TABLE T ADD COLUMN c_timestamp TIMESTAMP DEFAULT '2016-09-01 12:00:00',\n              ADD COLUMN c_timestamp_null TIMESTAMP,\n              ALTER COLUMN c_date SET DEFAULT '2010-01-01';\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nINSERT INTO T VALUES (9), (10);\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nALTER TABLE T ADD COLUMN c_array TEXT[]\n                  DEFAULT '{\"This\", \"is\", \"the\", \"real\", \"world\"}',\n              ALTER COLUMN c_timestamp SET DEFAULT '1970-12-31 11:12:13',\n              ALTER COLUMN c_timestamp_null SET DEFAULT '2016-09-29 12:00:00';\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nINSERT INTO T VALUES (11), (12);\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nALTER TABLE T ADD COLUMN c_small SMALLINT DEFAULT -5,\n              ADD COLUMN c_small_null SMALLINT,\n              ALTER COLUMN c_array\n                  SET DEFAULT '{\"This\", \"is\", \"no\", \"fantasy\"}';\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nINSERT INTO T VALUES (13), (14);\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nALTER TABLE T ADD COLUMN c_big BIGINT DEFAULT 180000000000018,\n              ALTER COLUMN c_small SET DEFAULT 9,\n              ALTER COLUMN c_small_null SET DEFAULT 13;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nINSERT INTO T VALUES (15), (16);\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nALTER TABLE T ADD COLUMN c_num NUMERIC DEFAULT 1.00000000001,\n              ALTER COLUMN c_big SET DEFAULT -9999999999999999;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nINSERT INTO T VALUES (17), (18);\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nALTER TABLE T ADD COLUMN c_time TIME DEFAULT '12:00:00',\n              ALTER COLUMN c_num SET DEFAULT 2.000000000000002;\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nINSERT INTO T VALUES (19), (20);\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nALTER TABLE T ADD COLUMN c_interval INTERVAL DEFAULT '1 day',\n              ALTER COLUMN c_time SET DEFAULT '23:59:59';\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nINSERT INTO T VALUES (21), (22);\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nALTER TABLE T ADD COLUMN c_hugetext TEXT DEFAULT repeat('abcdefg',1000),\n              ALTER COLUMN c_interval SET DEFAULT '3 hours';\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nINSERT INTO T VALUES (23), (24);\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nALTER TABLE T ALTER COLUMN c_interval DROP DEFAULT,\n              ALTER COLUMN c_hugetext SET DEFAULT repeat('poiuyt', 1000);\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\nINSERT INTO T VALUES (25), (26);\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nALTER TABLE T ALTER COLUMN c_bpchar    DROP DEFAULT,\n              ALTER COLUMN c_date      DROP DEFAULT,\n              ALTER COLUMN c_text      DROP DEFAULT,\n              ALTER COLUMN c_timestamp DROP DEFAULT,\n              ALTER COLUMN c_array     DROP DEFAULT,\n              ALTER COLUMN c_small     DROP DEFAULT,\n              ALTER COLUMN c_big       DROP DEFAULT,\n              ALTER COLUMN c_num       DROP DEFAULT,\n              ALTER COLUMN c_time      DROP DEFAULT,\n              ALTER COLUMN c_hugetext  DROP DEFAULT;\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nINSERT INTO T VALUES (27), (28);\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nSELECT pk, c_int, c_bpchar, c_text, c_date, c_timestamp,\n       c_timestamp_null, c_array, c_small, c_small_null,\n       c_big, c_num, c_time, c_interval,\n       c_hugetext = repeat('abcdefg',1000) as c_hugetext_origdef,\n       c_hugetext = repeat('poiuyt', 1000) as c_hugetext_newdef\nFROM T ORDER BY pk;\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nSELECT comp();\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nDROP TABLE T;\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\n-- Test expressions in the defaults\nCREATE OR REPLACE FUNCTION foo(a INT) RETURNS TEXT AS $$\nDECLARE res TEXT := '';\n        i INT;\nBEGIN\n  i := 0;\n  WHILE (i < a) LOOP\n    res := res || chr(ascii('a') + i);\n    i := i + 1;\n  END LOOP;\n  RETURN res;\nEND; $$ LANGUAGE PLPGSQL STABLE;\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nCREATE TABLE T(pk INT NOT NULL PRIMARY KEY, c_int INT DEFAULT LENGTH(foo(6)));\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nSELECT set('t');\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nINSERT INTO T VALUES (1), (2);\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nALTER TABLE T ADD COLUMN c_bpchar BPCHAR(5) DEFAULT foo(4),\n              ALTER COLUMN c_int SET DEFAULT LENGTH(foo(8));\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nINSERT INTO T VALUES (3), (4);\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\nALTER TABLE T ADD COLUMN c_text TEXT  DEFAULT foo(6),\n              ALTER COLUMN c_bpchar SET DEFAULT foo(3);\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nINSERT INTO T VALUES (5), (6);\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\nALTER TABLE T ADD COLUMN c_date DATE\n                  DEFAULT '2016-06-02'::DATE  + LENGTH(foo(10)),\n              ALTER COLUMN c_text SET DEFAULT foo(12);\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nINSERT INTO T VALUES (7), (8);\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nALTER TABLE T ADD COLUMN c_timestamp TIMESTAMP\n                  DEFAULT '2016-09-01'::DATE + LENGTH(foo(10)),\n              ALTER COLUMN c_date\n                  SET DEFAULT '2010-01-01'::DATE - LENGTH(foo(4));\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nINSERT INTO T VALUES (9), (10);\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nALTER TABLE T ADD COLUMN c_array TEXT[]\n                  DEFAULT ('{\"This\", \"is\", \"' || foo(4) ||\n                           '\",\"the\", \"real\", \"world\"}')::TEXT[],\n              ALTER COLUMN c_timestamp\n                  SET DEFAULT '1970-12-31'::DATE + LENGTH(foo(30));\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nINSERT INTO T VALUES (11), (12);\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\nALTER TABLE T ALTER COLUMN c_int DROP DEFAULT,\n              ALTER COLUMN c_array\n                  SET DEFAULT ('{\"This\", \"is\", \"' || foo(1) ||\n                               '\", \"fantasy\"}')::text[];\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nINSERT INTO T VALUES (13), (14);\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nALTER TABLE T ALTER COLUMN c_bpchar    DROP DEFAULT,\n              ALTER COLUMN c_date      DROP DEFAULT,\n              ALTER COLUMN c_text      DROP DEFAULT,\n              ALTER COLUMN c_timestamp DROP DEFAULT,\n              ALTER COLUMN c_array     DROP DEFAULT;\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nINSERT INTO T VALUES (15), (16);\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nSELECT * FROM T;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nSELECT comp();\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\nDROP TABLE T;\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\n-- Test domains with default value for table rewrite.\nCREATE DOMAIN domain1 AS int DEFAULT 11;  -- constant\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "CREATE DOMAIN domain2 AS int DEFAULT random(min=>10, max=>100);  -- volatile\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "CREATE DOMAIN domain3 AS text DEFAULT foo(4);  -- stable\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "CREATE DOMAIN domain4 AS text[]\n  DEFAULT ('{\"This\", \"is\", \"' || foo(4) || '\",\"the\", \"real\", \"world\"}')::TEXT[];\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\nCREATE TABLE t2 (a domain1);\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "INSERT INTO t2 VALUES (1),(2);\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- no table rewrite\nALTER TABLE t2 ADD COLUMN b domain1 default 3;\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nSELECT attnum, attname, atthasmissing, atthasdef, attmissingval\nFROM pg_attribute\nWHERE attnum > 0 AND attrelid = 't2'::regclass\nORDER BY attnum;\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n-- table rewrite should happen\nALTER TABLE t2 ADD COLUMN c domain3 default left(random()::text,3);\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\n-- no table rewrite\nALTER TABLE t2 ADD COLUMN d domain4;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nSELECT attnum, attname, atthasmissing, atthasdef, attmissingval\nFROM pg_attribute\nWHERE attnum > 0 AND attrelid = 't2'::regclass\nORDER BY attnum;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\n-- table rewrite should happen\nALTER TABLE t2 ADD COLUMN e domain2;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\nSELECT attnum, attname, atthasmissing, atthasdef, attmissingval\nFROM pg_attribute\nWHERE attnum > 0 AND attrelid = 't2'::regclass\nORDER BY attnum;\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\nSELECT a, b, length(c) = 3 as c_ok, d, e >= 10 as e_ok FROM t2;\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\nDROP TABLE t2;\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "DROP DOMAIN domain1;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "DROP DOMAIN domain2;\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "DROP DOMAIN domain3;\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "DROP DOMAIN domain4;\n",
+   "offset": 294
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/fast_default.out\", \"first_judged_line\": 250, \"judged_steps\": [72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 294], \"test_file\": \"src/test/regress/sql/fast_default.sql\", \"unechoed_steps\": []}"
+}

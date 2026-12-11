@@ -1,0 +1,408 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-346fbdcc2a92",
+ "source": {
+  "kind": "git",
+  "commit": "346fbdcc2a92e86c7e964d637f8333c7b8197143",
+  "date": "2026-08-04T11:44:11+02:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "pg_surgery: Fix infinite loop on large TID arrays",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "create extension pg_surgery;\n",
+   "\n-- create a normal heap table and insert some rows.\n-- use a temp table so that vacuum behavior doesn't depend on global xmin\ncreate temp table htab (a int);\n",
+   "insert into htab values (100), (200), (300), (400), (500);\n",
+   "\n-- test empty TID array\nselect heap_force_freeze('htab'::regclass, ARRAY[]::tid[]);\n",
+   "\n-- nothing should be frozen yet\nselect * from htab where xmin = 2;\n",
+   "\n-- freeze forcibly\nselect heap_force_freeze('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n",
+   "\n-- now we should have one frozen tuple\nselect ctid, xmax from htab where xmin = 2;\n",
+   "\n-- kill forcibly\nselect heap_force_kill('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n",
+   "\n-- should be gone now\nselect * from htab where ctid = '(0, 4)';\n",
+   "\n-- should now be skipped because it's already dead\nselect heap_force_kill('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n",
+   "select heap_force_freeze('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n",
+   "\n-- freeze two TIDs at once while skipping an out-of-range block number\nselect heap_force_freeze('htab'::regclass,\n\t\t\t\t\t\t ARRAY['(0, 1)', '(0, 3)', '(1, 1)']::tid[]);\n",
+   "\n-- we should now have two frozen tuples\nselect ctid, xmax from htab where xmin = 2;\n",
+   "\n-- out-of-range TIDs should be skipped\nselect heap_force_freeze('htab'::regclass, ARRAY['(0, 0)', '(0, 6)']::tid[]);\n",
+   "\n-- set up a new table with a redirected line pointer\n-- use a temp table so that vacuum behavior doesn't depend on global xmin\ncreate temp table htab2(a int);\n",
+   "insert into htab2 values (100);\n",
+   "update htab2 set a = 200;\n",
+   "vacuum htab2;\n",
+   "\n-- redirected TIDs should be skipped\nselect heap_force_kill('htab2'::regclass, ARRAY['(0, 1)']::tid[]);\n",
+   "\n-- now create an unused line pointer\nselect ctid from htab2;\n",
+   "update htab2 set a = 300;\n",
+   "select ctid from htab2;\n",
+   "vacuum freeze htab2;\n",
+   "\n-- unused TIDs should be skipped\nselect heap_force_kill('htab2'::regclass, ARRAY['(0, 2)']::tid[]);\n",
+   "\n-- multidimensional TID array should be rejected\nselect heap_force_kill('htab2'::regclass, ARRAY[['(0, 2)']]::tid[]);\n",
+   "\n-- TID array with nulls should be rejected\nselect heap_force_kill('htab2'::regclass, ARRAY[NULL]::tid[]);\n",
+   "\n-- but we should be able to kill the one tuple we have\nselect heap_force_kill('htab2'::regclass, ARRAY['(0, 3)']::tid[]);\n",
+   "\n-- a tid[] larger than 65535 entries must still finish\ncreate temp table htab3(a int);\n",
+   "insert into htab3 values (1);\n",
+   "select heap_force_kill(\n\t'htab3'::regclass,\n\tarray(select '(0,1)'::tid from generate_series(1, 65536)));\n",
+   "select count(*) from htab3;\n"
+  ],
+  "extensions": [
+   "pg_surgery"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "create extension pg_surgery;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- create a normal heap table and insert some rows.\n-- use a temp table so that vacuum behavior doesn't depend on global xmin\ncreate temp table htab (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "insert into htab values (100), (200), (300), (400), (500);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- test empty TID array\nselect heap_force_freeze('htab'::regclass, ARRAY[]::tid[]);\n heap_force_freeze \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- nothing should be frozen yet\nselect * from htab where xmin = 2;\n a \n---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- freeze forcibly\nselect heap_force_freeze('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n heap_force_freeze \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- now we should have one frozen tuple\nselect ctid, xmax from htab where xmin = 2;\n ctid  | xmax \n-------+------\n (0,4) |    0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- kill forcibly\nselect heap_force_kill('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n heap_force_kill \n-----------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- should be gone now\nselect * from htab where ctid = '(0, 4)';\n a \n---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- should now be skipped because it's already dead\nselect heap_force_kill('htab'::regclass, ARRAY['(0, 4)']::tid[]);\nNOTICE:  skipping tid (0, 4) for relation \"htab\" because it is marked dead\n heap_force_kill \n-----------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "select heap_force_freeze('htab'::regclass, ARRAY['(0, 4)']::tid[]);\nNOTICE:  skipping tid (0, 4) for relation \"htab\" because it is marked dead\n heap_force_freeze \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- freeze two TIDs at once while skipping an out-of-range block number\nselect heap_force_freeze('htab'::regclass,\n\t\t\t\t\t\t ARRAY['(0, 1)', '(0, 3)', '(1, 1)']::tid[]);\nNOTICE:  skipping block 1 for relation \"htab\" because the block number is out of range\n heap_force_freeze \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- we should now have two frozen tuples\nselect ctid, xmax from htab where xmin = 2;\n ctid  | xmax \n-------+------\n (0,1) |    0\n (0,3) |    0\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- out-of-range TIDs should be skipped\nselect heap_force_freeze('htab'::regclass, ARRAY['(0, 0)', '(0, 6)']::tid[]);\nNOTICE:  skipping tid (0, 0) for relation \"htab\" because the item number is out of range\nNOTICE:  skipping tid (0, 6) for relation \"htab\" because the item number is out of range\n heap_force_freeze \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- set up a new table with a redirected line pointer\n-- use a temp table so that vacuum behavior doesn't depend on global xmin\ncreate temp table htab2(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "insert into htab2 values (100);\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "update htab2 set a = 200;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "vacuum htab2;\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- redirected TIDs should be skipped\nselect heap_force_kill('htab2'::regclass, ARRAY['(0, 1)']::tid[]);\nNOTICE:  skipping tid (0, 1) for relation \"htab2\" because it redirects to item 2\n heap_force_kill \n-----------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- now create an unused line pointer\nselect ctid from htab2;\n ctid  \n-------\n (0,2)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "update htab2 set a = 300;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "select ctid from htab2;\n ctid  \n-------\n (0,3)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "vacuum freeze htab2;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- unused TIDs should be skipped\nselect heap_force_kill('htab2'::regclass, ARRAY['(0, 2)']::tid[]);\nNOTICE:  skipping tid (0, 2) for relation \"htab2\" because it is marked unused\n heap_force_kill \n-----------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- multidimensional TID array should be rejected\nselect heap_force_kill('htab2'::regclass, ARRAY[['(0, 2)']]::tid[]);\nERROR:  argument must be empty or one-dimensional array\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- TID array with nulls should be rejected\nselect heap_force_kill('htab2'::regclass, ARRAY[NULL]::tid[]);\nERROR:  array must not contain nulls\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "-- but we should be able to kill the one tuple we have\nselect heap_force_kill('htab2'::regclass, ARRAY['(0, 3)']::tid[]);\n heap_force_kill \n-----------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- a tid[] larger than 65535 entries must still finish\ncreate temp table htab3(a int);\n",
+    "judged": true
+   },
+   {
+    "step": 28,
+    "expected": "insert into htab3 values (1);\n",
+    "judged": true
+   },
+   {
+    "step": 29,
+    "expected": "select heap_force_kill(\n\t'htab3'::regclass,\n\tarray(select '(0,1)'::tid from generate_series(1, 65536)));\n heap_force_kill \n-----------------\n \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 30,
+    "expected": "select count(*) from htab3;\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "346fbdcc2a92e86c7e964d637f8333c7b8197143",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "create extension pg_surgery;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- create a normal heap table and insert some rows.\n-- use a temp table so that vacuum behavior doesn't depend on global xmin\ncreate temp table htab (a int);\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "insert into htab values (100), (200), (300), (400), (500);\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- test empty TID array\nselect heap_force_freeze('htab'::regclass, ARRAY[]::tid[]);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- nothing should be frozen yet\nselect * from htab where xmin = 2;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- freeze forcibly\nselect heap_force_freeze('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- now we should have one frozen tuple\nselect ctid, xmax from htab where xmin = 2;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- kill forcibly\nselect heap_force_kill('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- should be gone now\nselect * from htab where ctid = '(0, 4)';\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- should now be skipped because it's already dead\nselect heap_force_kill('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "select heap_force_freeze('htab'::regclass, ARRAY['(0, 4)']::tid[]);\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- freeze two TIDs at once while skipping an out-of-range block number\nselect heap_force_freeze('htab'::regclass,\n\t\t\t\t\t\t ARRAY['(0, 1)', '(0, 3)', '(1, 1)']::tid[]);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- we should now have two frozen tuples\nselect ctid, xmax from htab where xmin = 2;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- out-of-range TIDs should be skipped\nselect heap_force_freeze('htab'::regclass, ARRAY['(0, 0)', '(0, 6)']::tid[]);\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- set up a new table with a redirected line pointer\n-- use a temp table so that vacuum behavior doesn't depend on global xmin\ncreate temp table htab2(a int);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "insert into htab2 values (100);\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "update htab2 set a = 200;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "vacuum htab2;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- redirected TIDs should be skipped\nselect heap_force_kill('htab2'::regclass, ARRAY['(0, 1)']::tid[]);\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- now create an unused line pointer\nselect ctid from htab2;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "update htab2 set a = 300;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "select ctid from htab2;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "vacuum freeze htab2;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- unused TIDs should be skipped\nselect heap_force_kill('htab2'::regclass, ARRAY['(0, 2)']::tid[]);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n-- multidimensional TID array should be rejected\nselect heap_force_kill('htab2'::regclass, ARRAY[['(0, 2)']]::tid[]);\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- TID array with nulls should be rejected\nselect heap_force_kill('htab2'::regclass, ARRAY[NULL]::tid[]);\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n-- but we should be able to kill the one tuple we have\nselect heap_force_kill('htab2'::regclass, ARRAY['(0, 3)']::tid[]);\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- a tid[] larger than 65535 entries must still finish\ncreate temp table htab3(a int);\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "insert into htab3 values (1);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "select heap_force_kill(\n\t'htab3'::regclass,\n\tarray(select '(0,1)'::tid from generate_series(1, 65536)));\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "select count(*) from htab3;\n",
+   "offset": 74
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pg_surgery/expected/heap_surgery.out\", \"first_judged_line\": 67, \"judged_steps\": [27, 28, 29, 30], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 74], \"test_file\": \"contrib/pg_surgery/sql/heap_surgery.sql\", \"unechoed_steps\": []}"
+}

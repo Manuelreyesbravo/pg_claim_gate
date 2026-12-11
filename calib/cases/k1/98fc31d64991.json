@@ -1,0 +1,905 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-98fc31d64991",
+ "source": {
+  "kind": "git",
+  "commit": "98fc31d6499163a0a781aa6f13582a07f09cd7c6",
+  "date": "2025-02-21T17:07:01-05:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Avoid race condition between \"GRANT role\" and \"DROP ROLE\".",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\nCREATE FUNCTION ttdummy ()\n    RETURNS trigger\n    AS :'regresslib'\n    LANGUAGE C;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Test access privileges\n--\n\n-- Clean up in case a prior regression run failed\n\n-- Suppress NOTICE messages when users/groups don't exist\nSET client_min_messages TO 'warning';\n",
+   "\nDROP ROLE IF EXISTS regress_priv_group1;\n",
+   "DROP ROLE IF EXISTS regress_priv_group2;\n",
+   "\nDROP ROLE IF EXISTS regress_priv_user1;\n",
+   "DROP ROLE IF EXISTS regress_priv_user2;\n",
+   "DROP ROLE IF EXISTS regress_priv_user3;\n",
+   "DROP ROLE IF EXISTS regress_priv_user4;\n",
+   "DROP ROLE IF EXISTS regress_priv_user5;\n",
+   "DROP ROLE IF EXISTS regress_priv_user6;\n",
+   "DROP ROLE IF EXISTS regress_priv_user7;\n",
+   "\nSELECT lo_unlink(oid) FROM pg_largeobject_metadata WHERE oid >= 1000 AND oid < 3000 ORDER BY oid;\n",
+   "\nRESET client_min_messages;\n",
+   "\n-- test proper begins here\n\nCREATE USER regress_priv_user1;\n",
+   "CREATE USER regress_priv_user2;\n",
+   "CREATE USER regress_priv_user3;\n",
+   "CREATE USER regress_priv_user4;\n",
+   "CREATE USER regress_priv_user5;\n",
+   "CREATE USER regress_priv_user5;\t-- duplicate\n",
+   "CREATE USER regress_priv_user6;\n",
+   "CREATE USER regress_priv_user7;\n",
+   "CREATE USER regress_priv_user8;\n",
+   "CREATE USER regress_priv_user9;\n",
+   "CREATE USER regress_priv_user10;\n",
+   "CREATE ROLE regress_priv_role;\n",
+   "\n-- circular ADMIN OPTION grants should be disallowed\nGRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION;\n",
+   "GRANT regress_priv_user1 TO regress_priv_user3 WITH ADMIN OPTION GRANTED BY regress_priv_user2;\n",
+   "GRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION GRANTED BY regress_priv_user3;\n",
+   "\n-- need CASCADE to revoke grant or admin option if dependent grants exist\nREVOKE ADMIN OPTION FOR regress_priv_user1 FROM regress_priv_user2; -- fail\n",
+   "REVOKE regress_priv_user1 FROM regress_priv_user2; -- fail\n",
+   "SELECT member::regrole, admin_option FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole;\n",
+   "BEGIN;\n",
+   "REVOKE ADMIN OPTION FOR regress_priv_user1 FROM regress_priv_user2 CASCADE;\n",
+   "SELECT member::regrole, admin_option FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole;\n",
+   "ROLLBACK;\n",
+   "REVOKE regress_priv_user1 FROM regress_priv_user2 CASCADE;\n",
+   "SELECT member::regrole, admin_option FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole;\n",
+   "\n-- inferred grantor must be a role with ADMIN OPTION\nGRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION;\n",
+   "GRANT regress_priv_user2 TO regress_priv_user3;\n",
+   "SET ROLE regress_priv_user3;\n",
+   "GRANT regress_priv_user1 TO regress_priv_user4;\n",
+   "SELECT grantor::regrole FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole and member = 'regress_priv_user4'::regrole;\n",
+   "RESET ROLE;\n",
+   "REVOKE regress_priv_user2 FROM regress_priv_user3;\n",
+   "REVOKE regress_priv_user1 FROM regress_priv_user2 CASCADE;\n",
+   "\n-- test GRANTED BY with DROP OWNED and REASSIGN OWNED\nGRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION;\n",
+   "GRANT regress_priv_user1 TO regress_priv_user3 GRANTED BY regress_priv_user2;\n",
+   "DROP ROLE regress_priv_user2; -- fail, dependency\n",
+   "REASSIGN OWNED BY regress_priv_user2 TO regress_priv_user4;\n",
+   "DROP ROLE regress_priv_user2; -- still fail, REASSIGN OWNED doesn't help\n",
+   "DROP OWNED BY regress_priv_user2;\n",
+   "DROP ROLE regress_priv_user2; -- ok now, DROP OWNED does the job\n",
+   "\n-- test that removing granted role or grantee role removes dependency\nGRANT regress_priv_user1 TO regress_priv_user3 WITH ADMIN OPTION;\n",
+   "GRANT regress_priv_user1 TO regress_priv_user4 GRANTED BY regress_priv_user3;\n",
+   "DROP ROLE regress_priv_user3; -- should fail, dependency\n",
+   "DROP ROLE regress_priv_user4; -- ok\n",
+   "DROP ROLE regress_priv_user3; -- ok now\n",
+   "GRANT regress_priv_user1 TO regress_priv_user5 WITH ADMIN OPTION;\n",
+   "GRANT regress_priv_user1 TO regress_priv_user6 GRANTED BY regress_priv_user5;\n",
+   "DROP ROLE regress_priv_user5; -- should fail, dependency\n",
+   "DROP ROLE regress_priv_user1, regress_priv_user5; -- ok, despite order\n",
+   "\n-- recreate the roles we just dropped\nCREATE USER regress_priv_user1;\n",
+   "CREATE USER regress_priv_user2;\n",
+   "CREATE USER regress_priv_user3;\n",
+   "CREATE USER regress_priv_user4;\n",
+   "CREATE USER regress_priv_user5;\n",
+   "\n-- DROP OWNED should also act on granted and granted-to roles\nGRANT regress_priv_user1 TO regress_priv_user2;\n",
+   "GRANT regress_priv_user2 TO regress_priv_user3;\n",
+   "SELECT roleid::regrole, member::regrole FROM pg_auth_members\n  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)\n  ORDER BY roleid::regrole::text;\n",
+   "REASSIGN OWNED BY regress_priv_user2 TO regress_priv_user4;  -- no effect\n",
+   "SELECT roleid::regrole, member::regrole FROM pg_auth_members\n  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)\n  ORDER BY roleid::regrole::text;\n",
+   "DROP OWNED BY regress_priv_user2;  -- removes both grants\n",
+   "SELECT roleid::regrole, member::regrole FROM pg_auth_members\n  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)\n  ORDER BY roleid::regrole::text;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Test access privileges\n--\n-- Clean up in case a prior regression run failed\n-- Suppress NOTICE messages when users/groups don't exist\nSET client_min_messages TO 'warning';\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "DROP ROLE IF EXISTS regress_priv_group1;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "DROP ROLE IF EXISTS regress_priv_group2;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "DROP ROLE IF EXISTS regress_priv_user1;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "DROP ROLE IF EXISTS regress_priv_user2;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "DROP ROLE IF EXISTS regress_priv_user3;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "DROP ROLE IF EXISTS regress_priv_user4;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "DROP ROLE IF EXISTS regress_priv_user5;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "DROP ROLE IF EXISTS regress_priv_user6;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "DROP ROLE IF EXISTS regress_priv_user7;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT lo_unlink(oid) FROM pg_largeobject_metadata WHERE oid >= 1000 AND oid < 3000 ORDER BY oid;\n lo_unlink \n-----------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "RESET client_min_messages;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- test proper begins here\nCREATE USER regress_priv_user1;\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "CREATE USER regress_priv_user2;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "CREATE USER regress_priv_user3;\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "CREATE USER regress_priv_user4;\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "CREATE USER regress_priv_user5;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "CREATE USER regress_priv_user5;\t-- duplicate\nERROR:  role \"regress_priv_user5\" already exists\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "CREATE USER regress_priv_user6;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "CREATE USER regress_priv_user7;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "CREATE USER regress_priv_user8;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "CREATE USER regress_priv_user9;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "CREATE USER regress_priv_user10;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "CREATE ROLE regress_priv_role;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- circular ADMIN OPTION grants should be disallowed\nGRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION;\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "GRANT regress_priv_user1 TO regress_priv_user3 WITH ADMIN OPTION GRANTED BY regress_priv_user2;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "GRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION GRANTED BY regress_priv_user3;\nERROR:  ADMIN option cannot be granted back to your own grantor\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- need CASCADE to revoke grant or admin option if dependent grants exist\nREVOKE ADMIN OPTION FOR regress_priv_user1 FROM regress_priv_user2; -- fail\nERROR:  dependent privileges exist\nHINT:  Use CASCADE to revoke them too.\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "REVOKE regress_priv_user1 FROM regress_priv_user2; -- fail\nERROR:  dependent privileges exist\nHINT:  Use CASCADE to revoke them too.\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT member::regrole, admin_option FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole;\n       member       | admin_option \n--------------------+--------------\n regress_priv_user2 | t\n regress_priv_user3 | t\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "REVOKE ADMIN OPTION FOR regress_priv_user1 FROM regress_priv_user2 CASCADE;\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT member::regrole, admin_option FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole;\n       member       | admin_option \n--------------------+--------------\n regress_priv_user2 | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "REVOKE regress_priv_user1 FROM regress_priv_user2 CASCADE;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "SELECT member::regrole, admin_option FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole;\n member | admin_option \n--------+--------------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- inferred grantor must be a role with ADMIN OPTION\nGRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "GRANT regress_priv_user2 TO regress_priv_user3;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SET ROLE regress_priv_user3;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "GRANT regress_priv_user1 TO regress_priv_user4;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT grantor::regrole FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole and member = 'regress_priv_user4'::regrole;\n      grantor       \n--------------------\n regress_priv_user2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "RESET ROLE;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "REVOKE regress_priv_user2 FROM regress_priv_user3;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "REVOKE regress_priv_user1 FROM regress_priv_user2 CASCADE;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- test GRANTED BY with DROP OWNED and REASSIGN OWNED\nGRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION;\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "GRANT regress_priv_user1 TO regress_priv_user3 GRANTED BY regress_priv_user2;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "DROP ROLE regress_priv_user2; -- fail, dependency\nERROR:  role \"regress_priv_user2\" cannot be dropped because some objects depend on it\nDETAIL:  privileges for membership of role regress_priv_user3 in role regress_priv_user1\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "REASSIGN OWNED BY regress_priv_user2 TO regress_priv_user4;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "DROP ROLE regress_priv_user2; -- still fail, REASSIGN OWNED doesn't help\nERROR:  role \"regress_priv_user2\" cannot be dropped because some objects depend on it\nDETAIL:  privileges for membership of role regress_priv_user3 in role regress_priv_user1\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "DROP OWNED BY regress_priv_user2;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "DROP ROLE regress_priv_user2; -- ok now, DROP OWNED does the job\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "-- test that removing granted role or grantee role removes dependency\nGRANT regress_priv_user1 TO regress_priv_user3 WITH ADMIN OPTION;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "GRANT regress_priv_user1 TO regress_priv_user4 GRANTED BY regress_priv_user3;\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "DROP ROLE regress_priv_user3; -- should fail, dependency\nERROR:  role \"regress_priv_user3\" cannot be dropped because some objects depend on it\nDETAIL:  privileges for membership of role regress_priv_user4 in role regress_priv_user1\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "DROP ROLE regress_priv_user4; -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "DROP ROLE regress_priv_user3; -- ok now\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "GRANT regress_priv_user1 TO regress_priv_user5 WITH ADMIN OPTION;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "GRANT regress_priv_user1 TO regress_priv_user6 GRANTED BY regress_priv_user5;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "DROP ROLE regress_priv_user5; -- should fail, dependency\nERROR:  role \"regress_priv_user5\" cannot be dropped because some objects depend on it\nDETAIL:  privileges for membership of role regress_priv_user6 in role regress_priv_user1\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "DROP ROLE regress_priv_user1, regress_priv_user5; -- ok, despite order\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- recreate the roles we just dropped\nCREATE USER regress_priv_user1;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "CREATE USER regress_priv_user2;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "CREATE USER regress_priv_user3;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "CREATE USER regress_priv_user4;\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "CREATE USER regress_priv_user5;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- DROP OWNED should also act on granted and granted-to roles\nGRANT regress_priv_user1 TO regress_priv_user2;\n",
+    "judged": true
+   },
+   {
+    "step": 66,
+    "expected": "GRANT regress_priv_user2 TO regress_priv_user3;\n",
+    "judged": true
+   },
+   {
+    "step": 67,
+    "expected": "SELECT roleid::regrole, member::regrole FROM pg_auth_members\n  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)\n  ORDER BY roleid::regrole::text;\n       roleid       |       member       \n--------------------+--------------------\n regress_priv_user1 | regress_priv_user2\n regress_priv_user2 | regress_priv_user3\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 68,
+    "expected": "REASSIGN OWNED BY regress_priv_user2 TO regress_priv_user4;  -- no effect\n",
+    "judged": true
+   },
+   {
+    "step": 69,
+    "expected": "SELECT roleid::regrole, member::regrole FROM pg_auth_members\n  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)\n  ORDER BY roleid::regrole::text;\n       roleid       |       member       \n--------------------+--------------------\n regress_priv_user1 | regress_priv_user2\n regress_priv_user2 | regress_priv_user3\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 70,
+    "expected": "DROP OWNED BY regress_priv_user2;  -- removes both grants\n",
+    "judged": true
+   },
+   {
+    "step": 71,
+    "expected": "SELECT roleid::regrole, member::regrole FROM pg_auth_members\n  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)\n  ORDER BY roleid::regrole::text;\n roleid | member \n--------+--------\n(0 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "98fc31d6499163a0a781aa6f13582a07f09cd7c6",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Test access privileges\n--\n\n-- Clean up in case a prior regression run failed\n\n-- Suppress NOTICE messages when users/groups don't exist\nSET client_min_messages TO 'warning';\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nDROP ROLE IF EXISTS regress_priv_group1;\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "DROP ROLE IF EXISTS regress_priv_group2;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nDROP ROLE IF EXISTS regress_priv_user1;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "DROP ROLE IF EXISTS regress_priv_user2;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "DROP ROLE IF EXISTS regress_priv_user3;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "DROP ROLE IF EXISTS regress_priv_user4;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "DROP ROLE IF EXISTS regress_priv_user5;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "DROP ROLE IF EXISTS regress_priv_user6;\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "DROP ROLE IF EXISTS regress_priv_user7;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nSELECT lo_unlink(oid) FROM pg_largeobject_metadata WHERE oid >= 1000 AND oid < 3000 ORDER BY oid;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nRESET client_min_messages;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- test proper begins here\n\nCREATE USER regress_priv_user1;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "CREATE USER regress_priv_user2;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "CREATE USER regress_priv_user3;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "CREATE USER regress_priv_user4;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "CREATE USER regress_priv_user5;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "CREATE USER regress_priv_user5;\t-- duplicate\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "CREATE USER regress_priv_user6;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "CREATE USER regress_priv_user7;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "CREATE USER regress_priv_user8;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "CREATE USER regress_priv_user9;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "CREATE USER regress_priv_user10;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "CREATE ROLE regress_priv_role;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n-- circular ADMIN OPTION grants should be disallowed\nGRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "GRANT regress_priv_user1 TO regress_priv_user3 WITH ADMIN OPTION GRANTED BY regress_priv_user2;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "GRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION GRANTED BY regress_priv_user3;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- need CASCADE to revoke grant or admin option if dependent grants exist\nREVOKE ADMIN OPTION FOR regress_priv_user1 FROM regress_priv_user2; -- fail\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "REVOKE regress_priv_user1 FROM regress_priv_user2; -- fail\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT member::regrole, admin_option FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "BEGIN;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "REVOKE ADMIN OPTION FOR regress_priv_user1 FROM regress_priv_user2 CASCADE;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT member::regrole, admin_option FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole;\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "ROLLBACK;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "REVOKE regress_priv_user1 FROM regress_priv_user2 CASCADE;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT member::regrole, admin_option FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n-- inferred grantor must be a role with ADMIN OPTION\nGRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "GRANT regress_priv_user2 TO regress_priv_user3;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SET ROLE regress_priv_user3;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "GRANT regress_priv_user1 TO regress_priv_user4;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SELECT grantor::regrole FROM pg_auth_members WHERE roleid = 'regress_priv_user1'::regrole and member = 'regress_priv_user4'::regrole;\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "RESET ROLE;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "REVOKE regress_priv_user2 FROM regress_priv_user3;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "REVOKE regress_priv_user1 FROM regress_priv_user2 CASCADE;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- test GRANTED BY with DROP OWNED and REASSIGN OWNED\nGRANT regress_priv_user1 TO regress_priv_user2 WITH ADMIN OPTION;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "GRANT regress_priv_user1 TO regress_priv_user3 GRANTED BY regress_priv_user2;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "DROP ROLE regress_priv_user2; -- fail, dependency\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "REASSIGN OWNED BY regress_priv_user2 TO regress_priv_user4;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "DROP ROLE regress_priv_user2; -- still fail, REASSIGN OWNED doesn't help\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "DROP OWNED BY regress_priv_user2;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "DROP ROLE regress_priv_user2; -- ok now, DROP OWNED does the job\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\n-- test that removing granted role or grantee role removes dependency\nGRANT regress_priv_user1 TO regress_priv_user3 WITH ADMIN OPTION;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "GRANT regress_priv_user1 TO regress_priv_user4 GRANTED BY regress_priv_user3;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "DROP ROLE regress_priv_user3; -- should fail, dependency\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "DROP ROLE regress_priv_user4; -- ok\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "DROP ROLE regress_priv_user3; -- ok now\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "GRANT regress_priv_user1 TO regress_priv_user5 WITH ADMIN OPTION;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "GRANT regress_priv_user1 TO regress_priv_user6 GRANTED BY regress_priv_user5;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "DROP ROLE regress_priv_user5; -- should fail, dependency\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "DROP ROLE regress_priv_user1, regress_priv_user5; -- ok, despite order\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- recreate the roles we just dropped\nCREATE USER regress_priv_user1;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "CREATE USER regress_priv_user2;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "CREATE USER regress_priv_user3;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "CREATE USER regress_priv_user4;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "CREATE USER regress_priv_user5;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- DROP OWNED should also act on granted and granted-to roles\nGRANT regress_priv_user1 TO regress_priv_user2;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "GRANT regress_priv_user2 TO regress_priv_user3;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "SELECT roleid::regrole, member::regrole FROM pg_auth_members\n  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)\n  ORDER BY roleid::regrole::text;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "REASSIGN OWNED BY regress_priv_user2 TO regress_priv_user4;  -- no effect\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT roleid::regrole, member::regrole FROM pg_auth_members\n  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)\n  ORDER BY roleid::regrole::text;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "DROP OWNED BY regress_priv_user2;  -- removes both grants\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT roleid::regrole, member::regrole FROM pg_auth_members\n  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)\n  ORDER BY roleid::regrole::text;\n",
+   "offset": 104
+  }
+ ],
+ "notes": "{\"copy_without_data\": [270, 313, 554], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/privileges.out\", \"first_judged_line\": 92, \"judged_steps\": [65, 66, 67, 68, 69, 70, 71], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"de1e8dc7626b21ddf4ffcbe0be7d8bdb0a0ca207091c68d43c1c3b50d514ec05\", \"session_flags\": [\"set\"], \"steps_lines\": [1, 106], \"test_file\": \"src/test/regress/sql/privileges.sql\", \"unechoed_steps\": []}"
+}

@@ -1,0 +1,1525 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-3311ccc3d24b",
+ "source": {
+  "kind": "git",
+  "commit": "3311ccc3d24bf83fb26a8af81ea68a8fcc295c26",
+  "date": "2026-04-13T08:46:25-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "pg_plan_advice: Handle non-repeatable TABLESAMPLE scans.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "LOAD 'pg_plan_advice';\n",
+   "SET max_parallel_workers_per_gather = 0;\n",
+   "SET seq_page_cost = 0.1;\n",
+   "SET random_page_cost = 0.1;\n",
+   "SET cpu_tuple_cost = 0;\n",
+   "SET cpu_index_tuple_cost = 0;\n",
+   "\nCREATE TABLE scan_table (a int primary key, b text)\n\tWITH (autovacuum_enabled = false);\n",
+   "INSERT INTO scan_table\n\tSELECT g, 'some text ' || g FROM generate_series(1, 100000) g;\n",
+   "CREATE INDEX scan_table_b ON scan_table USING brin (b);\n",
+   "VACUUM ANALYZE scan_table;\n",
+   "\n-- Sequential scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "\n-- Index scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "\n-- Index-only scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "\n-- Bitmap heap scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE b > 'some text 8';\n",
+   "\n-- TID scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE ctid = '(0,1)';\n",
+   "\n-- TID range scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE ctid > '(1,1)' AND ctid < '(2,1)';\n",
+   "\n-- Try forcing each of our test queries to use the scan type they\n-- wanted to use anyway. This should succeed.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'BITMAP_HEAP_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE b > 'some text 8';\n",
+   "SET LOCAL pg_plan_advice.advice = 'TID_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE ctid = '(0,1)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE ctid > '(1,1)' AND ctid < '(2,1)';\n",
+   "COMMIT;\n",
+   "\n-- Try to force a full scan of the table to use some other scan type. All\n-- of these will fail. An index scan or bitmap heap scan could potentially\n-- generate the correct answer, but the planner does not even consider these\n-- possibilities due to the lack of a WHERE clause.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "SET LOCAL pg_plan_advice.advice = 'BITMAP_HEAP_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "SET LOCAL pg_plan_advice.advice = 'TID_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "COMMIT;\n",
+   "\n-- Try again to force index use. This should now succeed for the INDEX_SCAN\n-- and BITMAP_HEAP_SCAN, but the INDEX_ONLY_SCAN can't be forced because the\n-- query fetches columns not included in the index.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a > 0;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a > 0;\n",
+   "SET LOCAL pg_plan_advice.advice = 'BITMAP_HEAP_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a > 0;\n",
+   "COMMIT;\n",
+   "\n-- We can force a primary key lookup to use a sequential scan, but we\n-- can't force it to use an index-only scan (due to the column list)\n-- or a TID scan (due to the absence of a TID qual). If we apply DO_NOT_SCAN\n-- here, we should get a valid plan anyway, but with the scan disabled.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'TID_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'DO_NOT_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "COMMIT;\n",
+   "\n-- We can forcibly downgrade an index-only scan to an index scan, but we can't\n-- force the use of an index that the planner thinks is inapplicable.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table public.scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_b)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "COMMIT;\n",
+   "\n-- We can force the use of a sequential scan in place of a bitmap heap scan,\n-- but a plain index scan on a BRIN index is not possible.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE b > 'some text 8';\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_b)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "COMMIT;\n",
+   "\n-- We can force the use of a sequential scan rather than a TID scan or\n-- TID range scan.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE ctid = '(0,1)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE ctid > '(1,1)' AND ctid < '(2,1)';\n",
+   "COMMIT;\n",
+   "\n-- Test more complex scenarios with index scans.\nBEGIN;\n",
+   "-- Should still work if we mention the schema.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table public.scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "-- But not if we mention the wrong schema.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table cilbup.scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "-- It's OK to repeat the same advice.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey scan_table scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "-- But it doesn't work if the index target is even notionally different.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey scan_table public.scan_table_pkey)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "COMMIT;\n",
+   "\n-- Test assorted incorrect advice.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(nothing)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(nothing whatsoever)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table bogus)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(nothing whatsoever)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table bogus)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "COMMIT;\n",
+   "\n-- Test our ability to refer to multiple instances of the same alias.\nBEGIN;\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n",
+   "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n",
+   "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s#2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n",
+   "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s) SEQ_SCAN(s#2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n",
+   "COMMIT;\n",
+   "\n-- Test our ability to refer to scans within a subquery.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n",
+   "BEGIN;\n",
+   "-- Should not match.\nSET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n",
+   "-- Should match first query only.\nSET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s@x)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n",
+   "-- Should match second query only.\nSET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s@unnamed_subquery)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n",
+   "COMMIT;\n",
+   "\n-- Test a non-repeatable tablesample method with a scan-level Materialize.\nCREATE EXTENSION tsm_system_time;\n",
+   "CREATE TABLE scan_tsm (i int);\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT 1 FROM (SELECT i FROM scan_tsm TABLESAMPLE system_time (1000)),\n\tLATERAL (SELECT i LIMIT 1);\n",
+   "\n-- Same, but with the scan-level Materialize on the inner side of a join.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT 1 FROM (SELECT 1 AS x LIMIT 1),\n\tLATERAL (SELECT x FROM scan_tsm TABLESAMPLE system_time (1000));\n"
+  ],
+  "extensions": [
+   "pg_plan_advice",
+   "tsm_system_time"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "LOAD 'pg_plan_advice';\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "SET max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SET seq_page_cost = 0.1;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SET random_page_cost = 0.1;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SET cpu_tuple_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SET cpu_index_tuple_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE TABLE scan_table (a int primary key, b text)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "INSERT INTO scan_table\n\tSELECT g, 'some text ' || g FROM generate_series(1, 100000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE INDEX scan_table_b ON scan_table USING brin (b);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "VACUUM ANALYZE scan_table;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- Sequential scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n       QUERY PLAN        \n-------------------------\n Seq Scan on scan_table\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- Index scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                   QUERY PLAN                    \n-------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- Index-only scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n                      QUERY PLAN                      \n------------------------------------------------------\n Index Only Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Generated Plan Advice:\n   INDEX_ONLY_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- Bitmap heap scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE b > 'some text 8';\n                  QUERY PLAN                   \n-----------------------------------------------\n Bitmap Heap Scan on scan_table\n   Recheck Cond: (b > 'some text 8'::text)\n   ->  Bitmap Index Scan on scan_table_b\n         Index Cond: (b > 'some text 8'::text)\n Generated Plan Advice:\n   BITMAP_HEAP_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- TID scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE ctid = '(0,1)';\n            QUERY PLAN             \n-----------------------------------\n Tid Scan on scan_table\n   TID Cond: (ctid = '(0,1)'::tid)\n Generated Plan Advice:\n   TID_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- TID range scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE ctid > '(1,1)' AND ctid < '(2,1)';\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Tid Range Scan on scan_table\n   TID Cond: ((ctid > '(1,1)'::tid) AND (ctid < '(2,1)'::tid))\n Generated Plan Advice:\n   TID_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- Try forcing each of our test queries to use the scan type they\n-- wanted to use anyway. This should succeed.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n              QUERY PLAN              \n--------------------------------------\n Seq Scan on scan_table\n Supplied Plan Advice:\n   SEQ_SCAN(scan_table) /* matched */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table scan_table_pkey) /* matched */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Index Only Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_ONLY_SCAN(scan_table scan_table_pkey) /* matched */\n Generated Plan Advice:\n   INDEX_ONLY_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'BITMAP_HEAP_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE b > 'some text 8';\n                  QUERY PLAN                   \n-----------------------------------------------\n Bitmap Heap Scan on scan_table\n   Recheck Cond: (b > 'some text 8'::text)\n   ->  Bitmap Index Scan on scan_table_b\n         Index Cond: (b > 'some text 8'::text)\n Supplied Plan Advice:\n   BITMAP_HEAP_SCAN(scan_table) /* matched */\n Generated Plan Advice:\n   BITMAP_HEAP_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'TID_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE ctid = '(0,1)';\n              QUERY PLAN              \n--------------------------------------\n Tid Scan on scan_table\n   TID Cond: (ctid = '(0,1)'::tid)\n Supplied Plan Advice:\n   TID_SCAN(scan_table) /* matched */\n Generated Plan Advice:\n   TID_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE ctid > '(1,1)' AND ctid < '(2,1)';\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Tid Range Scan on scan_table\n   TID Cond: ((ctid > '(1,1)'::tid) AND (ctid < '(2,1)'::tid))\n Supplied Plan Advice:\n   TID_SCAN(scan_table) /* matched */\n Generated Plan Advice:\n   TID_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- Try to force a full scan of the table to use some other scan type. All\n-- of these will fail. An index scan or bitmap heap scan could potentially\n-- generate the correct answer, but the planner does not even consider these\n-- possibilities due to the lack of a WHERE clause.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n                           QUERY PLAN                           \n----------------------------------------------------------------\n Seq Scan on scan_table\n   Disabled: true\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table scan_table_pkey) /* matched, failed */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n                             QUERY PLAN                              \n---------------------------------------------------------------------\n Seq Scan on scan_table\n   Disabled: true\n Supplied Plan Advice:\n   INDEX_ONLY_SCAN(scan_table scan_table_pkey) /* matched, failed */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'BITMAP_HEAP_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n                      QUERY PLAN                      \n------------------------------------------------------\n Seq Scan on scan_table\n   Disabled: true\n Supplied Plan Advice:\n   BITMAP_HEAP_SCAN(scan_table) /* matched, failed */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'TID_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n                  QUERY PLAN                  \n----------------------------------------------\n Seq Scan on scan_table\n   Disabled: true\n Supplied Plan Advice:\n   TID_SCAN(scan_table) /* matched, failed */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- Try again to force index use. This should now succeed for the INDEX_SCAN\n-- and BITMAP_HEAP_SCAN, but the INDEX_ONLY_SCAN can't be forced because the\n-- query fetches columns not included in the index.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a > 0;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Index Cond: (a > 0)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table scan_table_pkey) /* matched */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a > 0;\n                             QUERY PLAN                              \n---------------------------------------------------------------------\n Seq Scan on scan_table\n   Disabled: true\n   Filter: (a > 0)\n Supplied Plan Advice:\n   INDEX_ONLY_SCAN(scan_table scan_table_pkey) /* matched, failed */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'BITMAP_HEAP_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a > 0;\n                  QUERY PLAN                  \n----------------------------------------------\n Bitmap Heap Scan on scan_table\n   Recheck Cond: (a > 0)\n   ->  Bitmap Index Scan on scan_table_pkey\n         Index Cond: (a > 0)\n Supplied Plan Advice:\n   BITMAP_HEAP_SCAN(scan_table) /* matched */\n Generated Plan Advice:\n   BITMAP_HEAP_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "-- We can force a primary key lookup to use a sequential scan, but we\n-- can't force it to use an index-only scan (due to the column list)\n-- or a TID scan (due to the absence of a TID qual). If we apply DO_NOT_SCAN\n-- here, we should get a valid plan anyway, but with the scan disabled.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n              QUERY PLAN              \n--------------------------------------\n Seq Scan on scan_table\n   Filter: (a = 1)\n Supplied Plan Advice:\n   SEQ_SCAN(scan_table) /* matched */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                             QUERY PLAN                              \n---------------------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Disabled: true\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_ONLY_SCAN(scan_table scan_table_pkey) /* matched, failed */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'TID_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                   QUERY PLAN                    \n-------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Disabled: true\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   TID_SCAN(scan_table) /* matched, failed */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'DO_NOT_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                   QUERY PLAN                    \n-------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Disabled: true\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   DO_NOT_SCAN(scan_table) /* matched, failed */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "-- We can forcibly downgrade an index-only scan to an index scan, but we can't\n-- force the use of an index that the planner thinks is inapplicable.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table scan_table_pkey) /* matched */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table public.scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey) /* matched */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_b)';\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Disabled: true\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table scan_table_b) /* matched, failed */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- We can force the use of a sequential scan in place of a bitmap heap scan,\n-- but a plain index scan on a BRIN index is not possible.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE b > 'some text 8';\n              QUERY PLAN              \n--------------------------------------\n Seq Scan on scan_table\n   Filter: (b > 'some text 8'::text)\n Supplied Plan Advice:\n   SEQ_SCAN(scan_table) /* matched */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_b)';\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Disabled: true\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table scan_table_b) /* matched, failed */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "-- We can force the use of a sequential scan rather than a TID scan or\n-- TID range scan.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE ctid = '(0,1)';\n              QUERY PLAN              \n--------------------------------------\n Seq Scan on scan_table\n   Filter: (ctid = '(0,1)'::tid)\n Supplied Plan Advice:\n   SEQ_SCAN(scan_table) /* matched */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE ctid > '(1,1)' AND ctid < '(2,1)';\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Seq Scan on scan_table\n   Filter: ((ctid > '(1,1)'::tid) AND (ctid < '(2,1)'::tid))\n Supplied Plan Advice:\n   SEQ_SCAN(scan_table) /* matched */\n Generated Plan Advice:\n   SEQ_SCAN(scan_table)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "-- Test more complex scenarios with index scans.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "-- Should still work if we mention the schema.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table public.scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey) /* matched */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "-- But not if we mention the wrong schema.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table cilbup.scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                                     QUERY PLAN                                      \n-------------------------------------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table cilbup.scan_table_pkey) /* matched, inapplicable, failed */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "-- It's OK to repeat the same advice.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey scan_table scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table scan_table_pkey) /* matched */\n   INDEX_SCAN(scan_table scan_table_pkey) /* matched */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "-- But it doesn't work if the index target is even notionally different.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey scan_table public.scan_table_pkey)';\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n                                 QUERY PLAN                                 \n----------------------------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table scan_table_pkey) /* matched, conflicting */\n   INDEX_SCAN(scan_table public.scan_table_pkey) /* matched, conflicting */\n Generated Plan Advice:\n   INDEX_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "-- Test assorted incorrect advice.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(nothing)';\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n                      QUERY PLAN                      \n------------------------------------------------------\n Index Only Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   SEQ_SCAN(nothing) /* not matched */\n Generated Plan Advice:\n   INDEX_ONLY_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(nothing whatsoever)';\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n                      QUERY PLAN                      \n------------------------------------------------------\n Index Only Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(nothing whatsoever) /* not matched */\n Generated Plan Advice:\n   INDEX_ONLY_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table bogus)';\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n                             QUERY PLAN                             \n--------------------------------------------------------------------\n Index Only Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_SCAN(scan_table bogus) /* matched, inapplicable, failed */\n Generated Plan Advice:\n   INDEX_ONLY_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(nothing whatsoever)';\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n                       QUERY PLAN                        \n---------------------------------------------------------\n Index Only Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_ONLY_SCAN(nothing whatsoever) /* not matched */\n Generated Plan Advice:\n   INDEX_ONLY_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table bogus)';\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n                               QUERY PLAN                                \n-------------------------------------------------------------------------\n Index Only Scan using scan_table_pkey on scan_table\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   INDEX_ONLY_SCAN(scan_table bogus) /* matched, inapplicable, failed */\n Generated Plan Advice:\n   INDEX_ONLY_SCAN(scan_table public.scan_table_pkey)\n   NO_GATHER(scan_table)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "-- Test our ability to refer to multiple instances of the same alias.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n                            QUERY PLAN                             \n-------------------------------------------------------------------\n Nested Loop Left Join\n   ->  Nested Loop Left Join\n         ->  Function Scan on generate_series g\n         ->  Index Scan using scan_table_pkey on scan_table s\n               Index Cond: (a = g.g)\n   ->  Index Scan using scan_table_pkey on scan_table s_1\n         Index Cond: (a = g.g)\n Generated Plan Advice:\n   JOIN_ORDER(g s s#2)\n   NESTED_LOOP_PLAIN(s s#2)\n   INDEX_SCAN(s public.scan_table_pkey s#2 public.scan_table_pkey)\n   NO_GATHER(g s s#2)\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s)';\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n                        QUERY PLAN                        \n----------------------------------------------------------\n Nested Loop Left Join\n   ->  Hash Left Join\n         Hash Cond: (g.g = s.a)\n         ->  Function Scan on generate_series g\n         ->  Hash\n               ->  Seq Scan on scan_table s\n   ->  Index Scan using scan_table_pkey on scan_table s_1\n         Index Cond: (a = g.g)\n Supplied Plan Advice:\n   SEQ_SCAN(s) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(g s s#2)\n   NESTED_LOOP_PLAIN(s#2)\n   HASH_JOIN(s)\n   SEQ_SCAN(s)\n   INDEX_SCAN(s#2 public.scan_table_pkey)\n   NO_GATHER(g s s#2)\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s#2)';\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n                          QUERY PLAN                          \n--------------------------------------------------------------\n Hash Left Join\n   Hash Cond: (g.g = s_1.a)\n   ->  Nested Loop Left Join\n         ->  Function Scan on generate_series g\n         ->  Index Scan using scan_table_pkey on scan_table s\n               Index Cond: (a = g.g)\n   ->  Hash\n         ->  Seq Scan on scan_table s_1\n Supplied Plan Advice:\n   SEQ_SCAN(s#2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(g s s#2)\n   NESTED_LOOP_PLAIN(s)\n   HASH_JOIN(s#2)\n   SEQ_SCAN(s#2)\n   INDEX_SCAN(s public.scan_table_pkey)\n   NO_GATHER(g s s#2)\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s) SEQ_SCAN(s#2)';\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n                   QUERY PLAN                   \n------------------------------------------------\n Hash Left Join\n   Hash Cond: (g.g = s_1.a)\n   ->  Hash Left Join\n         Hash Cond: (g.g = s.a)\n         ->  Function Scan on generate_series g\n         ->  Hash\n               ->  Seq Scan on scan_table s\n   ->  Hash\n         ->  Seq Scan on scan_table s_1\n Supplied Plan Advice:\n   SEQ_SCAN(s) /* matched */\n   SEQ_SCAN(s#2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(g s s#2)\n   HASH_JOIN(s s#2)\n   SEQ_SCAN(s s#2)\n   NO_GATHER(g s s#2)\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "-- Test our ability to refer to scans within a subquery.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n                    QUERY PLAN                    \n--------------------------------------------------\n Index Scan using scan_table_pkey on scan_table s\n   Index Cond: (a = 1)\n Generated Plan Advice:\n   INDEX_SCAN(s@x public.scan_table_pkey)\n   NO_GATHER(x s@x)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n                       QUERY PLAN                        \n---------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table s\n   Index Cond: (a = 1)\n Generated Plan Advice:\n   INDEX_SCAN(s@unnamed_subquery public.scan_table_pkey)\n   NO_GATHER(unnamed_subquery s@unnamed_subquery)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "-- Should not match.\nSET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s)';\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n                    QUERY PLAN                    \n--------------------------------------------------\n Index Scan using scan_table_pkey on scan_table s\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   SEQ_SCAN(s) /* not matched */\n Generated Plan Advice:\n   INDEX_SCAN(s@x public.scan_table_pkey)\n   NO_GATHER(x s@x)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n                       QUERY PLAN                        \n---------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table s\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   SEQ_SCAN(s) /* not matched */\n Generated Plan Advice:\n   INDEX_SCAN(s@unnamed_subquery public.scan_table_pkey)\n   NO_GATHER(unnamed_subquery s@unnamed_subquery)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "-- Should match first query only.\nSET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s@x)';\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n          QUERY PLAN           \n-------------------------------\n Seq Scan on scan_table s\n   Filter: (a = 1)\n Supplied Plan Advice:\n   SEQ_SCAN(s@x) /* matched */\n Generated Plan Advice:\n   SEQ_SCAN(s@x)\n   NO_GATHER(x s@x)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n                       QUERY PLAN                        \n---------------------------------------------------------\n Index Scan using scan_table_pkey on scan_table s\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   SEQ_SCAN(s@x) /* not matched */\n Generated Plan Advice:\n   INDEX_SCAN(s@unnamed_subquery public.scan_table_pkey)\n   NO_GATHER(unnamed_subquery s@unnamed_subquery)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "-- Should match second query only.\nSET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s@unnamed_subquery)';\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n                    QUERY PLAN                    \n--------------------------------------------------\n Index Scan using scan_table_pkey on scan_table s\n   Index Cond: (a = 1)\n Supplied Plan Advice:\n   SEQ_SCAN(s@unnamed_subquery) /* not matched */\n Generated Plan Advice:\n   INDEX_SCAN(s@x public.scan_table_pkey)\n   NO_GATHER(x s@x)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n                    QUERY PLAN                    \n--------------------------------------------------\n Seq Scan on scan_table s\n   Filter: (a = 1)\n Supplied Plan Advice:\n   SEQ_SCAN(s@unnamed_subquery) /* matched */\n Generated Plan Advice:\n   SEQ_SCAN(s@unnamed_subquery)\n   NO_GATHER(unnamed_subquery s@unnamed_subquery)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "-- Test a non-repeatable tablesample method with a scan-level Materialize.\nCREATE EXTENSION tsm_system_time;\n",
+    "judged": true
+   },
+   {
+    "step": 121,
+    "expected": "CREATE TABLE scan_tsm (i int);\n",
+    "judged": true
+   },
+   {
+    "step": 122,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT 1 FROM (SELECT i FROM scan_tsm TABLESAMPLE system_time (1000)),\n\tLATERAL (SELECT i LIMIT 1);\n                              QUERY PLAN                              \n----------------------------------------------------------------------\n Nested Loop\n   ->  Materialize\n         ->  Sample Scan on scan_tsm\n               Sampling: system_time ('1000'::double precision)\n   ->  Limit\n         ->  Result\n Generated Plan Advice:\n   JOIN_ORDER(scan_tsm unnamed_subquery#2)\n   NESTED_LOOP_PLAIN(unnamed_subquery#2)\n   NO_GATHER(unnamed_subquery#2 scan_tsm \"*RESULT*\"@unnamed_subquery)\n(10 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 123,
+    "expected": "-- Same, but with the scan-level Materialize on the inner side of a join.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT 1 FROM (SELECT 1 AS x LIMIT 1),\n\tLATERAL (SELECT x FROM scan_tsm TABLESAMPLE system_time (1000));\n                             QUERY PLAN                             \n--------------------------------------------------------------------\n Nested Loop\n   ->  Limit\n         ->  Result\n   ->  Materialize\n         ->  Sample Scan on scan_tsm\n               Sampling: system_time ('1000'::double precision)\n Generated Plan Advice:\n   JOIN_ORDER(unnamed_subquery scan_tsm)\n   NESTED_LOOP_PLAIN(scan_tsm)\n   NO_GATHER(unnamed_subquery scan_tsm \"*RESULT*\"@unnamed_subquery)\n(10 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "3311ccc3d24bf83fb26a8af81ea68a8fcc295c26",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "LOAD 'pg_plan_advice';\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "SET max_parallel_workers_per_gather = 0;\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SET seq_page_cost = 0.1;\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "SET random_page_cost = 0.1;\n",
+   "offset": 4
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "SET cpu_tuple_cost = 0;\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SET cpu_index_tuple_cost = 0;\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nCREATE TABLE scan_table (a int primary key, b text)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO scan_table\n\tSELECT g, 'some text ' || g FROM generate_series(1, 100000) g;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE INDEX scan_table_b ON scan_table USING brin (b);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "VACUUM ANALYZE scan_table;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- Sequential scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- Index scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- Index-only scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- Bitmap heap scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE b > 'some text 8';\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- TID scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE ctid = '(0,1)';\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- TID range scan\nEXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE ctid > '(1,1)' AND ctid < '(2,1)';\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\n-- Try forcing each of our test queries to use the scan type they\n-- wanted to use anyway. This should succeed.\nBEGIN;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "SET LOCAL pg_plan_advice.advice = 'BITMAP_HEAP_SCAN(scan_table)';\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE b > 'some text 8';\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SET LOCAL pg_plan_advice.advice = 'TID_SCAN(scan_table)';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE ctid = '(0,1)';\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE ctid > '(1,1)' AND ctid < '(2,1)';\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "COMMIT;\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- Try to force a full scan of the table to use some other scan type. All\n-- of these will fail. An index scan or bitmap heap scan could potentially\n-- generate the correct answer, but the planner does not even consider these\n-- possibilities due to the lack of a WHERE clause.\nBEGIN;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SET LOCAL pg_plan_advice.advice = 'BITMAP_HEAP_SCAN(scan_table)';\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "SET LOCAL pg_plan_advice.advice = 'TID_SCAN(scan_table)';\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "COMMIT;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- Try again to force index use. This should now succeed for the INDEX_SCAN\n-- and BITMAP_HEAP_SCAN, but the INDEX_ONLY_SCAN can't be forced because the\n-- query fetches columns not included in the index.\nBEGIN;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a > 0;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a > 0;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SET LOCAL pg_plan_advice.advice = 'BITMAP_HEAP_SCAN(scan_table)';\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a > 0;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "COMMIT;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\n-- We can force a primary key lookup to use a sequential scan, but we\n-- can't force it to use an index-only scan (due to the column list)\n-- or a TID scan (due to the absence of a TID qual). If we apply DO_NOT_SCAN\n-- here, we should get a valid plan anyway, but with the scan disabled.\nBEGIN;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table scan_table_pkey)';\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SET LOCAL pg_plan_advice.advice = 'TID_SCAN(scan_table)';\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SET LOCAL pg_plan_advice.advice = 'DO_NOT_SCAN(scan_table)';\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "COMMIT;\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\n-- We can forcibly downgrade an index-only scan to an index scan, but we can't\n-- force the use of an index that the planner thinks is inapplicable.\nBEGIN;\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey)';\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table public.scan_table_pkey)';\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_b)';\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "COMMIT;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- We can force the use of a sequential scan in place of a bitmap heap scan,\n-- but a plain index scan on a BRIN index is not possible.\nBEGIN;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE b > 'some text 8';\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_b)';\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "COMMIT;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- We can force the use of a sequential scan rather than a TID scan or\n-- TID range scan.\nBEGIN;\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(scan_table)';\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE ctid = '(0,1)';\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table\n\tWHERE ctid > '(1,1)' AND ctid < '(2,1)';\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "COMMIT;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\n-- Test more complex scenarios with index scans.\nBEGIN;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "-- Should still work if we mention the schema.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table public.scan_table_pkey)';\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "-- But not if we mention the wrong schema.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table cilbup.scan_table_pkey)';\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "-- It's OK to repeat the same advice.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey scan_table scan_table_pkey)';\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "-- But it doesn't work if the index target is even notionally different.\nSET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table scan_table_pkey scan_table public.scan_table_pkey)';\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT * FROM scan_table WHERE a = 1;\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "COMMIT;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\n-- Test assorted incorrect advice.\nBEGIN;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(nothing)';\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(nothing whatsoever)';\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_SCAN(scan_table bogus)';\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(nothing whatsoever)';\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "SET LOCAL pg_plan_advice.advice = 'INDEX_ONLY_SCAN(scan_table bogus)';\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE) SELECT a FROM scan_table WHERE a = 1;\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "COMMIT;\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\n-- Test our ability to refer to multiple instances of the same alias.\nBEGIN;\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s)';\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s#2)';\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "SET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s) SEQ_SCAN(s#2)';\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (generate_series(1,10) g LEFT JOIN scan_table s ON g = s.a) x\n    LEFT JOIN scan_table s ON g = s.a;\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "COMMIT;\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "\n-- Test our ability to refer to scans within a subquery.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "BEGIN;\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "-- Should not match.\nSET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s)';\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "-- Should match first query only.\nSET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s@x)';\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "-- Should match second query only.\nSET LOCAL pg_plan_advice.advice = 'SEQ_SCAN(s@unnamed_subquery)';\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0) x;\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM (SELECT * FROM scan_table s WHERE a = 1 OFFSET 0);\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "COMMIT;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\n-- Test a non-repeatable tablesample method with a scan-level Materialize.\nCREATE EXTENSION tsm_system_time;\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "CREATE TABLE scan_tsm (i int);\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT 1 FROM (SELECT i FROM scan_tsm TABLESAMPLE system_time (1000)),\n\tLATERAL (SELECT i LIMIT 1);\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\n-- Same, but with the scan-level Materialize on the inner side of a join.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT 1 FROM (SELECT 1 AS x LIMIT 1),\n\tLATERAL (SELECT x FROM scan_tsm TABLESAMPLE system_time (1000));\n",
+   "offset": 206
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pg_plan_advice/expected/scan.out\", \"first_judged_line\": 199, \"judged_steps\": [120, 121, 122, 123], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"load\", \"set\"], \"setup_files\": [], \"steps_lines\": [1, 210], \"test_file\": \"contrib/pg_plan_advice/sql/scan.sql\", \"unechoed_steps\": []}"
+}

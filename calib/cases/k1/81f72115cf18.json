@@ -1,0 +1,977 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-81f72115cf18",
+ "source": {
+  "kind": "git",
+  "commit": "81f72115cf189b0a428d3efca2e4beb02b825111",
+  "date": "2025-12-11T20:56:37+01:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix infer_arbiter_index for partitioned tables",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Tests for functions providing information about partitions\n--\nSELECT * FROM pg_partition_tree(NULL);\n",
+   "SELECT * FROM pg_partition_tree(0);\n",
+   "SELECT * FROM pg_partition_ancestors(NULL);\n",
+   "SELECT * FROM pg_partition_ancestors(0);\n",
+   "SELECT pg_partition_root(NULL);\n",
+   "SELECT pg_partition_root(0);\n",
+   "\n-- Test table partition trees\nCREATE TABLE ptif_test (a int, b int) PARTITION BY range (a);\n",
+   "CREATE TABLE ptif_test0 PARTITION OF ptif_test\n  FOR VALUES FROM (minvalue) TO (0) PARTITION BY list (b);\n",
+   "CREATE TABLE ptif_test01 PARTITION OF ptif_test0 FOR VALUES IN (1);\n",
+   "CREATE TABLE ptif_test1 PARTITION OF ptif_test\n  FOR VALUES FROM (0) TO (100) PARTITION BY list (b);\n",
+   "CREATE TABLE ptif_test11 PARTITION OF ptif_test1 FOR VALUES IN (1);\n",
+   "CREATE TABLE ptif_test2 PARTITION OF ptif_test\n  FOR VALUES FROM (100) TO (200);\n",
+   "-- This partitioned table should remain with no partitions.\nCREATE TABLE ptif_test3 PARTITION OF ptif_test\n  FOR VALUES FROM (200) TO (maxvalue) PARTITION BY list (b);\n",
+   "\n-- Test pg_partition_root for tables\nSELECT pg_partition_root('ptif_test');\n",
+   "SELECT pg_partition_root('ptif_test0');\n",
+   "SELECT pg_partition_root('ptif_test01');\n",
+   "SELECT pg_partition_root('ptif_test3');\n",
+   "\n-- Test index partition tree\nCREATE INDEX ptif_test_index ON ONLY ptif_test (a);\n",
+   "CREATE INDEX ptif_test0_index ON ONLY ptif_test0 (a);\n",
+   "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test0_index;\n",
+   "CREATE INDEX ptif_test01_index ON ptif_test01 (a);\n",
+   "ALTER INDEX ptif_test0_index ATTACH PARTITION ptif_test01_index;\n",
+   "CREATE INDEX ptif_test1_index ON ONLY ptif_test1 (a);\n",
+   "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test1_index;\n",
+   "CREATE INDEX ptif_test11_index ON ptif_test11 (a);\n",
+   "ALTER INDEX ptif_test1_index ATTACH PARTITION ptif_test11_index;\n",
+   "CREATE INDEX ptif_test2_index ON ptif_test2 (a);\n",
+   "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test2_index;\n",
+   "CREATE INDEX ptif_test3_index ON ptif_test3 (a);\n",
+   "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test3_index;\n",
+   "\n-- Test pg_partition_root for indexes\nSELECT pg_partition_root('ptif_test_index');\n",
+   "SELECT pg_partition_root('ptif_test0_index');\n",
+   "SELECT pg_partition_root('ptif_test01_index');\n",
+   "SELECT pg_partition_root('ptif_test3_index');\n",
+   "\n-- List all tables members of the tree\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test');\n",
+   "-- List tables from an intermediate level\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test0') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "-- List from leaf table\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test01') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "-- List from partitioned table with no partitions\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test3') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "-- List all ancestors of root and leaf tables\nSELECT * FROM pg_partition_ancestors('ptif_test01');\n",
+   "SELECT * FROM pg_partition_ancestors('ptif_test');\n",
+   "-- List all members using pg_partition_root with leaf table reference\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree(pg_partition_root('ptif_test01')) p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "\n-- List all indexes members of the tree\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test_index');\n",
+   "-- List indexes from an intermediate level\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test0_index') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "-- List from leaf index\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test01_index') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "-- List from partitioned index with no partitions\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test3_index') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "-- List all members using pg_partition_root with leaf index reference\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree(pg_partition_root('ptif_test01_index')) p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "-- List all ancestors of root and leaf indexes\nSELECT * FROM pg_partition_ancestors('ptif_test01_index');\n",
+   "SELECT * FROM pg_partition_ancestors('ptif_test_index');\n",
+   "\nDROP TABLE ptif_test;\n",
+   "\n-- Table that is not part of any partition tree is not listed.\nCREATE TABLE ptif_normal_table(a int);\n",
+   "SELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_normal_table');\n",
+   "SELECT * FROM pg_partition_ancestors('ptif_normal_table');\n",
+   "SELECT pg_partition_root('ptif_normal_table');\n",
+   "DROP TABLE ptif_normal_table;\n",
+   "\n-- Various partitioning-related functions return empty/NULL if passed relations\n-- of types that cannot be part of a partition tree; for example, views,\n-- materialized views, legacy inheritance children or parents, etc.\nCREATE VIEW ptif_test_view AS SELECT 1;\n",
+   "CREATE MATERIALIZED VIEW ptif_test_matview AS SELECT 1;\n",
+   "CREATE TABLE ptif_li_parent ();\n",
+   "CREATE TABLE ptif_li_child () INHERITS (ptif_li_parent);\n",
+   "SELECT * FROM pg_partition_tree('ptif_test_view');\n",
+   "SELECT * FROM pg_partition_tree('ptif_test_matview');\n",
+   "SELECT * FROM pg_partition_tree('ptif_li_parent');\n",
+   "SELECT * FROM pg_partition_tree('ptif_li_child');\n",
+   "SELECT * FROM pg_partition_ancestors('ptif_test_view');\n",
+   "SELECT * FROM pg_partition_ancestors('ptif_test_matview');\n",
+   "SELECT * FROM pg_partition_ancestors('ptif_li_parent');\n",
+   "SELECT * FROM pg_partition_ancestors('ptif_li_child');\n",
+   "SELECT pg_partition_root('ptif_test_view');\n",
+   "SELECT pg_partition_root('ptif_test_matview');\n",
+   "SELECT pg_partition_root('ptif_li_parent');\n",
+   "SELECT pg_partition_root('ptif_li_child');\n",
+   "DROP VIEW ptif_test_view;\n",
+   "DROP MATERIALIZED VIEW ptif_test_matview;\n",
+   "DROP TABLE ptif_li_parent, ptif_li_child;\n",
+   "\n-- Test about selection of arbiter indexes for partitioned tables with\n-- non-valid index on the parent table\nCREATE TABLE pt (a int PRIMARY KEY) PARTITION BY RANGE (a);\n",
+   "CREATE TABLE p1 PARTITION OF pt FOR VALUES FROM (1) to (2) PARTITION BY RANGE (a);\n",
+   "CREATE TABLE p1_1 PARTITION OF p1 FOR VALUES FROM (1) TO (2);\n",
+   "CREATE UNIQUE INDEX ON ONLY p1 (a);\n",
+   "INSERT INTO p1 VALUES (1) ON CONFLICT (a) DO NOTHING;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Tests for functions providing information about partitions\n--\nSELECT * FROM pg_partition_tree(NULL);\n relid | parentrelid | isleaf | level \n-------+-------------+--------+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "SELECT * FROM pg_partition_tree(0);\n relid | parentrelid | isleaf | level \n-------+-------------+--------+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SELECT * FROM pg_partition_ancestors(NULL);\n relid \n-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT * FROM pg_partition_ancestors(0);\n relid \n-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SELECT pg_partition_root(NULL);\n pg_partition_root \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT pg_partition_root(0);\n pg_partition_root \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- Test table partition trees\nCREATE TABLE ptif_test (a int, b int) PARTITION BY range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE TABLE ptif_test0 PARTITION OF ptif_test\n  FOR VALUES FROM (minvalue) TO (0) PARTITION BY list (b);\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE TABLE ptif_test01 PARTITION OF ptif_test0 FOR VALUES IN (1);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "CREATE TABLE ptif_test1 PARTITION OF ptif_test\n  FOR VALUES FROM (0) TO (100) PARTITION BY list (b);\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE TABLE ptif_test11 PARTITION OF ptif_test1 FOR VALUES IN (1);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "CREATE TABLE ptif_test2 PARTITION OF ptif_test\n  FOR VALUES FROM (100) TO (200);\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- This partitioned table should remain with no partitions.\nCREATE TABLE ptif_test3 PARTITION OF ptif_test\n  FOR VALUES FROM (200) TO (maxvalue) PARTITION BY list (b);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- Test pg_partition_root for tables\nSELECT pg_partition_root('ptif_test');\n pg_partition_root \n-------------------\n ptif_test\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT pg_partition_root('ptif_test0');\n pg_partition_root \n-------------------\n ptif_test\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT pg_partition_root('ptif_test01');\n pg_partition_root \n-------------------\n ptif_test\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT pg_partition_root('ptif_test3');\n pg_partition_root \n-------------------\n ptif_test\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- Test index partition tree\nCREATE INDEX ptif_test_index ON ONLY ptif_test (a);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "CREATE INDEX ptif_test0_index ON ONLY ptif_test0 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test0_index;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "CREATE INDEX ptif_test01_index ON ptif_test01 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "ALTER INDEX ptif_test0_index ATTACH PARTITION ptif_test01_index;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "CREATE INDEX ptif_test1_index ON ONLY ptif_test1 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test1_index;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "CREATE INDEX ptif_test11_index ON ptif_test11 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "ALTER INDEX ptif_test1_index ATTACH PARTITION ptif_test11_index;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "CREATE INDEX ptif_test2_index ON ptif_test2 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test2_index;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "CREATE INDEX ptif_test3_index ON ptif_test3 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test3_index;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- Test pg_partition_root for indexes\nSELECT pg_partition_root('ptif_test_index');\n pg_partition_root \n-------------------\n ptif_test_index\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT pg_partition_root('ptif_test0_index');\n pg_partition_root \n-------------------\n ptif_test_index\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT pg_partition_root('ptif_test01_index');\n pg_partition_root \n-------------------\n ptif_test_index\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT pg_partition_root('ptif_test3_index');\n pg_partition_root \n-------------------\n ptif_test_index\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- List all tables members of the tree\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test');\n    relid    | parentrelid | level | isleaf \n-------------+-------------+-------+--------\n ptif_test   |             |     0 | f\n ptif_test0  | ptif_test   |     1 | f\n ptif_test1  | ptif_test   |     1 | f\n ptif_test2  | ptif_test   |     1 | t\n ptif_test3  | ptif_test   |     1 | f\n ptif_test01 | ptif_test0  |     2 | t\n ptif_test11 | ptif_test1  |     2 | t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- List tables from an intermediate level\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test0') p\n  JOIN pg_class c ON (p.relid = c.oid);\n    relid    | parentrelid | level | isleaf \n-------------+-------------+-------+--------\n ptif_test0  | ptif_test   |     0 | f\n ptif_test01 | ptif_test0  |     1 | t\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- List from leaf table\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test01') p\n  JOIN pg_class c ON (p.relid = c.oid);\n    relid    | parentrelid | level | isleaf \n-------------+-------------+-------+--------\n ptif_test01 | ptif_test0  |     0 | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- List from partitioned table with no partitions\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test3') p\n  JOIN pg_class c ON (p.relid = c.oid);\n   relid    | parentrelid | level | isleaf \n------------+-------------+-------+--------\n ptif_test3 | ptif_test   |     0 | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- List all ancestors of root and leaf tables\nSELECT * FROM pg_partition_ancestors('ptif_test01');\n    relid    \n-------------\n ptif_test01\n ptif_test0\n ptif_test\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT * FROM pg_partition_ancestors('ptif_test');\n   relid   \n-----------\n ptif_test\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "-- List all members using pg_partition_root with leaf table reference\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree(pg_partition_root('ptif_test01')) p\n  JOIN pg_class c ON (p.relid = c.oid);\n    relid    | parentrelid | level | isleaf \n-------------+-------------+-------+--------\n ptif_test   |             |     0 | f\n ptif_test0  | ptif_test   |     1 | f\n ptif_test1  | ptif_test   |     1 | f\n ptif_test2  | ptif_test   |     1 | t\n ptif_test3  | ptif_test   |     1 | f\n ptif_test01 | ptif_test0  |     2 | t\n ptif_test11 | ptif_test1  |     2 | t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- List all indexes members of the tree\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test_index');\n       relid       |   parentrelid    | level | isleaf \n-------------------+------------------+-------+--------\n ptif_test_index   |                  |     0 | f\n ptif_test0_index  | ptif_test_index  |     1 | f\n ptif_test1_index  | ptif_test_index  |     1 | f\n ptif_test2_index  | ptif_test_index  |     1 | t\n ptif_test3_index  | ptif_test_index  |     1 | f\n ptif_test01_index | ptif_test0_index |     2 | t\n ptif_test11_index | ptif_test1_index |     2 | t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "-- List indexes from an intermediate level\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test0_index') p\n  JOIN pg_class c ON (p.relid = c.oid);\n       relid       |   parentrelid    | level | isleaf \n-------------------+------------------+-------+--------\n ptif_test0_index  | ptif_test_index  |     0 | f\n ptif_test01_index | ptif_test0_index |     1 | t\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "-- List from leaf index\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test01_index') p\n  JOIN pg_class c ON (p.relid = c.oid);\n       relid       |   parentrelid    | level | isleaf \n-------------------+------------------+-------+--------\n ptif_test01_index | ptif_test0_index |     0 | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- List from partitioned index with no partitions\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test3_index') p\n  JOIN pg_class c ON (p.relid = c.oid);\n      relid       |   parentrelid   | level | isleaf \n------------------+-----------------+-------+--------\n ptif_test3_index | ptif_test_index |     0 | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- List all members using pg_partition_root with leaf index reference\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree(pg_partition_root('ptif_test01_index')) p\n  JOIN pg_class c ON (p.relid = c.oid);\n       relid       |   parentrelid    | level | isleaf \n-------------------+------------------+-------+--------\n ptif_test_index   |                  |     0 | f\n ptif_test0_index  | ptif_test_index  |     1 | f\n ptif_test1_index  | ptif_test_index  |     1 | f\n ptif_test2_index  | ptif_test_index  |     1 | t\n ptif_test3_index  | ptif_test_index  |     1 | f\n ptif_test01_index | ptif_test0_index |     2 | t\n ptif_test11_index | ptif_test1_index |     2 | t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "-- List all ancestors of root and leaf indexes\nSELECT * FROM pg_partition_ancestors('ptif_test01_index');\n       relid       \n-------------------\n ptif_test01_index\n ptif_test0_index\n ptif_test_index\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT * FROM pg_partition_ancestors('ptif_test_index');\n      relid      \n-----------------\n ptif_test_index\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "DROP TABLE ptif_test;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- Table that is not part of any partition tree is not listed.\nCREATE TABLE ptif_normal_table(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_normal_table');\n relid | parentrelid | level | isleaf \n-------+-------------+-------+--------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT * FROM pg_partition_ancestors('ptif_normal_table');\n relid \n-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "SELECT pg_partition_root('ptif_normal_table');\n pg_partition_root \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "DROP TABLE ptif_normal_table;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- Various partitioning-related functions return empty/NULL if passed relations\n-- of types that cannot be part of a partition tree; for example, views,\n-- materialized views, legacy inheritance children or parents, etc.\nCREATE VIEW ptif_test_view AS SELECT 1;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "CREATE MATERIALIZED VIEW ptif_test_matview AS SELECT 1;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "CREATE TABLE ptif_li_parent ();\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "CREATE TABLE ptif_li_child () INHERITS (ptif_li_parent);\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "SELECT * FROM pg_partition_tree('ptif_test_view');\n relid | parentrelid | isleaf | level \n-------+-------------+--------+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "SELECT * FROM pg_partition_tree('ptif_test_matview');\n relid | parentrelid | isleaf | level \n-------+-------------+--------+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "SELECT * FROM pg_partition_tree('ptif_li_parent');\n relid | parentrelid | isleaf | level \n-------+-------------+--------+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "SELECT * FROM pg_partition_tree('ptif_li_child');\n relid | parentrelid | isleaf | level \n-------+-------------+--------+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SELECT * FROM pg_partition_ancestors('ptif_test_view');\n relid \n-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "SELECT * FROM pg_partition_ancestors('ptif_test_matview');\n relid \n-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "SELECT * FROM pg_partition_ancestors('ptif_li_parent');\n relid \n-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "SELECT * FROM pg_partition_ancestors('ptif_li_child');\n relid \n-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "SELECT pg_partition_root('ptif_test_view');\n pg_partition_root \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "SELECT pg_partition_root('ptif_test_matview');\n pg_partition_root \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "SELECT pg_partition_root('ptif_li_parent');\n pg_partition_root \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "SELECT pg_partition_root('ptif_li_child');\n pg_partition_root \n-------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "DROP VIEW ptif_test_view;\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "DROP MATERIALIZED VIEW ptif_test_matview;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "DROP TABLE ptif_li_parent, ptif_li_child;\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "-- Test about selection of arbiter indexes for partitioned tables with\n-- non-valid index on the parent table\nCREATE TABLE pt (a int PRIMARY KEY) PARTITION BY RANGE (a);\n",
+    "judged": true
+   },
+   {
+    "step": 74,
+    "expected": "CREATE TABLE p1 PARTITION OF pt FOR VALUES FROM (1) to (2) PARTITION BY RANGE (a);\n",
+    "judged": true
+   },
+   {
+    "step": 75,
+    "expected": "CREATE TABLE p1_1 PARTITION OF p1 FOR VALUES FROM (1) TO (2);\n",
+    "judged": true
+   },
+   {
+    "step": 76,
+    "expected": "CREATE UNIQUE INDEX ON ONLY p1 (a);\n",
+    "judged": true
+   },
+   {
+    "step": 77,
+    "expected": "INSERT INTO p1 VALUES (1) ON CONFLICT (a) DO NOTHING;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "81f72115cf189b0a428d3efca2e4beb02b825111",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Tests for functions providing information about partitions\n--\nSELECT * FROM pg_partition_tree(NULL);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "SELECT * FROM pg_partition_tree(0);\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SELECT * FROM pg_partition_ancestors(NULL);\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "SELECT * FROM pg_partition_ancestors(0);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "SELECT pg_partition_root(NULL);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT pg_partition_root(0);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- Test table partition trees\nCREATE TABLE ptif_test (a int, b int) PARTITION BY range (a);\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "CREATE TABLE ptif_test0 PARTITION OF ptif_test\n  FOR VALUES FROM (minvalue) TO (0) PARTITION BY list (b);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE TABLE ptif_test01 PARTITION OF ptif_test0 FOR VALUES IN (1);\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "CREATE TABLE ptif_test1 PARTITION OF ptif_test\n  FOR VALUES FROM (0) TO (100) PARTITION BY list (b);\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "CREATE TABLE ptif_test11 PARTITION OF ptif_test1 FOR VALUES IN (1);\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "CREATE TABLE ptif_test2 PARTITION OF ptif_test\n  FOR VALUES FROM (100) TO (200);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "-- This partitioned table should remain with no partitions.\nCREATE TABLE ptif_test3 PARTITION OF ptif_test\n  FOR VALUES FROM (200) TO (maxvalue) PARTITION BY list (b);\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- Test pg_partition_root for tables\nSELECT pg_partition_root('ptif_test');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT pg_partition_root('ptif_test0');\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT pg_partition_root('ptif_test01');\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT pg_partition_root('ptif_test3');\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- Test index partition tree\nCREATE INDEX ptif_test_index ON ONLY ptif_test (a);\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "CREATE INDEX ptif_test0_index ON ONLY ptif_test0 (a);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test0_index;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "CREATE INDEX ptif_test01_index ON ptif_test01 (a);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "ALTER INDEX ptif_test0_index ATTACH PARTITION ptif_test01_index;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "CREATE INDEX ptif_test1_index ON ONLY ptif_test1 (a);\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test1_index;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "CREATE INDEX ptif_test11_index ON ptif_test11 (a);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "ALTER INDEX ptif_test1_index ATTACH PARTITION ptif_test11_index;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "CREATE INDEX ptif_test2_index ON ptif_test2 (a);\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test2_index;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "CREATE INDEX ptif_test3_index ON ptif_test3 (a);\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "ALTER INDEX ptif_test_index ATTACH PARTITION ptif_test3_index;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- Test pg_partition_root for indexes\nSELECT pg_partition_root('ptif_test_index');\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT pg_partition_root('ptif_test0_index');\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT pg_partition_root('ptif_test01_index');\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT pg_partition_root('ptif_test3_index');\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\n-- List all tables members of the tree\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test');\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "-- List tables from an intermediate level\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test0') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "-- List from leaf table\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test01') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "-- List from partitioned table with no partitions\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test3') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "-- List all ancestors of root and leaf tables\nSELECT * FROM pg_partition_ancestors('ptif_test01');\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT * FROM pg_partition_ancestors('ptif_test');\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "-- List all members using pg_partition_root with leaf table reference\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree(pg_partition_root('ptif_test01')) p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- List all indexes members of the tree\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test_index');\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "-- List indexes from an intermediate level\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test0_index') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "-- List from leaf index\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test01_index') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "-- List from partitioned index with no partitions\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_test3_index') p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "-- List all members using pg_partition_root with leaf index reference\nSELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree(pg_partition_root('ptif_test01_index')) p\n  JOIN pg_class c ON (p.relid = c.oid);\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "-- List all ancestors of root and leaf indexes\nSELECT * FROM pg_partition_ancestors('ptif_test01_index');\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT * FROM pg_partition_ancestors('ptif_test_index');\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nDROP TABLE ptif_test;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- Table that is not part of any partition tree is not listed.\nCREATE TABLE ptif_normal_table(a int);\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT relid, parentrelid, level, isleaf\n  FROM pg_partition_tree('ptif_normal_table');\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT * FROM pg_partition_ancestors('ptif_normal_table');\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SELECT pg_partition_root('ptif_normal_table');\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "DROP TABLE ptif_normal_table;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- Various partitioning-related functions return empty/NULL if passed relations\n-- of types that cannot be part of a partition tree; for example, views,\n-- materialized views, legacy inheritance children or parents, etc.\nCREATE VIEW ptif_test_view AS SELECT 1;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "CREATE MATERIALIZED VIEW ptif_test_matview AS SELECT 1;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "CREATE TABLE ptif_li_parent ();\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "CREATE TABLE ptif_li_child () INHERITS (ptif_li_parent);\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT * FROM pg_partition_tree('ptif_test_view');\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT * FROM pg_partition_tree('ptif_test_matview');\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SELECT * FROM pg_partition_tree('ptif_li_parent');\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT * FROM pg_partition_tree('ptif_li_child');\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT * FROM pg_partition_ancestors('ptif_test_view');\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "SELECT * FROM pg_partition_ancestors('ptif_test_matview');\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SELECT * FROM pg_partition_ancestors('ptif_li_parent');\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "SELECT * FROM pg_partition_ancestors('ptif_li_child');\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SELECT pg_partition_root('ptif_test_view');\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "SELECT pg_partition_root('ptif_test_matview');\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "SELECT pg_partition_root('ptif_li_parent');\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT pg_partition_root('ptif_li_child');\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "DROP VIEW ptif_test_view;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "DROP MATERIALIZED VIEW ptif_test_matview;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "DROP TABLE ptif_li_parent, ptif_li_child;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\n-- Test about selection of arbiter indexes for partitioned tables with\n-- non-valid index on the parent table\nCREATE TABLE pt (a int PRIMARY KEY) PARTITION BY RANGE (a);\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "CREATE TABLE p1 PARTITION OF pt FOR VALUES FROM (1) to (2) PARTITION BY RANGE (a);\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "CREATE TABLE p1_1 PARTITION OF p1 FOR VALUES FROM (1) TO (2);\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "CREATE UNIQUE INDEX ON ONLY p1 (a);\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "INSERT INTO p1 VALUES (1) ON CONFLICT (a) DO NOTHING;\n",
+   "offset": 137
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/partition_info.out\", \"first_judged_line\": 130, \"judged_steps\": [73, 74, 75, 76, 77], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"de1e8dc7626b21ddf4ffcbe0be7d8bdb0a0ca207091c68d43c1c3b50d514ec05\", \"session_flags\": [], \"steps_lines\": [1, 137], \"test_file\": \"src/test/regress/sql/partition_info.sql\", \"unechoed_steps\": []}"
+}

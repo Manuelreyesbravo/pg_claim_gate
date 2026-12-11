@@ -1,0 +1,181 @@
+diff --git a/src/backend/commands/statscmds.c b/src/backend/commands/statscmds.c
+index 27bf67e7c4b12b2138117b2057cbac470e42824b..0cf0ea43f19b5dd428fcc491bd7fea41311e57b5 100644
+--- a/src/backend/commands/statscmds.c
++++ b/src/backend/commands/statscmds.c
+@@ -60,7 +60,7 @@ compare_int16(const void *a, const void *b)
+  *		CREATE STATISTICS
+  */
+ ObjectAddress
+-CreateStatistics(CreateStatsStmt *stmt)
++CreateStatistics(CreateStatsStmt *stmt, bool check_rights)
+ {
+ 	int16		attnums[STATS_MAX_DIMENSIONS];
+ 	int			nattnums = 0;
+@@ -170,6 +170,21 @@ CreateStatistics(CreateStatsStmt *stmt)
+ 	}
+ 	namestrcpy(&stxname, namestr);
+ 
++	/*
++	 * Check we have creation rights in target namespace.  Skip check if
++	 * caller doesn't want it.
++	 */
++	if (check_rights)
++	{
++		AclResult	aclresult;
++
++		aclresult = object_aclcheck(NamespaceRelationId, namespaceId,
++									GetUserId(), ACL_CREATE);
++		if (aclresult != ACLCHECK_OK)
++			aclcheck_error(aclresult, OBJECT_SCHEMA,
++						   get_namespace_name(namespaceId));
++	}
++
+ 	/*
+ 	 * Deal with the possibility that the statistics object already exists.
+ 	 */
+diff --git a/src/backend/commands/tablecmds.c b/src/backend/commands/tablecmds.c
+index 3aac459e483db9240dcbdf4a9d6b4720c14c0d66..23ebaa3f2300213b727da8746344742cb15dd497 100644
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -9682,7 +9682,7 @@ ATExecAddStatistics(AlteredTableInfo *tab, Relation rel,
+ 	/* The CreateStatsStmt has already been through transformStatsStmt */
+ 	Assert(stmt->transformed);
+ 
+-	address = CreateStatistics(stmt);
++	address = CreateStatistics(stmt, !is_rebuild);
+ 
+ 	return address;
+ }
+diff --git a/src/backend/tcop/utility.c b/src/backend/tcop/utility.c
+index 082967c0a86d15ecf300ff3ec33a24889aa945ba..d18a3a60a46785d02184a6aeb5cb4775c72a9c81 100644
+--- a/src/backend/tcop/utility.c
++++ b/src/backend/tcop/utility.c
+@@ -1900,7 +1900,7 @@ ProcessUtilitySlow(ParseState *pstate,
+ 					/* Run parse analysis ... */
+ 					stmt = transformStatsStmt(relid, stmt, queryString);
+ 
+-					address = CreateStatistics(stmt);
++					address = CreateStatistics(stmt, true);
+ 				}
+ 				break;
+ 
+diff --git a/src/include/commands/defrem.h b/src/include/commands/defrem.h
+index dd22b5efdfd91814f3c53ab2012c926523f1247b..f3432b4b6a15b0fcc33cd7ce8ae646d2ed5e56e1 100644
+--- a/src/include/commands/defrem.h
++++ b/src/include/commands/defrem.h
+@@ -85,7 +85,7 @@ extern void RemoveOperatorById(Oid operOid);
+ extern ObjectAddress AlterOperator(AlterOperatorStmt *stmt);
+ 
+ /* commands/statscmds.c */
+-extern ObjectAddress CreateStatistics(CreateStatsStmt *stmt);
++extern ObjectAddress CreateStatistics(CreateStatsStmt *stmt, bool check_rights);
+ extern ObjectAddress AlterStatistics(AlterStatsStmt *stmt);
+ extern void RemoveStatisticsById(Oid statsOid);
+ extern void RemoveStatisticsDataById(Oid statsOid, bool inh);
+diff --git a/src/test/regress/expected/stats_ext.out b/src/test/regress/expected/stats_ext.out
+index 73a7ef97355943f6e459372f6ff8f9f10fbbea0e..495a1b350189c73b4105f447f91bfdbe7961ba31 100644
+--- a/src/test/regress/expected/stats_ext.out
++++ b/src/test/regress/expected/stats_ext.out
+@@ -3451,6 +3451,41 @@ SELECT statistics_name, most_common_vals FROM pg_stats_ext_exprs x
+  s_expr          | {1}
+ (2 rows)
+ 
++-- CREATE STATISTICS checks for CREATE on the schema
++RESET SESSION AUTHORIZATION;
++CREATE SCHEMA sts_sch1 CREATE TABLE sts_sch1.tbl (a INT, b INT, c INT GENERATED ALWAYS AS (b * 2) STORED);
++CREATE SCHEMA sts_sch2;
++GRANT USAGE ON SCHEMA sts_sch1, sts_sch2 TO regress_stats_user1;
++ALTER TABLE sts_sch1.tbl OWNER TO regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++CREATE STATISTICS ON a, b, c FROM sts_sch1.tbl;
++ERROR:  permission denied for schema sts_sch1
++CREATE STATISTICS sts_sch2.fail ON a, b, c FROM sts_sch1.tbl;
++ERROR:  permission denied for schema sts_sch2
++RESET SESSION AUTHORIZATION;
++GRANT CREATE ON SCHEMA sts_sch1 TO regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++CREATE STATISTICS ON a, b, c FROM sts_sch1.tbl;
++CREATE STATISTICS sts_sch2.fail ON a, b, c FROM sts_sch1.tbl;
++ERROR:  permission denied for schema sts_sch2
++RESET SESSION AUTHORIZATION;
++REVOKE CREATE ON SCHEMA sts_sch1 FROM regress_stats_user1;
++GRANT CREATE ON SCHEMA sts_sch2 TO regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++CREATE STATISTICS ON a, b, c FROM sts_sch1.tbl;
++ERROR:  permission denied for schema sts_sch1
++CREATE STATISTICS sts_sch2.pass1 ON a, b, c FROM sts_sch1.tbl;
++RESET SESSION AUTHORIZATION;
++GRANT CREATE ON SCHEMA sts_sch1, sts_sch2 TO regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++CREATE STATISTICS ON a, b, c FROM sts_sch1.tbl;
++CREATE STATISTICS sts_sch2.pass2 ON a, b, c FROM sts_sch1.tbl;
++-- re-creating statistics via ALTER TABLE bypasses checks for CREATE on schema
++RESET SESSION AUTHORIZATION;
++REVOKE CREATE ON SCHEMA sts_sch1, sts_sch2 FROM regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++ALTER TABLE sts_sch1.tbl ALTER COLUMN a TYPE SMALLINT;
++ALTER TABLE sts_sch1.tbl ALTER COLUMN c SET EXPRESSION AS (a * 3);
+ -- Tidy up
+ DROP OPERATOR <<< (int, int);
+ DROP FUNCTION op_leak(int, int);
+@@ -3463,6 +3498,8 @@ NOTICE:  drop cascades to 3 other objects
+ DETAIL:  drop cascades to table tststats.priv_test_parent_tbl
+ drop cascades to table tststats.priv_test_tbl
+ drop cascades to view tststats.priv_test_view
++DROP SCHEMA sts_sch1, sts_sch2 CASCADE;
++NOTICE:  drop cascades to table sts_sch1.tbl
+ DROP USER regress_stats_user1;
+ CREATE TABLE grouping_unique (x integer);
+ INSERT INTO grouping_unique (x) SELECT gs FROM generate_series(1,1000) AS gs;
+diff --git a/src/test/regress/sql/stats_ext.sql b/src/test/regress/sql/stats_ext.sql
+index 96771600d578666dc7383c56ae26a05e94ff09a9..fc6f152a072fd90082d9b95f0273e3d1d039f665 100644
+--- a/src/test/regress/sql/stats_ext.sql
++++ b/src/test/regress/sql/stats_ext.sql
+@@ -1759,6 +1759,39 @@ SELECT statistics_name, most_common_vals FROM pg_stats_ext x
+ SELECT statistics_name, most_common_vals FROM pg_stats_ext_exprs x
+     WHERE tablename = 'stats_ext_tbl' ORDER BY ROW(x.*);
+ 
++-- CREATE STATISTICS checks for CREATE on the schema
++RESET SESSION AUTHORIZATION;
++CREATE SCHEMA sts_sch1 CREATE TABLE sts_sch1.tbl (a INT, b INT, c INT GENERATED ALWAYS AS (b * 2) STORED);
++CREATE SCHEMA sts_sch2;
++GRANT USAGE ON SCHEMA sts_sch1, sts_sch2 TO regress_stats_user1;
++ALTER TABLE sts_sch1.tbl OWNER TO regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++CREATE STATISTICS ON a, b, c FROM sts_sch1.tbl;
++CREATE STATISTICS sts_sch2.fail ON a, b, c FROM sts_sch1.tbl;
++RESET SESSION AUTHORIZATION;
++GRANT CREATE ON SCHEMA sts_sch1 TO regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++CREATE STATISTICS ON a, b, c FROM sts_sch1.tbl;
++CREATE STATISTICS sts_sch2.fail ON a, b, c FROM sts_sch1.tbl;
++RESET SESSION AUTHORIZATION;
++REVOKE CREATE ON SCHEMA sts_sch1 FROM regress_stats_user1;
++GRANT CREATE ON SCHEMA sts_sch2 TO regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++CREATE STATISTICS ON a, b, c FROM sts_sch1.tbl;
++CREATE STATISTICS sts_sch2.pass1 ON a, b, c FROM sts_sch1.tbl;
++RESET SESSION AUTHORIZATION;
++GRANT CREATE ON SCHEMA sts_sch1, sts_sch2 TO regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++CREATE STATISTICS ON a, b, c FROM sts_sch1.tbl;
++CREATE STATISTICS sts_sch2.pass2 ON a, b, c FROM sts_sch1.tbl;
++
++-- re-creating statistics via ALTER TABLE bypasses checks for CREATE on schema
++RESET SESSION AUTHORIZATION;
++REVOKE CREATE ON SCHEMA sts_sch1, sts_sch2 FROM regress_stats_user1;
++SET SESSION AUTHORIZATION regress_stats_user1;
++ALTER TABLE sts_sch1.tbl ALTER COLUMN a TYPE SMALLINT;
++ALTER TABLE sts_sch1.tbl ALTER COLUMN c SET EXPRESSION AS (a * 3);
++
+ -- Tidy up
+ DROP OPERATOR <<< (int, int);
+ DROP FUNCTION op_leak(int, int);
+@@ -1767,6 +1800,7 @@ DROP FUNCTION op_leak(record, record);
+ RESET SESSION AUTHORIZATION;
+ DROP TABLE stats_ext_tbl;
+ DROP SCHEMA tststats CASCADE;
++DROP SCHEMA sts_sch1, sts_sch2 CASCADE;
+ DROP USER regress_stats_user1;
+ 
+ CREATE TABLE grouping_unique (x integer);

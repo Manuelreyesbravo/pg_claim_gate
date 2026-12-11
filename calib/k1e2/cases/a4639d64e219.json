@@ -1,0 +1,2645 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-a4639d64e219",
+ "source": {
+  "kind": "git",
+  "commit": "a4639d64e2199885f8e995395b6fe874cb7228bf",
+  "date": "2026-07-08T19:50:07+02:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Whole-row fixes for ALTER COLUMN SET EXPRESSION",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "-- keep these tests aligned with generated_virtual.sql\n\n\nCREATE SCHEMA generated_stored_tests;\n",
+   "GRANT USAGE ON SCHEMA generated_stored_tests TO PUBLIC;\n",
+   "SET search_path = generated_stored_tests;\n",
+   "\nCREATE TABLE gtest0 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (55) STORED);\n",
+   "CREATE TABLE gtest1 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "\nSELECT table_name, column_name, column_default, is_nullable, is_generated, generation_expression FROM information_schema.columns WHERE table_schema = 'generated_stored_tests' ORDER BY 1, 2;\n",
+   "\nSELECT table_name, column_name, dependent_column FROM information_schema.column_column_usage WHERE table_schema = 'generated_stored_tests' ORDER BY 1, 2, 3;\n",
+   "\n\\d gtest1\n",
+   "\n-- duplicate generated\nCREATE TABLE gtest_err_1 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED GENERATED ALWAYS AS (a * 3) STORED);\n",
+   "\n-- references to other generated columns, including self-references\nCREATE TABLE gtest_err_2a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (b * 2) STORED);\n",
+   "CREATE TABLE gtest_err_2b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (b * 3) STORED);\n",
+   "-- a whole-row var is a self-reference on steroids, so disallow that too\nCREATE TABLE gtest_err_2c (a int PRIMARY KEY,\n    b int GENERATED ALWAYS AS (num_nulls(gtest_err_2c)) STORED);\n",
+   "\n-- invalid reference\nCREATE TABLE gtest_err_3 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (c * 2) STORED);\n",
+   "\n-- generation expression must be immutable\nCREATE TABLE gtest_err_4 (a int PRIMARY KEY, b double precision GENERATED ALWAYS AS (random()) STORED);\n",
+   "-- ... but be sure that the immutability test is accurate\nCREATE TABLE gtest2 (a int, b text GENERATED ALWAYS AS (a || ' sec') STORED);\n",
+   "DROP TABLE gtest2;\n",
+   "\n-- cannot have default/identity and generated\nCREATE TABLE gtest_err_5a (a int PRIMARY KEY, b int DEFAULT 5 GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "CREATE TABLE gtest_err_5b (a int PRIMARY KEY, b int GENERATED ALWAYS AS identity GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "\n-- reference to system column not allowed in generated column\n-- (except tableoid, which we test below)\nCREATE TABLE gtest_err_6a (a int PRIMARY KEY, b bool GENERATED ALWAYS AS (xmin <> 37) STORED);\n",
+   "\n-- various prohibited constructs\nCREATE TABLE gtest_err_7a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (avg(a)) STORED);\n",
+   "CREATE TABLE gtest_err_7b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (row_number() OVER (ORDER BY a)) STORED);\n",
+   "CREATE TABLE gtest_err_7c (a int PRIMARY KEY, b int GENERATED ALWAYS AS ((SELECT a)) STORED);\n",
+   "CREATE TABLE gtest_err_7d (a int PRIMARY KEY, b int GENERATED ALWAYS AS (generate_series(1, a)) STORED);\n",
+   "\n-- GENERATED BY DEFAULT not allowed\nCREATE TABLE gtest_err_8 (a int PRIMARY KEY, b int GENERATED BY DEFAULT AS (a * 2) STORED);\n",
+   "\nINSERT INTO gtest1 VALUES (1);\n",
+   "INSERT INTO gtest1 VALUES (2, DEFAULT);  -- ok\n",
+   "INSERT INTO gtest1 VALUES (3, 33);  -- error\n",
+   "INSERT INTO gtest1 VALUES (3, 33), (4, 44);  -- error\n",
+   "INSERT INTO gtest1 VALUES (3, DEFAULT), (4, 44);  -- error\n",
+   "INSERT INTO gtest1 VALUES (3, 33), (4, DEFAULT);  -- error\n",
+   "INSERT INTO gtest1 VALUES (3, DEFAULT), (4, DEFAULT);  -- ok\n",
+   "\nSELECT * FROM gtest1 ORDER BY a;\n",
+   "SELECT gtest1 FROM gtest1 ORDER BY a;  -- whole-row reference\n",
+   "SELECT a, (SELECT gtest1.b) FROM gtest1 ORDER BY a;  -- sublink\n",
+   "DELETE FROM gtest1 WHERE a >= 3;\n",
+   "\nUPDATE gtest1 SET b = DEFAULT WHERE a = 1;\n",
+   "UPDATE gtest1 SET b = 11 WHERE a = 1;  -- error\n",
+   "\nSELECT * FROM gtest1 ORDER BY a;\n",
+   "\nSELECT a, b, b * 2 AS b2 FROM gtest1 ORDER BY a;\n",
+   "SELECT a, b FROM gtest1 WHERE b = 4 ORDER BY a;\n",
+   "\n-- test that overflow error happens on write\nINSERT INTO gtest1 VALUES (2000000000);\n",
+   "SELECT * FROM gtest1;\n",
+   "DELETE FROM gtest1 WHERE a = 2000000000;\n",
+   "\n-- test with joins\nCREATE TABLE gtestx (x int, y int);\n",
+   "INSERT INTO gtestx VALUES (11, 1), (22, 2), (33, 3);\n",
+   "SELECT * FROM gtestx, gtest1 WHERE gtestx.y = gtest1.a;\n",
+   "DROP TABLE gtestx;\n",
+   "\n-- test UPDATE/DELETE quals\nSELECT * FROM gtest1 ORDER BY a;\n",
+   "UPDATE gtest1 SET a = 3 WHERE b = 4 RETURNING old.*, new.*;\n",
+   "SELECT * FROM gtest1 ORDER BY a;\n",
+   "DELETE FROM gtest1 WHERE b = 2;\n",
+   "SELECT * FROM gtest1 ORDER BY a;\n",
+   "\n-- test MERGE\nCREATE TABLE gtestm (\n  id int PRIMARY KEY,\n  f1 int,\n  f2 int,\n  f3 int GENERATED ALWAYS AS (f1 * 2) STORED,\n  f4 int GENERATED ALWAYS AS (f2 * 2) STORED\n);\n",
+   "INSERT INTO gtestm VALUES (1, 5, 100);\n",
+   "MERGE INTO gtestm t USING (VALUES (1, 10), (2, 20)) v(id, f1) ON t.id = v.id\n  WHEN MATCHED THEN UPDATE SET f1 = v.f1\n  WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.f1, 200)\n  RETURNING merge_action(), old.*, new.*;\n",
+   "SELECT * FROM gtestm ORDER BY id;\n",
+   "DROP TABLE gtestm;\n",
+   "\nCREATE TABLE gtestm (\n  a int PRIMARY KEY,\n  b int GENERATED ALWAYS AS (a * 2) STORED\n);\n",
+   "INSERT INTO gtestm (a) SELECT g FROM generate_series(1, 10) g;\n",
+   "MERGE INTO gtestm t USING gtestm AS s ON 2 * t.a = s.b WHEN MATCHED THEN DELETE RETURNING *;\n",
+   "DROP TABLE gtestm;\n",
+   "\n-- views\nCREATE VIEW gtest1v AS SELECT * FROM gtest1;\n",
+   "SELECT * FROM gtest1v;\n",
+   "INSERT INTO gtest1v VALUES (4, 8);  -- error\n",
+   "INSERT INTO gtest1v VALUES (5, DEFAULT);  -- ok\n",
+   "INSERT INTO gtest1v VALUES (6, 66), (7, 77);  -- error\n",
+   "INSERT INTO gtest1v VALUES (6, DEFAULT), (7, 77);  -- error\n",
+   "INSERT INTO gtest1v VALUES (6, 66), (7, DEFAULT);  -- error\n",
+   "INSERT INTO gtest1v VALUES (6, DEFAULT), (7, DEFAULT);  -- ok\n",
+   "\nALTER VIEW gtest1v ALTER COLUMN b SET DEFAULT 100;\n",
+   "INSERT INTO gtest1v VALUES (8, DEFAULT);  -- error\n",
+   "INSERT INTO gtest1v VALUES (8, DEFAULT), (9, DEFAULT);  -- error\n",
+   "\nSELECT * FROM gtest1v;\n",
+   "DELETE FROM gtest1v WHERE a >= 5;\n",
+   "DROP VIEW gtest1v;\n",
+   "\n-- CTEs\nWITH foo AS (SELECT * FROM gtest1) SELECT * FROM foo;\n",
+   "\n-- inheritance\nCREATE TABLE gtest1_1 () INHERITS (gtest1);\n",
+   "SELECT * FROM gtest1_1;\n",
+   "\\d gtest1_1\n",
+   "INSERT INTO gtest1_1 VALUES (4);\n",
+   "SELECT * FROM gtest1_1;\n",
+   "SELECT * FROM gtest1;\n",
+   "\n-- can't have generated column that is a child of normal column\nCREATE TABLE gtest_normal (a int, b int);\n",
+   "CREATE TABLE gtest_normal_child (a int, b int GENERATED ALWAYS AS (a * 2) STORED) INHERITS (gtest_normal);  -- error\n",
+   "CREATE TABLE gtest_normal_child (a int, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "ALTER TABLE gtest_normal_child INHERIT gtest_normal;  -- error\n",
+   "DROP TABLE gtest_normal, gtest_normal_child;\n",
+   "\n-- test inheritance mismatches between parent and child\nCREATE TABLE gtestx (x int, b int DEFAULT 10) INHERITS (gtest1);  -- error\n",
+   "CREATE TABLE gtestx (x int, b int GENERATED ALWAYS AS IDENTITY) INHERITS (gtest1);  -- error\n",
+   "CREATE TABLE gtestx (x int, b int GENERATED ALWAYS AS (a * 22) VIRTUAL) INHERITS (gtest1);  -- error\n",
+   "CREATE TABLE gtestx (x int, b int GENERATED ALWAYS AS (a * 22) STORED) INHERITS (gtest1);  -- ok, overrides parent\n",
+   "\\d+ gtestx\n",
+   "INSERT INTO gtestx (a, x) VALUES (11, 22);\n",
+   "SELECT * FROM gtest1;\n",
+   "SELECT * FROM gtestx;\n",
+   "\nCREATE TABLE gtestxx_1 (a int NOT NULL, b int);\n",
+   "ALTER TABLE gtestxx_1 INHERIT gtest1;  -- error\n",
+   "CREATE TABLE gtestxx_3 (a int NOT NULL, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "ALTER TABLE gtestxx_3 INHERIT gtest1;  -- ok\n",
+   "CREATE TABLE gtestxx_4 (b int GENERATED ALWAYS AS (a * 2) STORED, a int NOT NULL);\n",
+   "ALTER TABLE gtestxx_4 INHERIT gtest1;  -- ok\n",
+   "\n-- test multiple inheritance mismatches\nCREATE TABLE gtesty (x int, b int DEFAULT 55);\n",
+   "CREATE TABLE gtest1_y () INHERITS (gtest0, gtesty);  -- error\n",
+   "DROP TABLE gtesty;\n",
+   "\nCREATE TABLE gtesty (x int, b int);\n",
+   "CREATE TABLE gtest1_y () INHERITS (gtest1, gtesty);  -- error\n",
+   "DROP TABLE gtesty;\n",
+   "\nCREATE TABLE gtesty (x int, b int GENERATED ALWAYS AS (x * 22) STORED);\n",
+   "CREATE TABLE gtest1_y () INHERITS (gtest1, gtesty);  -- error\n",
+   "CREATE TABLE gtest1_y (b int GENERATED ALWAYS AS (x + 1) STORED) INHERITS (gtest1, gtesty);  -- ok\n",
+   "\\d gtest1_y\n",
+   "\n-- test correct handling of GENERATED column that's only in child\nCREATE TABLE gtestp (f1 int);\n",
+   "CREATE TABLE gtestc (f2 int GENERATED ALWAYS AS (f1+1) STORED) INHERITS(gtestp);\n",
+   "INSERT INTO gtestc values(42);\n",
+   "TABLE gtestc;\n",
+   "UPDATE gtestp SET f1 = f1 * 10;\n",
+   "TABLE gtestc;\n",
+   "DROP TABLE gtestp CASCADE;\n",
+   "\n-- test stored update\nCREATE TABLE gtest3 (a int, b int GENERATED ALWAYS AS (a * 3) STORED);\n",
+   "INSERT INTO gtest3 (a) VALUES (1), (2), (3), (NULL);\n",
+   "SELECT * FROM gtest3 ORDER BY a;\n",
+   "UPDATE gtest3 SET a = 22 WHERE a = 2;\n",
+   "SELECT * FROM gtest3 ORDER BY a;\n",
+   "\nCREATE TABLE gtest3a (a text, b text GENERATED ALWAYS AS (a || '+' || a) STORED);\n",
+   "INSERT INTO gtest3a (a) VALUES ('a'), ('b'), ('c'), (NULL);\n",
+   "SELECT * FROM gtest3a ORDER BY a;\n",
+   "UPDATE gtest3a SET a = 'bb' WHERE a = 'b';\n",
+   "SELECT * FROM gtest3a ORDER BY a;\n",
+   "\n-- COPY\nTRUNCATE gtest1;\n",
+   "INSERT INTO gtest1 (a) VALUES (1), (2);\n",
+   "\nCOPY gtest1 TO stdout;\n",
+   "\nCOPY gtest1 (a, b) TO stdout;\n",
+   "\nCOPY gtest1 FROM stdin;\n3\n4\n\\.\n",
+   "\nCOPY gtest1 (a, b) FROM stdin;\n",
+   "\nCOPY gtest1 FROM stdin WHERE b <> 10;\n",
+   "\nCOPY gtest1 FROM stdin WHERE gtest1 IS NULL;\n",
+   "\nSELECT * FROM gtest1 ORDER BY a;\n",
+   "\nTRUNCATE gtest3;\n",
+   "INSERT INTO gtest3 (a) VALUES (1), (2);\n",
+   "\nCOPY gtest3 TO stdout;\n",
+   "\nCOPY gtest3 (a, b) TO stdout;\n",
+   "\nCOPY gtest3 FROM stdin;\n3\n4\n\\.\n",
+   "\nCOPY gtest3 (a, b) FROM stdin;\n",
+   "\nSELECT * FROM gtest3 ORDER BY a;\n",
+   "\n-- COPY JSON should exclude generated columns, same as text/CSV\nCOPY gtest1 TO stdout WITH (FORMAT json);\n",
+   "\n-- null values\nCREATE TABLE gtest2 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (NULL) STORED);\n",
+   "INSERT INTO gtest2 VALUES (1);\n",
+   "SELECT * FROM gtest2;\n",
+   "\n-- simple column reference for varlena types\nCREATE TABLE gtest_varlena (a varchar, b varchar GENERATED ALWAYS AS (a) STORED);\n",
+   "INSERT INTO gtest_varlena (a) VALUES('01234567890123456789');\n",
+   "INSERT INTO gtest_varlena (a) VALUES(NULL);\n",
+   "SELECT * FROM gtest_varlena ORDER BY a;\n",
+   "DROP TABLE gtest_varlena;\n",
+   "\n-- composite types\nCREATE TYPE double_int as (a int, b int);\n",
+   "CREATE TABLE gtest4 (\n    a int,\n    b double_int GENERATED ALWAYS AS ((a * 2, a * 3)) STORED\n);\n",
+   "INSERT INTO gtest4 VALUES (1), (6);\n",
+   "SELECT * FROM gtest4;\n",
+   "\nDROP TABLE gtest4;\n",
+   "DROP TYPE double_int;\n",
+   "\n-- using tableoid is allowed\nCREATE TABLE gtest_tableoid (\n  a int PRIMARY KEY,\n  b bool GENERATED ALWAYS AS (tableoid = 'gtest_tableoid'::regclass) STORED\n);\n",
+   "INSERT INTO gtest_tableoid VALUES (1), (2);\n",
+   "ALTER TABLE gtest_tableoid ADD COLUMN\n  c regclass GENERATED ALWAYS AS (tableoid) STORED;\n",
+   "SELECT * FROM gtest_tableoid;\n",
+   "\n-- drop column behavior\nCREATE TABLE gtest10 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (b * 2) STORED);\n",
+   "ALTER TABLE gtest10 DROP COLUMN b;  -- fails\n",
+   "ALTER TABLE gtest10 DROP COLUMN b CASCADE;  -- drops c too\n",
+   "\n\\d gtest10\n",
+   "\nCREATE TABLE gtest10a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "ALTER TABLE gtest10a DROP COLUMN b;\n",
+   "INSERT INTO gtest10a (a) VALUES (1);\n",
+   "\n-- privileges\nCREATE USER regress_user11;\n",
+   "\nCREATE TABLE gtest11 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (b * 2) STORED);\n",
+   "INSERT INTO gtest11 VALUES (1, 10), (2, 20);\n",
+   "GRANT SELECT (a, c) ON gtest11 TO regress_user11;\n",
+   "\nCREATE FUNCTION gf1(a int) RETURNS int AS $$ SELECT a * 3 $$ IMMUTABLE LANGUAGE SQL;\n",
+   "REVOKE ALL ON FUNCTION gf1(int) FROM PUBLIC;\n",
+   "\nCREATE TABLE gtest12 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (gf1(b)) STORED);\n",
+   "INSERT INTO gtest12 VALUES (1, 10), (2, 20);\n",
+   "GRANT SELECT (a, c), INSERT ON gtest12 TO regress_user11;\n",
+   "\nSET ROLE regress_user11;\n",
+   "SELECT a, b FROM gtest11;  -- not allowed\n",
+   "SELECT a, c FROM gtest11;  -- allowed\n",
+   "SELECT gf1(10);  -- not allowed\n",
+   "INSERT INTO gtest12 VALUES (3, 30), (4, 40);  -- currently not allowed because of function permissions, should arguably be allowed\n",
+   "SELECT a, c FROM gtest12;  -- allowed (does not actually invoke the function)\n",
+   "RESET ROLE;\n",
+   "\nDROP FUNCTION gf1(int);  -- fail\n",
+   "DROP TABLE gtest11, gtest12;\n",
+   "DROP FUNCTION gf1(int);\n",
+   "DROP USER regress_user11;\n",
+   "\n-- check constraints\nCREATE TABLE gtest20 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED CHECK (b < 50));\n",
+   "INSERT INTO gtest20 (a) VALUES (10);  -- ok\n",
+   "INSERT INTO gtest20 (a) VALUES (30);  -- violates constraint\n",
+   "\nALTER TABLE gtest20 ALTER COLUMN b SET EXPRESSION AS (a * 100);  -- violates constraint\n",
+   "ALTER TABLE gtest20 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- ok\n",
+   "\nCREATE TABLE gtest20a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "INSERT INTO gtest20a (a) VALUES (10);\n",
+   "INSERT INTO gtest20a (a) VALUES (30);\n",
+   "ALTER TABLE gtest20a ADD CHECK (b < 50);  -- fails on existing row\n",
+   "-- table rewrite cases\nALTER TABLE gtest20a ADD COLUMN c float8 DEFAULT random() CHECK (b < 50); -- fails on existing row\n",
+   "ALTER TABLE gtest20a ADD COLUMN c float8 DEFAULT random() CHECK (b < 61); -- ok\n",
+   "\nCREATE TABLE gtest20b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "INSERT INTO gtest20b (a) VALUES (10);\n",
+   "INSERT INTO gtest20b (a) VALUES (30);\n",
+   "ALTER TABLE gtest20b ADD CONSTRAINT chk CHECK (b < 50) NOT VALID;\n",
+   "ALTER TABLE gtest20b VALIDATE CONSTRAINT chk;  -- fails on existing row\n",
+   "\n-- check with whole-row reference\nCREATE TABLE gtest20c (a int, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "ALTER TABLE gtest20c ADD CONSTRAINT whole_row_check CHECK (gtest20c IS NOT NULL);\n",
+   "INSERT INTO gtest20c VALUES (1);  -- ok\n",
+   "INSERT INTO gtest20c VALUES (NULL);  -- fails\n",
+   "ALTER TABLE gtest20c ALTER COLUMN b SET EXPRESSION AS (NULL::int);  -- violates constraint\n",
+   "\n-- index with whole-row reference needs rebuild\nCREATE TABLE gtest20d (a int, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "INSERT INTO gtest20d VALUES (1), (1);\n",
+   "CREATE INDEX gtest20d_idx1 ON gtest20d (a) WHERE gtest20d = ROW (1, 2);\n",
+   "\nALTER TABLE gtest20d ALTER COLUMN b SET EXPRESSION AS (a * 2::bigint);  -- index rebuild\n",
+   "CREATE INDEX gtest20d_idx2 ON gtest20d ((gtest20d = ROW (1, 2)));\n",
+   "ALTER TABLE gtest20d ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- index rebuild\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- keep these tests aligned with generated_virtual.sql\nCREATE SCHEMA generated_stored_tests;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "GRANT USAGE ON SCHEMA generated_stored_tests TO PUBLIC;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SET search_path = generated_stored_tests;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE TABLE gtest0 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (55) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE gtest1 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT table_name, column_name, column_default, is_nullable, is_generated, generation_expression FROM information_schema.columns WHERE table_schema = 'generated_stored_tests' ORDER BY 1, 2;\n table_name | column_name | column_default | is_nullable | is_generated | generation_expression \n------------+-------------+----------------+-------------+--------------+-----------------------\n gtest0     | a           |                | NO          | NEVER        | \n gtest0     | b           |                | YES         | ALWAYS       | 55\n gtest1     | a           |                | NO          | NEVER        | \n gtest1     | b           |                | YES         | ALWAYS       | (a * 2)\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT table_name, column_name, dependent_column FROM information_schema.column_column_usage WHERE table_schema = 'generated_stored_tests' ORDER BY 1, 2, 3;\n table_name | column_name | dependent_column \n------------+-------------+------------------\n gtest1     | a           | b\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "\\d gtest1\n                    Table \"generated_stored_tests.gtest1\"\n Column |  Type   | Collation | Nullable |              Default               \n--------+---------+-----------+----------+------------------------------------\n a      | integer |           | not null | \n b      | integer |           |          | generated always as (a * 2) stored\nIndexes:\n    \"gtest1_pkey\" PRIMARY KEY, btree (a)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- duplicate generated\nCREATE TABLE gtest_err_1 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED GENERATED ALWAYS AS (a * 3) STORED);\nERROR:  multiple generation clauses specified for column \"b\" of table \"gtest_err_1\"\nLINE 1: ...ARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED GENERATED ...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- references to other generated columns, including self-references\nCREATE TABLE gtest_err_2a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (b * 2) STORED);\nERROR:  cannot use generated column \"b\" in column generation expression\nLINE 1: ...2a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (b * 2) STO...\n                                                             ^\nDETAIL:  A generated column cannot reference another generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE TABLE gtest_err_2b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (b * 3) STORED);\nERROR:  cannot use generated column \"b\" in column generation expression\nLINE 1: ...AYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (b * 3) STO...\n                                                             ^\nDETAIL:  A generated column cannot reference another generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- a whole-row var is a self-reference on steroids, so disallow that too\nCREATE TABLE gtest_err_2c (a int PRIMARY KEY,\n    b int GENERATED ALWAYS AS (num_nulls(gtest_err_2c)) STORED);\nERROR:  cannot use whole-row variable in column generation expression\nLINE 2:     b int GENERATED ALWAYS AS (num_nulls(gtest_err_2c)) STOR...\n                                                 ^\nDETAIL:  This would cause the generated column to depend on its own value.\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- invalid reference\nCREATE TABLE gtest_err_3 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (c * 2) STORED);\nERROR:  column \"c\" does not exist\nLINE 1: ..._3 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (c * 2) STO...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- generation expression must be immutable\nCREATE TABLE gtest_err_4 (a int PRIMARY KEY, b double precision GENERATED ALWAYS AS (random()) STORED);\nERROR:  generation expression is not immutable\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- ... but be sure that the immutability test is accurate\nCREATE TABLE gtest2 (a int, b text GENERATED ALWAYS AS (a || ' sec') STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "DROP TABLE gtest2;\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- cannot have default/identity and generated\nCREATE TABLE gtest_err_5a (a int PRIMARY KEY, b int DEFAULT 5 GENERATED ALWAYS AS (a * 2) STORED);\nERROR:  both default and generation expression specified for column \"b\" of table \"gtest_err_5a\"\nLINE 1: ... gtest_err_5a (a int PRIMARY KEY, b int DEFAULT 5 GENERATED ...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "CREATE TABLE gtest_err_5b (a int PRIMARY KEY, b int GENERATED ALWAYS AS identity GENERATED ALWAYS AS (a * 2) STORED);\nERROR:  both identity and generation expression specified for column \"b\" of table \"gtest_err_5b\"\nLINE 1: ...t PRIMARY KEY, b int GENERATED ALWAYS AS identity GENERATED ...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- reference to system column not allowed in generated column\n-- (except tableoid, which we test below)\nCREATE TABLE gtest_err_6a (a int PRIMARY KEY, b bool GENERATED ALWAYS AS (xmin <> 37) STORED);\nERROR:  cannot use system column \"xmin\" in column generation expression\nLINE 1: ...a (a int PRIMARY KEY, b bool GENERATED ALWAYS AS (xmin <> 37...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- various prohibited constructs\nCREATE TABLE gtest_err_7a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (avg(a)) STORED);\nERROR:  aggregate functions are not allowed in column generation expressions\nLINE 1: ...7a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (avg(a)) ST...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "CREATE TABLE gtest_err_7b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (row_number() OVER (ORDER BY a)) STORED);\nERROR:  window functions are not allowed in column generation expressions\nLINE 1: ...7b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (row_number...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "CREATE TABLE gtest_err_7c (a int PRIMARY KEY, b int GENERATED ALWAYS AS ((SELECT a)) STORED);\nERROR:  cannot use subquery in column generation expression\nLINE 1: ...7c (a int PRIMARY KEY, b int GENERATED ALWAYS AS ((SELECT a)...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "CREATE TABLE gtest_err_7d (a int PRIMARY KEY, b int GENERATED ALWAYS AS (generate_series(1, a)) STORED);\nERROR:  set-returning functions are not allowed in column generation expressions\nLINE 1: ...7d (a int PRIMARY KEY, b int GENERATED ALWAYS AS (generate_s...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- GENERATED BY DEFAULT not allowed\nCREATE TABLE gtest_err_8 (a int PRIMARY KEY, b int GENERATED BY DEFAULT AS (a * 2) STORED);\nERROR:  for a generated column, GENERATED ALWAYS must be specified\nLINE 1: ...E gtest_err_8 (a int PRIMARY KEY, b int GENERATED BY DEFAULT...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "INSERT INTO gtest1 VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "INSERT INTO gtest1 VALUES (2, DEFAULT);  -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "INSERT INTO gtest1 VALUES (3, 33);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "INSERT INTO gtest1 VALUES (3, 33), (4, 44);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "INSERT INTO gtest1 VALUES (3, DEFAULT), (4, 44);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "INSERT INTO gtest1 VALUES (3, 33), (4, DEFAULT);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "INSERT INTO gtest1 VALUES (3, DEFAULT), (4, DEFAULT);  -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT * FROM gtest1 ORDER BY a;\n a | b \n---+---\n 1 | 2\n 2 | 4\n 3 | 6\n 4 | 8\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT gtest1 FROM gtest1 ORDER BY a;  -- whole-row reference\n gtest1 \n--------\n (1,2)\n (2,4)\n (3,6)\n (4,8)\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT a, (SELECT gtest1.b) FROM gtest1 ORDER BY a;  -- sublink\n a | b \n---+---\n 1 | 2\n 2 | 4\n 3 | 6\n 4 | 8\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "DELETE FROM gtest1 WHERE a >= 3;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "UPDATE gtest1 SET b = DEFAULT WHERE a = 1;\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "UPDATE gtest1 SET b = 11 WHERE a = 1;  -- error\nERROR:  column \"b\" can only be updated to DEFAULT\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT * FROM gtest1 ORDER BY a;\n a | b \n---+---\n 1 | 2\n 2 | 4\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT a, b, b * 2 AS b2 FROM gtest1 ORDER BY a;\n a | b | b2 \n---+---+----\n 1 | 2 |  4\n 2 | 4 |  8\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT a, b FROM gtest1 WHERE b = 4 ORDER BY a;\n a | b \n---+---\n 2 | 4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "-- test that overflow error happens on write\nINSERT INTO gtest1 VALUES (2000000000);\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "SELECT * FROM gtest1;\n a | b \n---+---\n 2 | 4\n 1 | 2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "DELETE FROM gtest1 WHERE a = 2000000000;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "-- test with joins\nCREATE TABLE gtestx (x int, y int);\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "INSERT INTO gtestx VALUES (11, 1), (22, 2), (33, 3);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "SELECT * FROM gtestx, gtest1 WHERE gtestx.y = gtest1.a;\n x  | y | a | b \n----+---+---+---\n 11 | 1 | 1 | 2\n 22 | 2 | 2 | 4\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "DROP TABLE gtestx;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "-- test UPDATE/DELETE quals\nSELECT * FROM gtest1 ORDER BY a;\n a | b \n---+---\n 1 | 2\n 2 | 4\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "UPDATE gtest1 SET a = 3 WHERE b = 4 RETURNING old.*, new.*;\n a | b | a | b \n---+---+---+---\n 2 | 4 | 3 | 6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "SELECT * FROM gtest1 ORDER BY a;\n a | b \n---+---\n 1 | 2\n 3 | 6\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "DELETE FROM gtest1 WHERE b = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT * FROM gtest1 ORDER BY a;\n a | b \n---+---\n 3 | 6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- test MERGE\nCREATE TABLE gtestm (\n  id int PRIMARY KEY,\n  f1 int,\n  f2 int,\n  f3 int GENERATED ALWAYS AS (f1 * 2) STORED,\n  f4 int GENERATED ALWAYS AS (f2 * 2) STORED\n);\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "INSERT INTO gtestm VALUES (1, 5, 100);\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "MERGE INTO gtestm t USING (VALUES (1, 10), (2, 20)) v(id, f1) ON t.id = v.id\n  WHEN MATCHED THEN UPDATE SET f1 = v.f1\n  WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.f1, 200)\n  RETURNING merge_action(), old.*, new.*;\n merge_action | id | f1 | f2  | f3 | f4  | id | f1 | f2  | f3 | f4  \n--------------+----+----+-----+----+-----+----+----+-----+----+-----\n UPDATE       |  1 |  5 | 100 | 10 | 200 |  1 | 10 | 100 | 20 | 200\n INSERT       |    |    |     |    |     |  2 | 20 | 200 | 40 | 400\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "SELECT * FROM gtestm ORDER BY id;\n id | f1 | f2  | f3 | f4  \n----+----+-----+----+-----\n  1 | 10 | 100 | 20 | 200\n  2 | 20 | 200 | 40 | 400\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "DROP TABLE gtestm;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "CREATE TABLE gtestm (\n  a int PRIMARY KEY,\n  b int GENERATED ALWAYS AS (a * 2) STORED\n);\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "INSERT INTO gtestm (a) SELECT g FROM generate_series(1, 10) g;\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "MERGE INTO gtestm t USING gtestm AS s ON 2 * t.a = s.b WHEN MATCHED THEN DELETE RETURNING *;\n a  | b  | a  | b  \n----+----+----+----\n  1 |  2 |  1 |  2\n  2 |  4 |  2 |  4\n  3 |  6 |  3 |  6\n  4 |  8 |  4 |  8\n  5 | 10 |  5 | 10\n  6 | 12 |  6 | 12\n  7 | 14 |  7 | 14\n  8 | 16 |  8 | 16\n  9 | 18 |  9 | 18\n 10 | 20 | 10 | 20\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "DROP TABLE gtestm;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- views\nCREATE VIEW gtest1v AS SELECT * FROM gtest1;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SELECT * FROM gtest1v;\n a | b \n---+---\n 3 | 6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "INSERT INTO gtest1v VALUES (4, 8);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "INSERT INTO gtest1v VALUES (5, DEFAULT);  -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "INSERT INTO gtest1v VALUES (6, 66), (7, 77);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "INSERT INTO gtest1v VALUES (6, DEFAULT), (7, 77);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "INSERT INTO gtest1v VALUES (6, 66), (7, DEFAULT);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "INSERT INTO gtest1v VALUES (6, DEFAULT), (7, DEFAULT);  -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "ALTER VIEW gtest1v ALTER COLUMN b SET DEFAULT 100;\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "INSERT INTO gtest1v VALUES (8, DEFAULT);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "INSERT INTO gtest1v VALUES (8, DEFAULT), (9, DEFAULT);  -- error\nERROR:  cannot insert a non-DEFAULT value into column \"b\"\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "SELECT * FROM gtest1v;\n a | b  \n---+----\n 3 |  6\n 5 | 10\n 6 | 12\n 7 | 14\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "DELETE FROM gtest1v WHERE a >= 5;\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "DROP VIEW gtest1v;\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "-- CTEs\nWITH foo AS (SELECT * FROM gtest1) SELECT * FROM foo;\n a | b \n---+---\n 3 | 6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "-- inheritance\nCREATE TABLE gtest1_1 () INHERITS (gtest1);\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "SELECT * FROM gtest1_1;\n a | b \n---+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "\\d gtest1_1\n                   Table \"generated_stored_tests.gtest1_1\"\n Column |  Type   | Collation | Nullable |              Default               \n--------+---------+-----------+----------+------------------------------------\n a      | integer |           | not null | \n b      | integer |           |          | generated always as (a * 2) stored\nInherits:\n    gtest1\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "INSERT INTO gtest1_1 VALUES (4);\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "SELECT * FROM gtest1_1;\n a | b \n---+---\n 4 | 8\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "SELECT * FROM gtest1;\n a | b \n---+---\n 3 | 6\n 4 | 8\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "-- can't have generated column that is a child of normal column\nCREATE TABLE gtest_normal (a int, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "CREATE TABLE gtest_normal_child (a int, b int GENERATED ALWAYS AS (a * 2) STORED) INHERITS (gtest_normal);  -- error\nNOTICE:  merging column \"a\" with inherited definition\nNOTICE:  merging column \"b\" with inherited definition\nERROR:  child column \"b\" specifies generation expression\nHINT:  A child table column cannot be generated unless its parent column is.\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "CREATE TABLE gtest_normal_child (a int, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "ALTER TABLE gtest_normal_child INHERIT gtest_normal;  -- error\nERROR:  column \"b\" in child table must not be a generated column\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "DROP TABLE gtest_normal, gtest_normal_child;\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "-- test inheritance mismatches between parent and child\nCREATE TABLE gtestx (x int, b int DEFAULT 10) INHERITS (gtest1);  -- error\nNOTICE:  merging column \"b\" with inherited definition\nERROR:  column \"b\" inherits from generated column but specifies default\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "CREATE TABLE gtestx (x int, b int GENERATED ALWAYS AS IDENTITY) INHERITS (gtest1);  -- error\nNOTICE:  merging column \"b\" with inherited definition\nERROR:  column \"b\" inherits from generated column but specifies identity\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "CREATE TABLE gtestx (x int, b int GENERATED ALWAYS AS (a * 22) VIRTUAL) INHERITS (gtest1);  -- error\nNOTICE:  merging column \"b\" with inherited definition\nERROR:  column \"b\" inherits from generated column of different kind\nDETAIL:  Parent column is STORED, child column is VIRTUAL.\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "CREATE TABLE gtestx (x int, b int GENERATED ALWAYS AS (a * 22) STORED) INHERITS (gtest1);  -- ok, overrides parent\nNOTICE:  merging column \"b\" with inherited definition\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "\\d+ gtestx\n                                        Table \"generated_stored_tests.gtestx\"\n Column |  Type   | Collation | Nullable |               Default               | Storage | Stats target | Description \n--------+---------+-----------+----------+-------------------------------------+---------+--------------+-------------\n a      | integer |           | not null |                                     | plain   |              | \n b      | integer |           |          | generated always as (a * 22) stored | plain   |              | \n x      | integer |           |          |                                     | plain   |              | \nNot-null constraints:\n    \"gtest1_a_not_null\" NOT NULL \"a\" (inherited)\nInherits:\n    gtest1\n\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "INSERT INTO gtestx (a, x) VALUES (11, 22);\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "SELECT * FROM gtest1;\n a  |  b  \n----+-----\n  3 |   6\n  4 |   8\n 11 | 242\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "SELECT * FROM gtestx;\n a  |  b  | x  \n----+-----+----\n 11 | 242 | 22\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "CREATE TABLE gtestxx_1 (a int NOT NULL, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "ALTER TABLE gtestxx_1 INHERIT gtest1;  -- error\nERROR:  column \"b\" in child table must be a generated column\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "CREATE TABLE gtestxx_3 (a int NOT NULL, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "ALTER TABLE gtestxx_3 INHERIT gtest1;  -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "CREATE TABLE gtestxx_4 (b int GENERATED ALWAYS AS (a * 2) STORED, a int NOT NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "ALTER TABLE gtestxx_4 INHERIT gtest1;  -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "-- test multiple inheritance mismatches\nCREATE TABLE gtesty (x int, b int DEFAULT 55);\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "CREATE TABLE gtest1_y () INHERITS (gtest0, gtesty);  -- error\nNOTICE:  merging multiple inherited definitions of column \"b\"\nERROR:  inherited column \"b\" has a generation conflict\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "DROP TABLE gtesty;\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "CREATE TABLE gtesty (x int, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "CREATE TABLE gtest1_y () INHERITS (gtest1, gtesty);  -- error\nNOTICE:  merging multiple inherited definitions of column \"b\"\nERROR:  inherited column \"b\" has a generation conflict\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "DROP TABLE gtesty;\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "CREATE TABLE gtesty (x int, b int GENERATED ALWAYS AS (x * 22) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "CREATE TABLE gtest1_y () INHERITS (gtest1, gtesty);  -- error\nNOTICE:  merging multiple inherited definitions of column \"b\"\nERROR:  column \"b\" inherits conflicting generation expressions\nHINT:  To resolve the conflict, specify a generation expression explicitly.\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "CREATE TABLE gtest1_y (b int GENERATED ALWAYS AS (x + 1) STORED) INHERITS (gtest1, gtesty);  -- ok\nNOTICE:  merging multiple inherited definitions of column \"b\"\nNOTICE:  moving and merging column \"b\" with inherited definition\nDETAIL:  User-specified column moved to the position of the inherited column.\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "\\d gtest1_y\n                   Table \"generated_stored_tests.gtest1_y\"\n Column |  Type   | Collation | Nullable |              Default               \n--------+---------+-----------+----------+------------------------------------\n a      | integer |           | not null | \n b      | integer |           |          | generated always as (x + 1) stored\n x      | integer |           |          | \nInherits:\n    gtest1\n    gtesty\n\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "-- test correct handling of GENERATED column that's only in child\nCREATE TABLE gtestp (f1 int);\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "CREATE TABLE gtestc (f2 int GENERATED ALWAYS AS (f1+1) STORED) INHERITS(gtestp);\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "INSERT INTO gtestc values(42);\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "TABLE gtestc;\n f1 | f2 \n----+----\n 42 | 43\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "UPDATE gtestp SET f1 = f1 * 10;\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "TABLE gtestc;\n f1  | f2  \n-----+-----\n 420 | 421\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "DROP TABLE gtestp CASCADE;\nNOTICE:  drop cascades to table gtestc\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "-- test stored update\nCREATE TABLE gtest3 (a int, b int GENERATED ALWAYS AS (a * 3) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "INSERT INTO gtest3 (a) VALUES (1), (2), (3), (NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "SELECT * FROM gtest3 ORDER BY a;\n a | b \n---+---\n 1 | 3\n 2 | 6\n 3 | 9\n   |  \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "UPDATE gtest3 SET a = 22 WHERE a = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "SELECT * FROM gtest3 ORDER BY a;\n a  | b  \n----+----\n  1 |  3\n  3 |  9\n 22 | 66\n    |   \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "CREATE TABLE gtest3a (a text, b text GENERATED ALWAYS AS (a || '+' || a) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "INSERT INTO gtest3a (a) VALUES ('a'), ('b'), ('c'), (NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "SELECT * FROM gtest3a ORDER BY a;\n a |  b  \n---+-----\n a | a+a\n b | b+b\n c | c+c\n   | \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "UPDATE gtest3a SET a = 'bb' WHERE a = 'b';\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "SELECT * FROM gtest3a ORDER BY a;\n a  |   b   \n----+-------\n a  | a+a\n bb | bb+bb\n c  | c+c\n    | \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "-- COPY\nTRUNCATE gtest1;\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "INSERT INTO gtest1 (a) VALUES (1), (2);\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "COPY gtest1 TO stdout;\n1\n2\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "COPY gtest1 (a, b) TO stdout;\nERROR:  column \"b\" is a generated column\nDETAIL:  Generated columns cannot be used in COPY.\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "COPY gtest1 FROM stdin;\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "COPY gtest1 (a, b) FROM stdin;\nERROR:  column \"b\" is a generated column\nDETAIL:  Generated columns cannot be used in COPY.\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "COPY gtest1 FROM stdin WHERE b <> 10;\nERROR:  generated columns are not supported in COPY FROM WHERE conditions\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "COPY gtest1 FROM stdin WHERE gtest1 IS NULL;\nERROR:  generated columns are not supported in COPY FROM WHERE conditions\nDETAIL:  Column \"b\" is a generated column.\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "SELECT * FROM gtest1 ORDER BY a;\n a | b \n---+---\n 1 | 2\n 2 | 4\n 3 | 6\n 4 | 8\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "TRUNCATE gtest3;\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "INSERT INTO gtest3 (a) VALUES (1), (2);\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "COPY gtest3 TO stdout;\n1\n2\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "COPY gtest3 (a, b) TO stdout;\nERROR:  column \"b\" is a generated column\nDETAIL:  Generated columns cannot be used in COPY.\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "COPY gtest3 FROM stdin;\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "COPY gtest3 (a, b) FROM stdin;\nERROR:  column \"b\" is a generated column\nDETAIL:  Generated columns cannot be used in COPY.\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "SELECT * FROM gtest3 ORDER BY a;\n a | b  \n---+----\n 1 |  3\n 2 |  6\n 3 |  9\n 4 | 12\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "-- COPY JSON should exclude generated columns, same as text/CSV\nCOPY gtest1 TO stdout WITH (FORMAT json);\n{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n{\"a\":4}\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "-- null values\nCREATE TABLE gtest2 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (NULL) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "INSERT INTO gtest2 VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "SELECT * FROM gtest2;\n a | b \n---+---\n 1 |  \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "-- simple column reference for varlena types\nCREATE TABLE gtest_varlena (a varchar, b varchar GENERATED ALWAYS AS (a) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "INSERT INTO gtest_varlena (a) VALUES('01234567890123456789');\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "INSERT INTO gtest_varlena (a) VALUES(NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "SELECT * FROM gtest_varlena ORDER BY a;\n          a           |          b           \n----------------------+----------------------\n 01234567890123456789 | 01234567890123456789\n                      | \n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 152,
+    "expected": "DROP TABLE gtest_varlena;\n",
+    "judged": false
+   },
+   {
+    "step": 153,
+    "expected": "-- composite types\nCREATE TYPE double_int as (a int, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "CREATE TABLE gtest4 (\n    a int,\n    b double_int GENERATED ALWAYS AS ((a * 2, a * 3)) STORED\n);\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "INSERT INTO gtest4 VALUES (1), (6);\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "SELECT * FROM gtest4;\n a |    b    \n---+---------\n 1 | (2,3)\n 6 | (12,18)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 157,
+    "expected": "DROP TABLE gtest4;\n",
+    "judged": false
+   },
+   {
+    "step": 158,
+    "expected": "DROP TYPE double_int;\n",
+    "judged": false
+   },
+   {
+    "step": 159,
+    "expected": "-- using tableoid is allowed\nCREATE TABLE gtest_tableoid (\n  a int PRIMARY KEY,\n  b bool GENERATED ALWAYS AS (tableoid = 'gtest_tableoid'::regclass) STORED\n);\n",
+    "judged": false
+   },
+   {
+    "step": 160,
+    "expected": "INSERT INTO gtest_tableoid VALUES (1), (2);\n",
+    "judged": false
+   },
+   {
+    "step": 161,
+    "expected": "ALTER TABLE gtest_tableoid ADD COLUMN\n  c regclass GENERATED ALWAYS AS (tableoid) STORED;\n",
+    "judged": false
+   },
+   {
+    "step": 162,
+    "expected": "SELECT * FROM gtest_tableoid;\n a | b |       c        \n---+---+----------------\n 1 | t | gtest_tableoid\n 2 | t | gtest_tableoid\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 163,
+    "expected": "-- drop column behavior\nCREATE TABLE gtest10 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (b * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 164,
+    "expected": "ALTER TABLE gtest10 DROP COLUMN b;  -- fails\nERROR:  cannot drop column b of table gtest10 because other objects depend on it\nDETAIL:  column c of table gtest10 depends on column b of table gtest10\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.\n",
+    "judged": false
+   },
+   {
+    "step": 165,
+    "expected": "ALTER TABLE gtest10 DROP COLUMN b CASCADE;  -- drops c too\nNOTICE:  drop cascades to column c of table gtest10\n",
+    "judged": false
+   },
+   {
+    "step": 166,
+    "expected": "\\d gtest10\n      Table \"generated_stored_tests.gtest10\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           | not null | \nIndexes:\n    \"gtest10_pkey\" PRIMARY KEY, btree (a)\n\n",
+    "judged": false
+   },
+   {
+    "step": 167,
+    "expected": "CREATE TABLE gtest10a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 168,
+    "expected": "ALTER TABLE gtest10a DROP COLUMN b;\n",
+    "judged": false
+   },
+   {
+    "step": 169,
+    "expected": "INSERT INTO gtest10a (a) VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 170,
+    "expected": "-- privileges\nCREATE USER regress_user11;\n",
+    "judged": false
+   },
+   {
+    "step": 171,
+    "expected": "CREATE TABLE gtest11 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (b * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 172,
+    "expected": "INSERT INTO gtest11 VALUES (1, 10), (2, 20);\n",
+    "judged": false
+   },
+   {
+    "step": 173,
+    "expected": "GRANT SELECT (a, c) ON gtest11 TO regress_user11;\n",
+    "judged": false
+   },
+   {
+    "step": 174,
+    "expected": "CREATE FUNCTION gf1(a int) RETURNS int AS $$ SELECT a * 3 $$ IMMUTABLE LANGUAGE SQL;\n",
+    "judged": false
+   },
+   {
+    "step": 175,
+    "expected": "REVOKE ALL ON FUNCTION gf1(int) FROM PUBLIC;\n",
+    "judged": false
+   },
+   {
+    "step": 176,
+    "expected": "CREATE TABLE gtest12 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (gf1(b)) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 177,
+    "expected": "INSERT INTO gtest12 VALUES (1, 10), (2, 20);\n",
+    "judged": false
+   },
+   {
+    "step": 178,
+    "expected": "GRANT SELECT (a, c), INSERT ON gtest12 TO regress_user11;\n",
+    "judged": false
+   },
+   {
+    "step": 179,
+    "expected": "SET ROLE regress_user11;\n",
+    "judged": false
+   },
+   {
+    "step": 180,
+    "expected": "SELECT a, b FROM gtest11;  -- not allowed\nERROR:  permission denied for table gtest11\n",
+    "judged": false
+   },
+   {
+    "step": 181,
+    "expected": "SELECT a, c FROM gtest11;  -- allowed\n a | c  \n---+----\n 1 | 20\n 2 | 40\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 182,
+    "expected": "SELECT gf1(10);  -- not allowed\nERROR:  permission denied for function gf1\n",
+    "judged": false
+   },
+   {
+    "step": 183,
+    "expected": "INSERT INTO gtest12 VALUES (3, 30), (4, 40);  -- currently not allowed because of function permissions, should arguably be allowed\nERROR:  permission denied for function gf1\n",
+    "judged": false
+   },
+   {
+    "step": 184,
+    "expected": "SELECT a, c FROM gtest12;  -- allowed (does not actually invoke the function)\n a | c  \n---+----\n 1 | 30\n 2 | 60\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 185,
+    "expected": "RESET ROLE;\n",
+    "judged": false
+   },
+   {
+    "step": 186,
+    "expected": "DROP FUNCTION gf1(int);  -- fail\nERROR:  cannot drop function gf1(integer) because other objects depend on it\nDETAIL:  column c of table gtest12 depends on function gf1(integer)\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.\n",
+    "judged": false
+   },
+   {
+    "step": 187,
+    "expected": "DROP TABLE gtest11, gtest12;\n",
+    "judged": false
+   },
+   {
+    "step": 188,
+    "expected": "DROP FUNCTION gf1(int);\n",
+    "judged": false
+   },
+   {
+    "step": 189,
+    "expected": "DROP USER regress_user11;\n",
+    "judged": false
+   },
+   {
+    "step": 190,
+    "expected": "-- check constraints\nCREATE TABLE gtest20 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED CHECK (b < 50));\n",
+    "judged": false
+   },
+   {
+    "step": 191,
+    "expected": "INSERT INTO gtest20 (a) VALUES (10);  -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 192,
+    "expected": "INSERT INTO gtest20 (a) VALUES (30);  -- violates constraint\nERROR:  new row for relation \"gtest20\" violates check constraint \"gtest20_b_check\"\nDETAIL:  Failing row contains (30, 60).\n",
+    "judged": false
+   },
+   {
+    "step": 193,
+    "expected": "ALTER TABLE gtest20 ALTER COLUMN b SET EXPRESSION AS (a * 100);  -- violates constraint\nERROR:  check constraint \"gtest20_b_check\" of relation \"gtest20\" is violated by some row\n",
+    "judged": false
+   },
+   {
+    "step": 194,
+    "expected": "ALTER TABLE gtest20 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 195,
+    "expected": "CREATE TABLE gtest20a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 196,
+    "expected": "INSERT INTO gtest20a (a) VALUES (10);\n",
+    "judged": false
+   },
+   {
+    "step": 197,
+    "expected": "INSERT INTO gtest20a (a) VALUES (30);\n",
+    "judged": false
+   },
+   {
+    "step": 198,
+    "expected": "ALTER TABLE gtest20a ADD CHECK (b < 50);  -- fails on existing row\nERROR:  check constraint \"gtest20a_b_check\" of relation \"gtest20a\" is violated by some row\n",
+    "judged": false
+   },
+   {
+    "step": 199,
+    "expected": "-- table rewrite cases\nALTER TABLE gtest20a ADD COLUMN c float8 DEFAULT random() CHECK (b < 50); -- fails on existing row\nERROR:  check constraint \"gtest20a_b_check\" of relation \"gtest20a\" is violated by some row\n",
+    "judged": false
+   },
+   {
+    "step": 200,
+    "expected": "ALTER TABLE gtest20a ADD COLUMN c float8 DEFAULT random() CHECK (b < 61); -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 201,
+    "expected": "CREATE TABLE gtest20b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 202,
+    "expected": "INSERT INTO gtest20b (a) VALUES (10);\n",
+    "judged": false
+   },
+   {
+    "step": 203,
+    "expected": "INSERT INTO gtest20b (a) VALUES (30);\n",
+    "judged": false
+   },
+   {
+    "step": 204,
+    "expected": "ALTER TABLE gtest20b ADD CONSTRAINT chk CHECK (b < 50) NOT VALID;\n",
+    "judged": false
+   },
+   {
+    "step": 205,
+    "expected": "ALTER TABLE gtest20b VALIDATE CONSTRAINT chk;  -- fails on existing row\nERROR:  check constraint \"chk\" of relation \"gtest20b\" is violated by some row\n",
+    "judged": false
+   },
+   {
+    "step": 206,
+    "expected": "-- check with whole-row reference\nCREATE TABLE gtest20c (a int, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 207,
+    "expected": "ALTER TABLE gtest20c ADD CONSTRAINT whole_row_check CHECK (gtest20c IS NOT NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 208,
+    "expected": "INSERT INTO gtest20c VALUES (1);  -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 209,
+    "expected": "INSERT INTO gtest20c VALUES (NULL);  -- fails\nERROR:  new row for relation \"gtest20c\" violates check constraint \"whole_row_check\"\nDETAIL:  Failing row contains (null, null).\n",
+    "judged": false
+   },
+   {
+    "step": 210,
+    "expected": "ALTER TABLE gtest20c ALTER COLUMN b SET EXPRESSION AS (NULL::int);  -- violates constraint\nERROR:  check constraint \"whole_row_check\" of relation \"gtest20c\" is violated by some row\n",
+    "judged": true
+   },
+   {
+    "step": 211,
+    "expected": "-- index with whole-row reference needs rebuild\nCREATE TABLE gtest20d (a int, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+    "judged": true
+   },
+   {
+    "step": 212,
+    "expected": "INSERT INTO gtest20d VALUES (1), (1);\n",
+    "judged": true
+   },
+   {
+    "step": 213,
+    "expected": "CREATE INDEX gtest20d_idx1 ON gtest20d (a) WHERE gtest20d = ROW (1, 2);\n",
+    "judged": true
+   },
+   {
+    "step": 214,
+    "expected": "ALTER TABLE gtest20d ALTER COLUMN b SET EXPRESSION AS (a * 2::bigint);  -- index rebuild\n",
+    "judged": true
+   },
+   {
+    "step": 215,
+    "expected": "CREATE INDEX gtest20d_idx2 ON gtest20d ((gtest20d = ROW (1, 2)));\n",
+    "judged": true
+   },
+   {
+    "step": 216,
+    "expected": "ALTER TABLE gtest20d ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- index rebuild\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "a4639d64e2199885f8e995395b6fe874cb7228bf",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/test_setup.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- keep these tests aligned with generated_virtual.sql\n\n\nCREATE SCHEMA generated_stored_tests;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "GRANT USAGE ON SCHEMA generated_stored_tests TO PUBLIC;\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SET search_path = generated_stored_tests;\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE TABLE gtest0 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (55) STORED);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE TABLE gtest1 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nSELECT table_name, column_name, column_default, is_nullable, is_generated, generation_expression FROM information_schema.columns WHERE table_schema = 'generated_stored_tests' ORDER BY 1, 2;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nSELECT table_name, column_name, dependent_column FROM information_schema.column_column_usage WHERE table_schema = 'generated_stored_tests' ORDER BY 1, 2, 3;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n\\d gtest1\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- duplicate generated\nCREATE TABLE gtest_err_1 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED GENERATED ALWAYS AS (a * 3) STORED);\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- references to other generated columns, including self-references\nCREATE TABLE gtest_err_2a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (b * 2) STORED);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "CREATE TABLE gtest_err_2b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (b * 3) STORED);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "-- a whole-row var is a self-reference on steroids, so disallow that too\nCREATE TABLE gtest_err_2c (a int PRIMARY KEY,\n    b int GENERATED ALWAYS AS (num_nulls(gtest_err_2c)) STORED);\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- invalid reference\nCREATE TABLE gtest_err_3 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (c * 2) STORED);\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- generation expression must be immutable\nCREATE TABLE gtest_err_4 (a int PRIMARY KEY, b double precision GENERATED ALWAYS AS (random()) STORED);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "-- ... but be sure that the immutability test is accurate\nCREATE TABLE gtest2 (a int, b text GENERATED ALWAYS AS (a || ' sec') STORED);\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "DROP TABLE gtest2;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\n-- cannot have default/identity and generated\nCREATE TABLE gtest_err_5a (a int PRIMARY KEY, b int DEFAULT 5 GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "CREATE TABLE gtest_err_5b (a int PRIMARY KEY, b int GENERATED ALWAYS AS identity GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- reference to system column not allowed in generated column\n-- (except tableoid, which we test below)\nCREATE TABLE gtest_err_6a (a int PRIMARY KEY, b bool GENERATED ALWAYS AS (xmin <> 37) STORED);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- various prohibited constructs\nCREATE TABLE gtest_err_7a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (avg(a)) STORED);\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "CREATE TABLE gtest_err_7b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (row_number() OVER (ORDER BY a)) STORED);\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "CREATE TABLE gtest_err_7c (a int PRIMARY KEY, b int GENERATED ALWAYS AS ((SELECT a)) STORED);\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "CREATE TABLE gtest_err_7d (a int PRIMARY KEY, b int GENERATED ALWAYS AS (generate_series(1, a)) STORED);\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- GENERATED BY DEFAULT not allowed\nCREATE TABLE gtest_err_8 (a int PRIMARY KEY, b int GENERATED BY DEFAULT AS (a * 2) STORED);\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nINSERT INTO gtest1 VALUES (1);\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "INSERT INTO gtest1 VALUES (2, DEFAULT);  -- ok\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "INSERT INTO gtest1 VALUES (3, 33);  -- error\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "INSERT INTO gtest1 VALUES (3, 33), (4, 44);  -- error\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "INSERT INTO gtest1 VALUES (3, DEFAULT), (4, 44);  -- error\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "INSERT INTO gtest1 VALUES (3, 33), (4, DEFAULT);  -- error\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "INSERT INTO gtest1 VALUES (3, DEFAULT), (4, DEFAULT);  -- ok\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nSELECT * FROM gtest1 ORDER BY a;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT gtest1 FROM gtest1 ORDER BY a;  -- whole-row reference\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT a, (SELECT gtest1.b) FROM gtest1 ORDER BY a;  -- sublink\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "DELETE FROM gtest1 WHERE a >= 3;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nUPDATE gtest1 SET b = DEFAULT WHERE a = 1;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "UPDATE gtest1 SET b = 11 WHERE a = 1;  -- error\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nSELECT * FROM gtest1 ORDER BY a;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nSELECT a, b, b * 2 AS b2 FROM gtest1 ORDER BY a;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT a, b FROM gtest1 WHERE b = 4 ORDER BY a;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n-- test that overflow error happens on write\nINSERT INTO gtest1 VALUES (2000000000);\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SELECT * FROM gtest1;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "DELETE FROM gtest1 WHERE a = 2000000000;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\n-- test with joins\nCREATE TABLE gtestx (x int, y int);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "INSERT INTO gtestx VALUES (11, 1), (22, 2), (33, 3);\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT * FROM gtestx, gtest1 WHERE gtestx.y = gtest1.a;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "DROP TABLE gtestx;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\n-- test UPDATE/DELETE quals\nSELECT * FROM gtest1 ORDER BY a;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "UPDATE gtest1 SET a = 3 WHERE b = 4 RETURNING old.*, new.*;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT * FROM gtest1 ORDER BY a;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "DELETE FROM gtest1 WHERE b = 2;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT * FROM gtest1 ORDER BY a;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- test MERGE\nCREATE TABLE gtestm (\n  id int PRIMARY KEY,\n  f1 int,\n  f2 int,\n  f3 int GENERATED ALWAYS AS (f1 * 2) STORED,\n  f4 int GENERATED ALWAYS AS (f2 * 2) STORED\n);\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "INSERT INTO gtestm VALUES (1, 5, 100);\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "MERGE INTO gtestm t USING (VALUES (1, 10), (2, 20)) v(id, f1) ON t.id = v.id\n  WHEN MATCHED THEN UPDATE SET f1 = v.f1\n  WHEN NOT MATCHED THEN INSERT VALUES (v.id, v.f1, 200)\n  RETURNING merge_action(), old.*, new.*;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT * FROM gtestm ORDER BY id;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "DROP TABLE gtestm;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\nCREATE TABLE gtestm (\n  a int PRIMARY KEY,\n  b int GENERATED ALWAYS AS (a * 2) STORED\n);\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "INSERT INTO gtestm (a) SELECT g FROM generate_series(1, 10) g;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "MERGE INTO gtestm t USING gtestm AS s ON 2 * t.a = s.b WHEN MATCHED THEN DELETE RETURNING *;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "DROP TABLE gtestm;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- views\nCREATE VIEW gtest1v AS SELECT * FROM gtest1;\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT * FROM gtest1v;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "INSERT INTO gtest1v VALUES (4, 8);  -- error\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "INSERT INTO gtest1v VALUES (5, DEFAULT);  -- ok\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "INSERT INTO gtest1v VALUES (6, 66), (7, 77);  -- error\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "INSERT INTO gtest1v VALUES (6, DEFAULT), (7, 77);  -- error\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "INSERT INTO gtest1v VALUES (6, 66), (7, DEFAULT);  -- error\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "INSERT INTO gtest1v VALUES (6, DEFAULT), (7, DEFAULT);  -- ok\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nALTER VIEW gtest1v ALTER COLUMN b SET DEFAULT 100;\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "INSERT INTO gtest1v VALUES (8, DEFAULT);  -- error\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "INSERT INTO gtest1v VALUES (8, DEFAULT), (9, DEFAULT);  -- error\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\nSELECT * FROM gtest1v;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "DELETE FROM gtest1v WHERE a >= 5;\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "DROP VIEW gtest1v;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\n-- CTEs\nWITH foo AS (SELECT * FROM gtest1) SELECT * FROM foo;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\n-- inheritance\nCREATE TABLE gtest1_1 () INHERITS (gtest1);\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT * FROM gtest1_1;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\\d gtest1_1\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "INSERT INTO gtest1_1 VALUES (4);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "SELECT * FROM gtest1_1;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "SELECT * FROM gtest1;\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\n-- can't have generated column that is a child of normal column\nCREATE TABLE gtest_normal (a int, b int);\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "CREATE TABLE gtest_normal_child (a int, b int GENERATED ALWAYS AS (a * 2) STORED) INHERITS (gtest_normal);  -- error\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "CREATE TABLE gtest_normal_child (a int, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "ALTER TABLE gtest_normal_child INHERIT gtest_normal;  -- error\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "DROP TABLE gtest_normal, gtest_normal_child;\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\n-- test inheritance mismatches between parent and child\nCREATE TABLE gtestx (x int, b int DEFAULT 10) INHERITS (gtest1);  -- error\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "CREATE TABLE gtestx (x int, b int GENERATED ALWAYS AS IDENTITY) INHERITS (gtest1);  -- error\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "CREATE TABLE gtestx (x int, b int GENERATED ALWAYS AS (a * 22) VIRTUAL) INHERITS (gtest1);  -- error\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "CREATE TABLE gtestx (x int, b int GENERATED ALWAYS AS (a * 22) STORED) INHERITS (gtest1);  -- ok, overrides parent\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\\d+ gtestx\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "INSERT INTO gtestx (a, x) VALUES (11, 22);\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "SELECT * FROM gtest1;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "SELECT * FROM gtestx;\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\nCREATE TABLE gtestxx_1 (a int NOT NULL, b int);\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "ALTER TABLE gtestxx_1 INHERIT gtest1;  -- error\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "CREATE TABLE gtestxx_3 (a int NOT NULL, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "ALTER TABLE gtestxx_3 INHERIT gtest1;  -- ok\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "CREATE TABLE gtestxx_4 (b int GENERATED ALWAYS AS (a * 2) STORED, a int NOT NULL);\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "ALTER TABLE gtestxx_4 INHERIT gtest1;  -- ok\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\n-- test multiple inheritance mismatches\nCREATE TABLE gtesty (x int, b int DEFAULT 55);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "CREATE TABLE gtest1_y () INHERITS (gtest0, gtesty);  -- error\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "DROP TABLE gtesty;\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\nCREATE TABLE gtesty (x int, b int);\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "CREATE TABLE gtest1_y () INHERITS (gtest1, gtesty);  -- error\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "DROP TABLE gtesty;\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "\nCREATE TABLE gtesty (x int, b int GENERATED ALWAYS AS (x * 22) STORED);\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "CREATE TABLE gtest1_y () INHERITS (gtest1, gtesty);  -- error\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "CREATE TABLE gtest1_y (b int GENERATED ALWAYS AS (x + 1) STORED) INHERITS (gtest1, gtesty);  -- ok\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "\\d gtest1_y\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\n-- test correct handling of GENERATED column that's only in child\nCREATE TABLE gtestp (f1 int);\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "CREATE TABLE gtestc (f2 int GENERATED ALWAYS AS (f1+1) STORED) INHERITS(gtestp);\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "INSERT INTO gtestc values(42);\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "TABLE gtestc;\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "UPDATE gtestp SET f1 = f1 * 10;\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "TABLE gtestc;\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "DROP TABLE gtestp CASCADE;\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\n-- test stored update\nCREATE TABLE gtest3 (a int, b int GENERATED ALWAYS AS (a * 3) STORED);\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "INSERT INTO gtest3 (a) VALUES (1), (2), (3), (NULL);\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "SELECT * FROM gtest3 ORDER BY a;\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "UPDATE gtest3 SET a = 22 WHERE a = 2;\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "SELECT * FROM gtest3 ORDER BY a;\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\nCREATE TABLE gtest3a (a text, b text GENERATED ALWAYS AS (a || '+' || a) STORED);\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "INSERT INTO gtest3a (a) VALUES ('a'), ('b'), ('c'), (NULL);\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "SELECT * FROM gtest3a ORDER BY a;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "UPDATE gtest3a SET a = 'bb' WHERE a = 'b';\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "SELECT * FROM gtest3a ORDER BY a;\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\n-- COPY\nTRUNCATE gtest1;\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "INSERT INTO gtest1 (a) VALUES (1), (2);\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\nCOPY gtest1 TO stdout;\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "\nCOPY gtest1 (a, b) TO stdout;\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "\nCOPY gtest1 FROM stdin;\n3\n4\n\\.\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "\nCOPY gtest1 (a, b) FROM stdin;\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\nCOPY gtest1 FROM stdin WHERE b <> 10;\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "\nCOPY gtest1 FROM stdin WHERE gtest1 IS NULL;\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\nSELECT * FROM gtest1 ORDER BY a;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "\nTRUNCATE gtest3;\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "INSERT INTO gtest3 (a) VALUES (1), (2);\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "\nCOPY gtest3 TO stdout;\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "\nCOPY gtest3 (a, b) TO stdout;\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "\nCOPY gtest3 FROM stdin;\n3\n4\n\\.\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\nCOPY gtest3 (a, b) FROM stdin;\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "\nSELECT * FROM gtest3 ORDER BY a;\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\n-- COPY JSON should exclude generated columns, same as text/CSV\nCOPY gtest1 TO stdout WITH (FORMAT json);\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "\n-- null values\nCREATE TABLE gtest2 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (NULL) STORED);\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "INSERT INTO gtest2 VALUES (1);\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "SELECT * FROM gtest2;\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "\n-- simple column reference for varlena types\nCREATE TABLE gtest_varlena (a varchar, b varchar GENERATED ALWAYS AS (a) STORED);\n",
+   "offset": 249
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "INSERT INTO gtest_varlena (a) VALUES('01234567890123456789');\n",
+   "offset": 252
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "INSERT INTO gtest_varlena (a) VALUES(NULL);\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "SELECT * FROM gtest_varlena ORDER BY a;\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "DROP TABLE gtest_varlena;\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "\n-- composite types\nCREATE TYPE double_int as (a int, b int);\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "CREATE TABLE gtest4 (\n    a int,\n    b double_int GENERATED ALWAYS AS ((a * 2, a * 3)) STORED\n);\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "INSERT INTO gtest4 VALUES (1), (6);\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "SELECT * FROM gtest4;\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "\nDROP TABLE gtest4;\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "DROP TYPE double_int;\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "\n-- using tableoid is allowed\nCREATE TABLE gtest_tableoid (\n  a int PRIMARY KEY,\n  b bool GENERATED ALWAYS AS (tableoid = 'gtest_tableoid'::regclass) STORED\n);\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "INSERT INTO gtest_tableoid VALUES (1), (2);\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "ALTER TABLE gtest_tableoid ADD COLUMN\n  c regclass GENERATED ALWAYS AS (tableoid) STORED;\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "SELECT * FROM gtest_tableoid;\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "\n-- drop column behavior\nCREATE TABLE gtest10 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (b * 2) STORED);\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "ALTER TABLE gtest10 DROP COLUMN b;  -- fails\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "ALTER TABLE gtest10 DROP COLUMN b CASCADE;  -- drops c too\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "\n\\d gtest10\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "\nCREATE TABLE gtest10a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "ALTER TABLE gtest10a DROP COLUMN b;\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "INSERT INTO gtest10a (a) VALUES (1);\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "\n-- privileges\nCREATE USER regress_user11;\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "\nCREATE TABLE gtest11 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (b * 2) STORED);\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "INSERT INTO gtest11 VALUES (1, 10), (2, 20);\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "GRANT SELECT (a, c) ON gtest11 TO regress_user11;\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "\nCREATE FUNCTION gf1(a int) RETURNS int AS $$ SELECT a * 3 $$ IMMUTABLE LANGUAGE SQL;\n",
+   "offset": 296
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "REVOKE ALL ON FUNCTION gf1(int) FROM PUBLIC;\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "\nCREATE TABLE gtest12 (a int PRIMARY KEY, b int, c int GENERATED ALWAYS AS (gf1(b)) STORED);\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "INSERT INTO gtest12 VALUES (1, 10), (2, 20);\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "GRANT SELECT (a, c), INSERT ON gtest12 TO regress_user11;\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "\nSET ROLE regress_user11;\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "SELECT a, b FROM gtest11;  -- not allowed\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "SELECT a, c FROM gtest11;  -- allowed\n",
+   "offset": 306
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "SELECT gf1(10);  -- not allowed\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "INSERT INTO gtest12 VALUES (3, 30), (4, 40);  -- currently not allowed because of function permissions, should arguably be allowed\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "SELECT a, c FROM gtest12;  -- allowed (does not actually invoke the function)\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "RESET ROLE;\n",
+   "offset": 310
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "\nDROP FUNCTION gf1(int);  -- fail\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "DROP TABLE gtest11, gtest12;\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "DROP FUNCTION gf1(int);\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "DROP USER regress_user11;\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "\n-- check constraints\nCREATE TABLE gtest20 (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED CHECK (b < 50));\n",
+   "offset": 316
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "INSERT INTO gtest20 (a) VALUES (10);  -- ok\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "INSERT INTO gtest20 (a) VALUES (30);  -- violates constraint\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "\nALTER TABLE gtest20 ALTER COLUMN b SET EXPRESSION AS (a * 100);  -- violates constraint\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "ALTER TABLE gtest20 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- ok\n",
+   "offset": 323
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "\nCREATE TABLE gtest20a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "INSERT INTO gtest20a (a) VALUES (10);\n",
+   "offset": 326
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "INSERT INTO gtest20a (a) VALUES (30);\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "ALTER TABLE gtest20a ADD CHECK (b < 50);  -- fails on existing row\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "-- table rewrite cases\nALTER TABLE gtest20a ADD COLUMN c float8 DEFAULT random() CHECK (b < 50); -- fails on existing row\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "ALTER TABLE gtest20a ADD COLUMN c float8 DEFAULT random() CHECK (b < 61); -- ok\n",
+   "offset": 331
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "\nCREATE TABLE gtest20b (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "INSERT INTO gtest20b (a) VALUES (10);\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "INSERT INTO gtest20b (a) VALUES (30);\n",
+   "offset": 335
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "ALTER TABLE gtest20b ADD CONSTRAINT chk CHECK (b < 50) NOT VALID;\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "ALTER TABLE gtest20b VALIDATE CONSTRAINT chk;  -- fails on existing row\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "\n-- check with whole-row reference\nCREATE TABLE gtest20c (a int, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "ALTER TABLE gtest20c ADD CONSTRAINT whole_row_check CHECK (gtest20c IS NOT NULL);\n",
+   "offset": 341
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "INSERT INTO gtest20c VALUES (1);  -- ok\n",
+   "offset": 342
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "INSERT INTO gtest20c VALUES (NULL);  -- fails\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "ALTER TABLE gtest20c ALTER COLUMN b SET EXPRESSION AS (NULL::int);  -- violates constraint\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "\n-- index with whole-row reference needs rebuild\nCREATE TABLE gtest20d (a int, b int GENERATED ALWAYS AS (a * 2) STORED);\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "INSERT INTO gtest20d VALUES (1), (1);\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "CREATE INDEX gtest20d_idx1 ON gtest20d (a) WHERE gtest20d = ROW (1, 2);\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "\nALTER TABLE gtest20d ALTER COLUMN b SET EXPRESSION AS (a * 2::bigint);  -- index rebuild\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "CREATE INDEX gtest20d_idx2 ON gtest20d ((gtest20d = ROW (1, 2)));\n",
+   "offset": 352
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "ALTER TABLE gtest20d ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- index rebuild\n",
+   "offset": 353
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v2\", \"copy_without_data\": [218, 220, 222, 238], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/generated_stored.out\", \"first_judged_line\": 344, \"judged_steps\": [210, 211, 212, 213, 214, 215, 216], \"other_test_files\": [\"src/test/regress/sql/generated_virtual.sql\"], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"set\"], \"setup_files\": [\"src/test/regress/sql/test_setup.sql\"], \"steps_lines\": [1, 353], \"test_file\": \"src/test/regress/sql/generated_stored.sql\", \"unechoed_steps\": []}"
+}

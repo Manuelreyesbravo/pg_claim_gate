@@ -1,0 +1,730 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kcrash-8b6c89e377b5",
+ "source": {
+  "kind": "git",
+  "commit": "8b6c89e377b545ddb04fc09eecf89cd52be89e07",
+  "date": "2026-04-09T19:28:33+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "crash: Fix integer overflow in nodeWindowAgg.c",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- WINDOW FUNCTIONS\n--\n\nCREATE TEMPORARY TABLE empsalary (\n    depname varchar,\n    empno bigint,\n    salary int,\n    enroll_date date\n);\n",
+   "\nINSERT INTO empsalary VALUES\n('develop', 10, 5200, '2007-08-01'),\n('sales', 1, 5000, '2006-10-01'),\n('personnel', 5, 3500, '2007-12-10'),\n('sales', 4, 4800, '2007-08-08'),\n('personnel', 2, 3900, '2006-12-23'),\n('develop', 7, 4200, '2008-01-01'),\n('develop', 9, 4500, '2008-01-01'),\n('sales', 3, 4800, '2007-08-01'),\n('develop', 8, 6000, '2006-10-01'),\n('develop', 11, 5200, '2007-08-15');\n",
+   "\nSELECT depname, empno, salary, sum(salary) OVER (PARTITION BY depname) FROM empsalary ORDER BY depname, salary;\n",
+   "\nSELECT depname, empno, salary, rank() OVER (PARTITION BY depname ORDER BY salary) FROM empsalary;\n",
+   "\n-- with GROUP BY\nSELECT four, ten, SUM(SUM(four)) OVER (PARTITION BY four), AVG(ten) FROM tenk1\nGROUP BY four, ten ORDER BY four, ten;\n",
+   "\nSELECT depname, empno, salary, sum(salary) OVER w FROM empsalary WINDOW w AS (PARTITION BY depname);\n",
+   "\nSELECT depname, empno, salary, rank() OVER w FROM empsalary WINDOW w AS (PARTITION BY depname ORDER BY salary) ORDER BY rank() OVER w;\n",
+   "\n-- empty window specification\nSELECT COUNT(*) OVER () FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT COUNT(*) OVER w FROM tenk1 WHERE unique2 < 10 WINDOW w AS ();\n",
+   "\n-- no window operation\nSELECT four FROM tenk1 WHERE FALSE WINDOW w AS (PARTITION BY ten);\n",
+   "\n-- cumulative aggregate\nSELECT sum(four) OVER (PARTITION BY ten ORDER BY unique2) AS sum_1, ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT row_number() OVER (ORDER BY unique2) FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT rank() OVER (PARTITION BY four ORDER BY ten) AS rank_1, ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT dense_rank() OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT percent_rank() OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT cume_dist() OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT ntile(3) OVER (ORDER BY ten, four), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT ntile(NULL) OVER (ORDER BY ten, four), ten, four FROM tenk1 LIMIT 2;\n",
+   "\nSELECT lag(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT lag(ten, four) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT lag(ten, four, 0) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "SELECT lag(ten, four, 0.7) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10 ORDER BY four, ten;\n",
+   "\nSELECT lead(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT lead(ten * 2, 1) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT lead(ten * 2, 1, -1) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "SELECT lead(ten * 2, 1, -1.4) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10 ORDER BY four, ten;\n",
+   "\nSELECT first_value(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\n-- last_value returns the last row of the frame, which is CURRENT ROW in ORDER BY window.\nSELECT last_value(four) OVER (ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT last_value(ten) OVER (PARTITION BY four), ten, four FROM\n\t(SELECT * FROM tenk1 WHERE unique2 < 10 ORDER BY four, ten)s\n\tORDER BY four, ten;\n",
+   "\nSELECT nth_value(ten, four + 1) OVER (PARTITION BY four), ten, four\n\tFROM (SELECT * FROM tenk1 WHERE unique2 < 10 ORDER BY four, ten)s;\n",
+   "\nSELECT ten, two, sum(hundred) AS gsum, sum(sum(hundred)) OVER (PARTITION BY two ORDER BY ten) AS wsum\nFROM tenk1 GROUP BY ten, two;\n",
+   "\nSELECT count(*) OVER (PARTITION BY four), four FROM (SELECT * FROM tenk1 WHERE two = 1)s WHERE unique2 < 10;\n",
+   "\nSELECT (count(*) OVER (PARTITION BY four ORDER BY ten) +\n  sum(hundred) OVER (PARTITION BY four ORDER BY ten))::varchar AS cntsum\n  FROM tenk1 WHERE unique2 < 10;\n",
+   "\n-- opexpr with different windows evaluation.\nSELECT * FROM(\n  SELECT count(*) OVER (PARTITION BY four ORDER BY ten) +\n    sum(hundred) OVER (PARTITION BY two ORDER BY ten) AS total,\n    count(*) OVER (PARTITION BY four ORDER BY ten) AS fourcount,\n    sum(hundred) OVER (PARTITION BY two ORDER BY ten) AS twosum\n    FROM tenk1\n)sub\nWHERE total <> fourcount + twosum;\n",
+   "\nSELECT avg(four) OVER (PARTITION BY four ORDER BY thousand / 100) FROM tenk1 WHERE unique2 < 10;\n",
+   "\nSELECT ten, two, sum(hundred) AS gsum, sum(sum(hundred)) OVER win AS wsum\nFROM tenk1 GROUP BY ten, two WINDOW win AS (PARTITION BY two ORDER BY ten);\n",
+   "\n-- more than one window with GROUP BY\nSELECT sum(salary),\n\trow_number() OVER (ORDER BY depname),\n\tsum(sum(salary)) OVER (ORDER BY depname DESC)\nFROM empsalary GROUP BY depname;\n",
+   "\n-- identical windows with different names\nSELECT sum(salary) OVER w1, count(*) OVER w2\nFROM empsalary WINDOW w1 AS (ORDER BY salary), w2 AS (ORDER BY salary);\n",
+   "\n-- subplan\nSELECT lead(ten, (SELECT two FROM tenk1 WHERE s.unique2 = unique2)) OVER (PARTITION BY four ORDER BY ten)\nFROM tenk1 s WHERE unique2 < 10;\n",
+   "\n-- empty table\nSELECT count(*) OVER (PARTITION BY four) FROM (SELECT * FROM tenk1 WHERE FALSE)s;\n",
+   "\n-- mixture of agg/wfunc in the same window\nSELECT sum(salary) OVER w, rank() OVER w FROM empsalary WINDOW w AS (PARTITION BY depname ORDER BY salary DESC);\n",
+   "\n-- strict aggs\nSELECT empno, depname, salary, bonus, depadj, MIN(bonus) OVER (ORDER BY empno), MAX(depadj) OVER () FROM(\n\tSELECT *,\n\t\tCASE WHEN enroll_date < '2008-01-01' THEN 2008 - extract(YEAR FROM enroll_date) END * 500 AS bonus,\n\t\tCASE WHEN\n\t\t\tAVG(salary) OVER (PARTITION BY depname) < salary\n\t\tTHEN 200 END AS depadj FROM empsalary\n)s;\n",
+   "\n-- window function over ungrouped agg over empty row set (bug before 9.1)\nSELECT SUM(COUNT(f1)) OVER () FROM int4_tbl WHERE f1=42;\n",
+   "\n-- window function with ORDER BY an expression involving aggregates (9.1 bug)\nselect ten,\n  sum(unique1) + sum(unique2) as res,\n  rank() over (order by sum(unique1) + sum(unique2)) as rank\nfrom tenk1\ngroup by ten order by ten;\n",
+   "\n-- window and aggregate with GROUP BY expression (9.2 bug)\nexplain (costs off)\nselect first_value(max(x)) over (), y\n  from (select unique1 as x, ten+four as y from tenk1) ss\n  group by y;\n",
+   "\n-- window functions returning pass-by-ref values from different rows\nselect x, lag(x, 1) over (order by x), lead(x, 3) over (order by x)\nfrom (select x::numeric as x from generate_series(1,10) x);\n",
+   "\n-- test non-default frame specifications\nSELECT four, ten,\n\tsum(ten) over (partition by four order by ten),\n\tlast_value(ten) over (partition by four order by ten)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "\nSELECT four, ten,\n\tsum(ten) over (partition by four order by ten range between unbounded preceding and current row),\n\tlast_value(ten) over (partition by four order by ten range between unbounded preceding and current row)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "\nSELECT four, ten,\n\tsum(ten) over (partition by four order by ten range between unbounded preceding and unbounded following),\n\tlast_value(ten) over (partition by four order by ten range between unbounded preceding and unbounded following)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "\nSELECT four, ten/4 as two,\n\tsum(ten/4) over (partition by four order by ten/4 range between unbounded preceding and current row),\n\tlast_value(ten/4) over (partition by four order by ten/4 range between unbounded preceding and current row)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "\nSELECT four, ten/4 as two,\n\tsum(ten/4) over (partition by four order by ten/4 rows between unbounded preceding and current row),\n\tlast_value(ten/4) over (partition by four order by ten/4 rows between unbounded preceding and current row)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "\nSELECT sum(unique1) over (order by four range between current row and unbounded following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between current row and unbounded following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following exclude no others),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following exclude group),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following exclude ties),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude group),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude ties),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude group),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude ties),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between 2 preceding and 1 preceding),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between 1 following and 3 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between unbounded preceding and 1 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (w range between current row and unbounded following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10 WINDOW w AS (order by four);\n",
+   "\nSELECT sum(unique1) over (w range between unbounded preceding and current row exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10 WINDOW w AS (order by four);\n",
+   "\nSELECT sum(unique1) over (w range between unbounded preceding and current row exclude group),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10 WINDOW w AS (order by four);\n",
+   "\nSELECT sum(unique1) over (w range between unbounded preceding and current row exclude ties),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10 WINDOW w AS (order by four);\n",
+   "\nSELECT first_value(unique1) over w,\n\tnth_value(unique1, 2) over w AS nth_2,\n\tlast_value(unique1) over w, unique1, four\nFROM tenk1 WHERE unique1 < 10\nWINDOW w AS (order by four range between current row and unbounded following);\n",
+   "\nSELECT sum(unique1) over\n\t(order by unique1\n\t rows (SELECT unique1 FROM tenk1 ORDER BY unique1 LIMIT 1) + 1 PRECEDING),\n\tunique1\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nCREATE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following) as sum_rows\n\tFROM generate_series(1, 10) i;\n",
+   "\nSELECT * FROM v_window;\n",
+   "\nSELECT pg_get_viewdef('v_window');\n",
+   "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following\n\texclude current row) as sum_rows FROM generate_series(1, 10) i;\n",
+   "\nSELECT * FROM v_window;\n",
+   "\nSELECT pg_get_viewdef('v_window');\n",
+   "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following\n\texclude group) as sum_rows FROM generate_series(1, 10) i;\n",
+   "\nSELECT * FROM v_window;\n",
+   "\nSELECT pg_get_viewdef('v_window');\n",
+   "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following\n\texclude ties) as sum_rows FROM generate_series(1, 10) i;\n",
+   "\nSELECT * FROM v_window;\n",
+   "\nSELECT pg_get_viewdef('v_window');\n",
+   "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following\n\texclude no others) as sum_rows FROM generate_series(1, 10) i;\n",
+   "\nSELECT * FROM v_window;\n",
+   "\nSELECT pg_get_viewdef('v_window');\n",
+   "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i groups between 1 preceding and 1 following) as sum_rows FROM generate_series(1, 10) i;\n",
+   "\nSELECT * FROM v_window;\n",
+   "\nSELECT pg_get_viewdef('v_window');\n",
+   "\nDROP VIEW v_window;\n",
+   "\nCREATE TEMP VIEW v_window AS\n\tSELECT i, min(i) over (order by i range between '1 day' preceding and '10 days' following) as min_i\n  FROM generate_series(now(), now()+'100 days'::interval, '1 hour') i;\n",
+   "\nSELECT pg_get_viewdef('v_window');\n",
+   "\n-- test overflow frame specifications\nSELECT sum(unique1) over (rows between current row and 9223372036854775807 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (rows between 9223372036854775807 following and 1 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT last_value(unique1) over (ORDER BY four rows between current row and 9223372036854775807 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\n-- These test GROUPS mode with an offset large enough to cause overflow when\n-- added to currentgroup.  Although the overflow doesn't produce visibly wrong\n-- results (due to the incremental nature of group pointer advancement), we\n-- still need to protect against it as signed integer overflow is undefined\n-- behavior in C.\nSELECT sum(unique1) over (ORDER BY four groups between current row and 9223372036854775807 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "\nSELECT sum(unique1) over (ORDER BY four groups between 9223372036854775807 following and unbounded following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "crash"
+ },
+ "claimed": {
+  "fixed_by": "8b6c89e377b545ddb04fc09eecf89cd52be89e07",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- WINDOW FUNCTIONS\n--\n\nCREATE TEMPORARY TABLE empsalary (\n    depname varchar,\n    empno bigint,\n    salary int,\n    enroll_date date\n);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nINSERT INTO empsalary VALUES\n('develop', 10, 5200, '2007-08-01'),\n('sales', 1, 5000, '2006-10-01'),\n('personnel', 5, 3500, '2007-12-10'),\n('sales', 4, 4800, '2007-08-08'),\n('personnel', 2, 3900, '2006-12-23'),\n('develop', 7, 4200, '2008-01-01'),\n('develop', 9, 4500, '2008-01-01'),\n('sales', 3, 4800, '2007-08-01'),\n('develop', 8, 6000, '2006-10-01'),\n('develop', 11, 5200, '2007-08-15');\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nSELECT depname, empno, salary, sum(salary) OVER (PARTITION BY depname) FROM empsalary ORDER BY depname, salary;\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSELECT depname, empno, salary, rank() OVER (PARTITION BY depname ORDER BY salary) FROM empsalary;\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- with GROUP BY\nSELECT four, ten, SUM(SUM(four)) OVER (PARTITION BY four), AVG(ten) FROM tenk1\nGROUP BY four, ten ORDER BY four, ten;\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nSELECT depname, empno, salary, sum(salary) OVER w FROM empsalary WINDOW w AS (PARTITION BY depname);\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nSELECT depname, empno, salary, rank() OVER w FROM empsalary WINDOW w AS (PARTITION BY depname ORDER BY salary) ORDER BY rank() OVER w;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- empty window specification\nSELECT COUNT(*) OVER () FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nSELECT COUNT(*) OVER w FROM tenk1 WHERE unique2 < 10 WINDOW w AS ();\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- no window operation\nSELECT four FROM tenk1 WHERE FALSE WINDOW w AS (PARTITION BY ten);\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- cumulative aggregate\nSELECT sum(four) OVER (PARTITION BY ten ORDER BY unique2) AS sum_1, ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nSELECT row_number() OVER (ORDER BY unique2) FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nSELECT rank() OVER (PARTITION BY four ORDER BY ten) AS rank_1, ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nSELECT dense_rank() OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nSELECT percent_rank() OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nSELECT cume_dist() OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nSELECT ntile(3) OVER (ORDER BY ten, four), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\nSELECT ntile(NULL) OVER (ORDER BY ten, four), ten, four FROM tenk1 LIMIT 2;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nSELECT lag(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\nSELECT lag(ten, four) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nSELECT lag(ten, four, 0) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT lag(ten, four, 0.7) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10 ORDER BY four, ten;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nSELECT lead(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nSELECT lead(ten * 2, 1) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nSELECT lead(ten * 2, 1, -1) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT lead(ten * 2, 1, -1.4) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10 ORDER BY four, ten;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nSELECT first_value(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- last_value returns the last row of the frame, which is CURRENT ROW in ORDER BY window.\nSELECT last_value(four) OVER (ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT last_value(ten) OVER (PARTITION BY four), ten, four FROM\n\t(SELECT * FROM tenk1 WHERE unique2 < 10 ORDER BY four, ten)s\n\tORDER BY four, ten;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT nth_value(ten, four + 1) OVER (PARTITION BY four), ten, four\n\tFROM (SELECT * FROM tenk1 WHERE unique2 < 10 ORDER BY four, ten)s;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nSELECT ten, two, sum(hundred) AS gsum, sum(sum(hundred)) OVER (PARTITION BY two ORDER BY ten) AS wsum\nFROM tenk1 GROUP BY ten, two;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nSELECT count(*) OVER (PARTITION BY four), four FROM (SELECT * FROM tenk1 WHERE two = 1)s WHERE unique2 < 10;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nSELECT (count(*) OVER (PARTITION BY four ORDER BY ten) +\n  sum(hundred) OVER (PARTITION BY four ORDER BY ten))::varchar AS cntsum\n  FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- opexpr with different windows evaluation.\nSELECT * FROM(\n  SELECT count(*) OVER (PARTITION BY four ORDER BY ten) +\n    sum(hundred) OVER (PARTITION BY two ORDER BY ten) AS total,\n    count(*) OVER (PARTITION BY four ORDER BY ten) AS fourcount,\n    sum(hundred) OVER (PARTITION BY two ORDER BY ten) AS twosum\n    FROM tenk1\n)sub\nWHERE total <> fourcount + twosum;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nSELECT avg(four) OVER (PARTITION BY four ORDER BY thousand / 100) FROM tenk1 WHERE unique2 < 10;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nSELECT ten, two, sum(hundred) AS gsum, sum(sum(hundred)) OVER win AS wsum\nFROM tenk1 GROUP BY ten, two WINDOW win AS (PARTITION BY two ORDER BY ten);\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n-- more than one window with GROUP BY\nSELECT sum(salary),\n\trow_number() OVER (ORDER BY depname),\n\tsum(sum(salary)) OVER (ORDER BY depname DESC)\nFROM empsalary GROUP BY depname;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- identical windows with different names\nSELECT sum(salary) OVER w1, count(*) OVER w2\nFROM empsalary WINDOW w1 AS (ORDER BY salary), w2 AS (ORDER BY salary);\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- subplan\nSELECT lead(ten, (SELECT two FROM tenk1 WHERE s.unique2 = unique2)) OVER (PARTITION BY four ORDER BY ten)\nFROM tenk1 s WHERE unique2 < 10;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- empty table\nSELECT count(*) OVER (PARTITION BY four) FROM (SELECT * FROM tenk1 WHERE FALSE)s;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n-- mixture of agg/wfunc in the same window\nSELECT sum(salary) OVER w, rank() OVER w FROM empsalary WINDOW w AS (PARTITION BY depname ORDER BY salary DESC);\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- strict aggs\nSELECT empno, depname, salary, bonus, depadj, MIN(bonus) OVER (ORDER BY empno), MAX(depadj) OVER () FROM(\n\tSELECT *,\n\t\tCASE WHEN enroll_date < '2008-01-01' THEN 2008 - extract(YEAR FROM enroll_date) END * 500 AS bonus,\n\t\tCASE WHEN\n\t\t\tAVG(salary) OVER (PARTITION BY depname) < salary\n\t\tTHEN 200 END AS depadj FROM empsalary\n)s;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n-- window function over ungrouped agg over empty row set (bug before 9.1)\nSELECT SUM(COUNT(f1)) OVER () FROM int4_tbl WHERE f1=42;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\n-- window function with ORDER BY an expression involving aggregates (9.1 bug)\nselect ten,\n  sum(unique1) + sum(unique2) as res,\n  rank() over (order by sum(unique1) + sum(unique2)) as rank\nfrom tenk1\ngroup by ten order by ten;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- window and aggregate with GROUP BY expression (9.2 bug)\nexplain (costs off)\nselect first_value(max(x)) over (), y\n  from (select unique1 as x, ten+four as y from tenk1) ss\n  group by y;\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- window functions returning pass-by-ref values from different rows\nselect x, lag(x, 1) over (order by x), lead(x, 3) over (order by x)\nfrom (select x::numeric as x from generate_series(1,10) x);\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- test non-default frame specifications\nSELECT four, ten,\n\tsum(ten) over (partition by four order by ten),\n\tlast_value(ten) over (partition by four order by ten)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nSELECT four, ten,\n\tsum(ten) over (partition by four order by ten range between unbounded preceding and current row),\n\tlast_value(ten) over (partition by four order by ten range between unbounded preceding and current row)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nSELECT four, ten,\n\tsum(ten) over (partition by four order by ten range between unbounded preceding and unbounded following),\n\tlast_value(ten) over (partition by four order by ten range between unbounded preceding and unbounded following)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nSELECT four, ten/4 as two,\n\tsum(ten/4) over (partition by four order by ten/4 range between unbounded preceding and current row),\n\tlast_value(ten/4) over (partition by four order by ten/4 range between unbounded preceding and current row)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nSELECT four, ten/4 as two,\n\tsum(ten/4) over (partition by four order by ten/4 rows between unbounded preceding and current row),\n\tlast_value(ten/4) over (partition by four order by ten/4 rows between unbounded preceding and current row)\nFROM (select distinct ten, four from tenk1) ss;\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\nSELECT sum(unique1) over (order by four range between current row and unbounded following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nSELECT sum(unique1) over (rows between current row and unbounded following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following exclude no others),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following exclude group),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\nSELECT sum(unique1) over (rows between 2 preceding and 2 following exclude ties),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nSELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\nSELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude group),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nSELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude ties),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nSELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nSELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude group),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nSELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude ties),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nSELECT sum(unique1) over (rows between 2 preceding and 1 preceding),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\nSELECT sum(unique1) over (rows between 1 following and 3 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nSELECT sum(unique1) over (rows between unbounded preceding and 1 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nSELECT sum(unique1) over (w range between current row and unbounded following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10 WINDOW w AS (order by four);\n",
+   "offset": 249
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nSELECT sum(unique1) over (w range between unbounded preceding and current row exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10 WINDOW w AS (order by four);\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nSELECT sum(unique1) over (w range between unbounded preceding and current row exclude group),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10 WINDOW w AS (order by four);\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nSELECT sum(unique1) over (w range between unbounded preceding and current row exclude ties),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10 WINDOW w AS (order by four);\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\nSELECT first_value(unique1) over w,\n\tnth_value(unique1, 2) over w AS nth_2,\n\tlast_value(unique1) over w, unique1, four\nFROM tenk1 WHERE unique1 < 10\nWINDOW w AS (order by four range between current row and unbounded following);\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\nSELECT sum(unique1) over\n\t(order by unique1\n\t rows (SELECT unique1 FROM tenk1 ORDER BY unique1 LIMIT 1) + 1 PRECEDING),\n\tunique1\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nCREATE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following) as sum_rows\n\tFROM generate_series(1, 10) i;\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\nSELECT * FROM v_window;\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\nSELECT pg_get_viewdef('v_window');\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following\n\texclude current row) as sum_rows FROM generate_series(1, 10) i;\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nSELECT * FROM v_window;\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\nSELECT pg_get_viewdef('v_window');\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following\n\texclude group) as sum_rows FROM generate_series(1, 10) i;\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\nSELECT * FROM v_window;\n",
+   "offset": 297
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\nSELECT pg_get_viewdef('v_window');\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following\n\texclude ties) as sum_rows FROM generate_series(1, 10) i;\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\nSELECT * FROM v_window;\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\nSELECT pg_get_viewdef('v_window');\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i rows between 1 preceding and 1 following\n\texclude no others) as sum_rows FROM generate_series(1, 10) i;\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\nSELECT * FROM v_window;\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\nSELECT pg_get_viewdef('v_window');\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\nCREATE OR REPLACE TEMP VIEW v_window AS\n\tSELECT i, sum(i) over (order by i groups between 1 preceding and 1 following) as sum_rows FROM generate_series(1, 10) i;\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\nSELECT * FROM v_window;\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\nSELECT pg_get_viewdef('v_window');\n",
+   "offset": 322
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\nDROP VIEW v_window;\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\nCREATE TEMP VIEW v_window AS\n\tSELECT i, min(i) over (order by i range between '1 day' preceding and '10 days' following) as min_i\n  FROM generate_series(now(), now()+'100 days'::interval, '1 hour') i;\n",
+   "offset": 326
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "\nSELECT pg_get_viewdef('v_window');\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\n-- test overflow frame specifications\nSELECT sum(unique1) over (rows between current row and 9223372036854775807 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\nSELECT sum(unique1) over (rows between 9223372036854775807 following and 1 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\nSELECT last_value(unique1) over (ORDER BY four rows between current row and 9223372036854775807 following exclude current row),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 341
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "\n-- These test GROUPS mode with an offset large enough to cause overflow when\n-- added to currentgroup.  Although the overflow doesn't produce visibly wrong\n-- results (due to the incremental nature of group pointer advancement), we\n-- still need to protect against it as signed integer overflow is undefined\n-- behavior in C.\nSELECT sum(unique1) over (ORDER BY four groups between current row and 9223372036854775807 following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nSELECT sum(unique1) over (ORDER BY four groups between 9223372036854775807 following and unbounded following),\n\tunique1, four\nFROM tenk1 WHERE unique1 < 10;\n",
+   "offset": 354
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/window.out\", \"first_judged_line\": 332, \"judged_steps\": [94, 95, 96, 97, 98], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"temp_object\"], \"set\": \"kcrash\", \"steps_lines\": [1, 357], \"test_file\": \"src/test/regress/sql/window.sql\", \"unechoed_steps\": []}"
+}

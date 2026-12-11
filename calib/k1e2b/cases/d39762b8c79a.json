@@ -1,0 +1,1333 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-d39762b8c79a",
+ "source": {
+  "kind": "git",
+  "commit": "d39762b8c79a8a825be4af0a22b048a18483afa3",
+  "date": "2026-08-21T07:51:16+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Improve error for RETURNING with system columns under rules",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Test INSERT/UPDATE/DELETE RETURNING\n--\n\n-- Simple cases\n\nCREATE TEMP TABLE foo (f1 serial, f2 text, f3 int default 42);\n",
+   "\nINSERT INTO foo (f2,f3)\n  VALUES ('test', DEFAULT), ('More', 11), (upper('more'), 7+9)\n  RETURNING *, f1+f3 AS sum;\n",
+   "\nSELECT * FROM foo;\n",
+   "\nUPDATE foo SET f2 = lower(f2), f3 = DEFAULT RETURNING foo.*, f1+f3 AS sum13;\n",
+   "\nSELECT * FROM foo;\n",
+   "\nDELETE FROM foo WHERE f1 > 2 RETURNING f3, f2, f1, least(f1,f3);\n",
+   "\nSELECT * FROM foo;\n",
+   "\n-- Subplans and initplans in the RETURNING list\n\nINSERT INTO foo SELECT f1+10, f2, f3+99 FROM foo\n  RETURNING *, f1+112 IN (SELECT q1 FROM int8_tbl) AS subplan,\n    EXISTS(SELECT * FROM int4_tbl) AS initplan;\n",
+   "\nUPDATE foo SET f3 = f3 * 2\n  WHERE f1 > 10\n  RETURNING *, f1+112 IN (SELECT q1 FROM int8_tbl) AS subplan,\n    EXISTS(SELECT * FROM int4_tbl) AS initplan;\n",
+   "\nDELETE FROM foo\n  WHERE f1 > 10\n  RETURNING *, f1+112 IN (SELECT q1 FROM int8_tbl) AS subplan,\n    EXISTS(SELECT * FROM int4_tbl) AS initplan;\n",
+   "\n-- Joins\n\nUPDATE foo SET f3 = f3*2\n  FROM int4_tbl i\n  WHERE foo.f1 + 123455 = i.f1\n  RETURNING foo.*, i.f1 as \"i.f1\";\n",
+   "\nSELECT * FROM foo;\n",
+   "\nDELETE FROM foo\n  USING int4_tbl i\n  WHERE foo.f1 + 123455 = i.f1\n  RETURNING foo.*, i.f1 as \"i.f1\";\n",
+   "\nSELECT * FROM foo;\n",
+   "\n-- Check inheritance cases\n\nCREATE TEMP TABLE foochild (fc int) INHERITS (foo);\n",
+   "\nINSERT INTO foochild VALUES(123,'child',999,-123);\n",
+   "\nALTER TABLE foo ADD COLUMN f4 int8 DEFAULT 99;\n",
+   "\nSELECT * FROM foo;\n",
+   "SELECT * FROM foochild;\n",
+   "\nUPDATE foo SET f4 = f4 + f3 WHERE f4 = 99 RETURNING *;\n",
+   "\nSELECT * FROM foo;\n",
+   "SELECT * FROM foochild;\n",
+   "\nUPDATE foo SET f3 = f3*2\n  FROM int8_tbl i\n  WHERE foo.f1 = i.q2\n  RETURNING *;\n",
+   "\nSELECT * FROM foo;\n",
+   "SELECT * FROM foochild;\n",
+   "\nDELETE FROM foo\n  USING int8_tbl i\n  WHERE foo.f1 = i.q2\n  RETURNING *;\n",
+   "\nSELECT * FROM foo;\n",
+   "SELECT * FROM foochild;\n",
+   "\nDROP TABLE foochild;\n",
+   "\n-- Rules and views\n\nCREATE TEMP VIEW voo AS SELECT f1, f2 FROM foo;\n",
+   "\nCREATE RULE voo_i AS ON INSERT TO voo DO INSTEAD\n  INSERT INTO foo VALUES(new.*, 57);\n",
+   "\nINSERT INTO voo VALUES(11,'zit');\n",
+   "-- fails:\nINSERT INTO voo VALUES(12,'zoo') RETURNING *, f1*2;\n",
+   "\n-- fails, incompatible list:\nCREATE OR REPLACE RULE voo_i AS ON INSERT TO voo DO INSTEAD\n  INSERT INTO foo VALUES(new.*, 57) RETURNING *;\n",
+   "\nCREATE OR REPLACE RULE voo_i AS ON INSERT TO voo DO INSTEAD\n  INSERT INTO foo VALUES(new.*, 57) RETURNING f1, f2;\n",
+   "\n-- should still work\nINSERT INTO voo VALUES(13,'zit2');\n",
+   "-- works now\nINSERT INTO voo VALUES(14,'zoo2') RETURNING *;\n",
+   "\nSELECT * FROM foo;\n",
+   "SELECT * FROM voo;\n",
+   "\nCREATE OR REPLACE RULE voo_u AS ON UPDATE TO voo DO INSTEAD\n  UPDATE foo SET f1 = new.f1, f2 = new.f2 WHERE f1 = old.f1\n  RETURNING f1, f2;\n",
+   "\nupdate voo set f1 = f1 + 1 where f2 = 'zoo2';\n",
+   "update voo set f1 = f1 + 1 where f2 = 'zoo2' RETURNING *, f1*2;\n",
+   "\nSELECT * FROM foo;\n",
+   "SELECT * FROM voo;\n",
+   "\nCREATE OR REPLACE RULE voo_d AS ON DELETE TO voo DO INSTEAD\n  DELETE FROM foo WHERE f1 = old.f1\n  RETURNING f1, f2;\n",
+   "\nDELETE FROM foo WHERE f1 = 13;\n",
+   "DELETE FROM foo WHERE f2 = 'zit' RETURNING *;\n",
+   "\nSELECT * FROM foo;\n",
+   "SELECT * FROM voo;\n",
+   "\n-- Check use of a whole-row variable for an un-flattenable view\nCREATE TEMP VIEW foo_v AS SELECT * FROM foo OFFSET 0;\n",
+   "UPDATE foo SET f2 = foo_v.f2 FROM foo_v WHERE foo_v.f1 = foo.f1\n  RETURNING foo_v;\n",
+   "SELECT * FROM foo;\n",
+   "\n-- Check use of a whole-row variable for an inlined set-returning function\nCREATE FUNCTION foo_f() RETURNS SETOF foo AS\n  $$ SELECT * FROM foo OFFSET 0 $$ LANGUAGE sql STABLE;\n",
+   "UPDATE foo SET f2 = foo_f.f2 FROM foo_f() WHERE foo_f.f1 = foo.f1\n  RETURNING foo_f;\n",
+   "SELECT * FROM foo;\n",
+   "DROP FUNCTION foo_f();\n",
+   "\n-- As above, but SRF is defined to return a composite type\nCREATE TYPE foo_t AS (f1 int, f2 text, f3 int, f4 int8);\n",
+   "CREATE FUNCTION foo_f() RETURNS SETOF foo_t AS\n  $$ SELECT * FROM foo OFFSET 0 $$ LANGUAGE sql STABLE;\n",
+   "UPDATE foo SET f2 = foo_f.f2 FROM foo_f() WHERE foo_f.f1 = foo.f1\n  RETURNING foo_f;\n",
+   "SELECT * FROM foo;\n",
+   "DROP FUNCTION foo_f();\n",
+   "DROP TYPE foo_t;\n",
+   "\n-- Try a join case\n\nCREATE TEMP TABLE joinme (f2j text, other int);\n",
+   "INSERT INTO joinme VALUES('more', 12345);\n",
+   "INSERT INTO joinme VALUES('zoo2', 54321);\n",
+   "INSERT INTO joinme VALUES('other', 0);\n",
+   "\nCREATE TEMP VIEW joinview AS\n  SELECT foo.*, other FROM foo JOIN joinme ON (f2 = f2j);\n",
+   "\nSELECT * FROM joinview;\n",
+   "\nCREATE RULE joinview_u AS ON UPDATE TO joinview DO INSTEAD\n  UPDATE foo SET f1 = new.f1, f3 = new.f3\n    FROM joinme WHERE f2 = f2j AND f2 = old.f2\n    RETURNING foo.*, other;\n",
+   "\nUPDATE joinview SET f1 = f1 + 1 WHERE f3 = 57 RETURNING *, other + 1;\n",
+   "\nSELECT * FROM joinview;\n",
+   "SELECT * FROM foo;\n",
+   "SELECT * FROM voo;\n",
+   "\n-- Check aliased target relation\nINSERT INTO foo AS bar DEFAULT VALUES RETURNING *; -- ok\n",
+   "INSERT INTO foo AS bar DEFAULT VALUES RETURNING foo.*; -- fails, wrong name\n",
+   "INSERT INTO foo AS bar DEFAULT VALUES RETURNING bar.*; -- ok\n",
+   "INSERT INTO foo AS bar DEFAULT VALUES RETURNING bar.f3; -- ok\n",
+   "\n--\n-- Test RETURNING OLD/NEW.\n--\n-- Start with new data, to ensure predictable TIDs.\n--\nTRUNCATE foo;\n",
+   "INSERT INTO foo VALUES (1, 'xxx', 10, 20), (2, 'more', 42, 141), (3, 'zoo2', 57, 99);\n",
+   "\n-- Error cases\nINSERT INTO foo DEFAULT VALUES RETURNING WITH (nonsuch AS something) *;\n",
+   "INSERT INTO foo DEFAULT VALUES RETURNING WITH (new AS foo) *;\n",
+   "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS o, new AS n, old AS o) *;\n",
+   "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS o, new AS n, new AS n) *;\n",
+   "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS x, new AS x) *;\n",
+   "\n-- INSERT has NEW, but not OLD\nEXPLAIN (verbose, costs off)\nINSERT INTO foo VALUES (4)\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n",
+   "INSERT INTO foo VALUES (4)\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n",
+   "\n-- INSERT ... ON CONFLICT ... UPDATE has OLD and NEW\nCREATE UNIQUE INDEX foo_f1_idx ON foo (f1);\n",
+   "EXPLAIN (verbose, costs off)\nINSERT INTO foo VALUES (4, 'conflict'), (5, 'ok')\n  ON CONFLICT (f1) DO UPDATE SET f2 = excluded.f2||'ed', f3 = -1\n  RETURNING WITH (OLD AS o, NEW AS n)\n            o.tableoid::regclass, o.ctid, o.*,\n            n.tableoid::regclass, n.ctid, n.*, *;\n",
+   "INSERT INTO foo VALUES (4, 'conflict'), (5, 'ok')\n  ON CONFLICT (f1) DO UPDATE SET f2 = excluded.f2||'ed', f3 = -1\n  RETURNING WITH (OLD AS o, NEW AS n)\n            o.tableoid::regclass, o.ctid, o.*,\n            n.tableoid::regclass, n.ctid, n.*, *;\n",
+   "\n-- UPDATE has OLD and NEW\nEXPLAIN (verbose, costs off)\nUPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*, old,\n            new.tableoid::regclass, new.ctid, new.*, new,\n            old.f4::text||'->'||new.f4::text AS change;\n",
+   "UPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*, old,\n            new.tableoid::regclass, new.ctid, new.*, new,\n            old.f4::text||'->'||new.f4::text AS change;\n",
+   "\n-- DELETE has OLD, but not NEW\nEXPLAIN (verbose, costs off)\nDELETE FROM foo WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n",
+   "DELETE FROM foo WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n",
+   "\n-- Parenthesized OLD and NEW\nINSERT INTO foo VALUES (6, 'paren-test', 60, 600)\n  RETURNING old, (old).f4, (old).*,\n            new, (new).f4, (new).*;\n",
+   "UPDATE foo SET f4 = 700 WHERE f1 = 6\n  RETURNING old, (old).f4, (old).*,\n            new, (new).f4, (new).*;\n",
+   "DELETE FROM foo WHERE f1 = 6\n  RETURNING old, (old).f4, (old).*,\n            new, (new).f4, (new).*;\n",
+   "\n-- RETURNING OLD and NEW from subquery\nEXPLAIN (verbose, costs off)\nINSERT INTO foo VALUES (5, 'subquery test')\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "INSERT INTO foo VALUES (5, 'subquery test')\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "\nEXPLAIN (verbose, costs off)\nUPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING (SELECT old.f4 = new.f4),\n            (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "UPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING (SELECT old.f4 = new.f4),\n            (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "\nEXPLAIN (verbose, costs off)\nDELETE FROM foo WHERE f1 = 5\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "DELETE FROM foo WHERE f1 = 5\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "\n-- DELETE turned into UPDATE by a rule has OLD and NEW\nCREATE RULE foo_del_rule AS ON DELETE TO foo DO INSTEAD\n  UPDATE foo SET f2 = f2||' (deleted)', f3 = -1, f4 = -1 WHERE f1 = OLD.f1\n  RETURNING *;\n",
+   "EXPLAIN (verbose, costs off)\nDELETE FROM foo WHERE f1 = 4 RETURNING old.*,new.*, *;\n",
+   "DELETE FROM foo WHERE f1 = 4 RETURNING old.*,new.*, *;\n",
+   "\n-- system columns are not available when the query is rewritten by a rule\nDELETE FROM foo WHERE f1 = 4 RETURNING tableoid;\n",
+   "DELETE FROM foo WHERE f1 = 4 RETURNING old.ctid;\n",
+   "DELETE FROM foo WHERE f1 = 4 RETURNING new.xmin;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "returning"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Test INSERT/UPDATE/DELETE RETURNING\n--\n-- Simple cases\nCREATE TEMP TABLE foo (f1 serial, f2 text, f3 int default 42);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "INSERT INTO foo (f2,f3)\n  VALUES ('test', DEFAULT), ('More', 11), (upper('more'), 7+9)\n  RETURNING *, f1+f3 AS sum;\n f1 |  f2  | f3 | sum \n----+------+----+-----\n  1 | test | 42 |  43\n  2 | More | 11 |  13\n  3 | MORE | 16 |  19\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 \n----+------+----\n  1 | test | 42\n  2 | More | 11\n  3 | MORE | 16\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "UPDATE foo SET f2 = lower(f2), f3 = DEFAULT RETURNING foo.*, f1+f3 AS sum13;\n f1 |  f2  | f3 | sum13 \n----+------+----+-------\n  1 | test | 42 |    43\n  2 | more | 42 |    44\n  3 | more | 42 |    45\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 \n----+------+----\n  1 | test | 42\n  2 | more | 42\n  3 | more | 42\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "DELETE FROM foo WHERE f1 > 2 RETURNING f3, f2, f1, least(f1,f3);\n f3 |  f2  | f1 | least \n----+------+----+-------\n 42 | more |  3 |     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 \n----+------+----\n  1 | test | 42\n  2 | more | 42\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- Subplans and initplans in the RETURNING list\nINSERT INTO foo SELECT f1+10, f2, f3+99 FROM foo\n  RETURNING *, f1+112 IN (SELECT q1 FROM int8_tbl) AS subplan,\n    EXISTS(SELECT * FROM int4_tbl) AS initplan;\n f1 |  f2  | f3  | subplan | initplan \n----+------+-----+---------+----------\n 11 | test | 141 | t       | t\n 12 | more | 141 | f       | t\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "UPDATE foo SET f3 = f3 * 2\n  WHERE f1 > 10\n  RETURNING *, f1+112 IN (SELECT q1 FROM int8_tbl) AS subplan,\n    EXISTS(SELECT * FROM int4_tbl) AS initplan;\n f1 |  f2  | f3  | subplan | initplan \n----+------+-----+---------+----------\n 11 | test | 282 | t       | t\n 12 | more | 282 | f       | t\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "DELETE FROM foo\n  WHERE f1 > 10\n  RETURNING *, f1+112 IN (SELECT q1 FROM int8_tbl) AS subplan,\n    EXISTS(SELECT * FROM int4_tbl) AS initplan;\n f1 |  f2  | f3  | subplan | initplan \n----+------+-----+---------+----------\n 11 | test | 282 | t       | t\n 12 | more | 282 | f       | t\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- Joins\nUPDATE foo SET f3 = f3*2\n  FROM int4_tbl i\n  WHERE foo.f1 + 123455 = i.f1\n  RETURNING foo.*, i.f1 as \"i.f1\";\n f1 |  f2  | f3 |  i.f1  \n----+------+----+--------\n  1 | test | 84 | 123456\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 \n----+------+----\n  2 | more | 42\n  1 | test | 84\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "DELETE FROM foo\n  USING int4_tbl i\n  WHERE foo.f1 + 123455 = i.f1\n  RETURNING foo.*, i.f1 as \"i.f1\";\n f1 |  f2  | f3 |  i.f1  \n----+------+----+--------\n  1 | test | 84 | 123456\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 \n----+------+----\n  2 | more | 42\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- Check inheritance cases\nCREATE TEMP TABLE foochild (fc int) INHERITS (foo);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "INSERT INTO foochild VALUES(123,'child',999,-123);\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "ALTER TABLE foo ADD COLUMN f4 int8 DEFAULT 99;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT * FROM foo;\n f1  |  f2   | f3  | f4 \n-----+-------+-----+----\n   2 | more  |  42 | 99\n 123 | child | 999 | 99\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT * FROM foochild;\n f1  |  f2   | f3  |  fc  | f4 \n-----+-------+-----+------+----\n 123 | child | 999 | -123 | 99\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "UPDATE foo SET f4 = f4 + f3 WHERE f4 = 99 RETURNING *;\n f1  |  f2   | f3  |  f4  \n-----+-------+-----+------\n   2 | more  |  42 |  141\n 123 | child | 999 | 1098\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT * FROM foo;\n f1  |  f2   | f3  |  f4  \n-----+-------+-----+------\n   2 | more  |  42 |  141\n 123 | child | 999 | 1098\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT * FROM foochild;\n f1  |  f2   | f3  |  fc  |  f4  \n-----+-------+-----+------+------\n 123 | child | 999 | -123 | 1098\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "UPDATE foo SET f3 = f3*2\n  FROM int8_tbl i\n  WHERE foo.f1 = i.q2\n  RETURNING *;\n f1  |  f2   |  f3  |  f4  |        q1        | q2  \n-----+-------+------+------+------------------+-----\n 123 | child | 1998 | 1098 | 4567890123456789 | 123\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT * FROM foo;\n f1  |  f2   |  f3  |  f4  \n-----+-------+------+------\n   2 | more  |   42 |  141\n 123 | child | 1998 | 1098\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT * FROM foochild;\n f1  |  f2   |  f3  |  fc  |  f4  \n-----+-------+------+------+------\n 123 | child | 1998 | -123 | 1098\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "DELETE FROM foo\n  USING int8_tbl i\n  WHERE foo.f1 = i.q2\n  RETURNING *;\n f1  |  f2   |  f3  |  f4  |        q1        | q2  \n-----+-------+------+------+------------------+-----\n 123 | child | 1998 | 1098 | 4567890123456789 | 123\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 | f4  \n----+------+----+-----\n  2 | more | 42 | 141\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT * FROM foochild;\n f1 | f2 | f3 | fc | f4 \n----+----+----+----+----\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "DROP TABLE foochild;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- Rules and views\nCREATE TEMP VIEW voo AS SELECT f1, f2 FROM foo;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "CREATE RULE voo_i AS ON INSERT TO voo DO INSTEAD\n  INSERT INTO foo VALUES(new.*, 57);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "INSERT INTO voo VALUES(11,'zit');\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- fails:\nINSERT INTO voo VALUES(12,'zoo') RETURNING *, f1*2;\nERROR:  cannot perform INSERT RETURNING on relation \"voo\"\nHINT:  You need an unconditional ON INSERT DO INSTEAD rule with a RETURNING clause.\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- fails, incompatible list:\nCREATE OR REPLACE RULE voo_i AS ON INSERT TO voo DO INSTEAD\n  INSERT INTO foo VALUES(new.*, 57) RETURNING *;\nERROR:  RETURNING list has too many entries\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "CREATE OR REPLACE RULE voo_i AS ON INSERT TO voo DO INSTEAD\n  INSERT INTO foo VALUES(new.*, 57) RETURNING f1, f2;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- should still work\nINSERT INTO voo VALUES(13,'zit2');\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- works now\nINSERT INTO voo VALUES(14,'zoo2') RETURNING *;\n f1 |  f2  \n----+------\n 14 | zoo2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 | f4  \n----+------+----+-----\n  2 | more | 42 | 141\n 11 | zit  | 57 |  99\n 13 | zit2 | 57 |  99\n 14 | zoo2 | 57 |  99\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT * FROM voo;\n f1 |  f2  \n----+------\n  2 | more\n 11 | zit\n 13 | zit2\n 14 | zoo2\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "CREATE OR REPLACE RULE voo_u AS ON UPDATE TO voo DO INSTEAD\n  UPDATE foo SET f1 = new.f1, f2 = new.f2 WHERE f1 = old.f1\n  RETURNING f1, f2;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "update voo set f1 = f1 + 1 where f2 = 'zoo2';\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "update voo set f1 = f1 + 1 where f2 = 'zoo2' RETURNING *, f1*2;\n f1 |  f2  | ?column? \n----+------+----------\n 16 | zoo2 |       32\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 | f4  \n----+------+----+-----\n  2 | more | 42 | 141\n 11 | zit  | 57 |  99\n 13 | zit2 | 57 |  99\n 16 | zoo2 | 57 |  99\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "SELECT * FROM voo;\n f1 |  f2  \n----+------\n  2 | more\n 11 | zit\n 13 | zit2\n 16 | zoo2\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "CREATE OR REPLACE RULE voo_d AS ON DELETE TO voo DO INSTEAD\n  DELETE FROM foo WHERE f1 = old.f1\n  RETURNING f1, f2;\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "DELETE FROM foo WHERE f1 = 13;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "DELETE FROM foo WHERE f2 = 'zit' RETURNING *;\n f1 | f2  | f3 | f4 \n----+-----+----+----\n 11 | zit | 57 | 99\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 | f4  \n----+------+----+-----\n  2 | more | 42 | 141\n 16 | zoo2 | 57 |  99\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SELECT * FROM voo;\n f1 |  f2  \n----+------\n  2 | more\n 16 | zoo2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- Check use of a whole-row variable for an un-flattenable view\nCREATE TEMP VIEW foo_v AS SELECT * FROM foo OFFSET 0;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "UPDATE foo SET f2 = foo_v.f2 FROM foo_v WHERE foo_v.f1 = foo.f1\n  RETURNING foo_v;\n      foo_v      \n-----------------\n (2,more,42,141)\n (16,zoo2,57,99)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 | f4  \n----+------+----+-----\n  2 | more | 42 | 141\n 16 | zoo2 | 57 |  99\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- Check use of a whole-row variable for an inlined set-returning function\nCREATE FUNCTION foo_f() RETURNS SETOF foo AS\n  $$ SELECT * FROM foo OFFSET 0 $$ LANGUAGE sql STABLE;\nNOTICE:  function \"foo_f\" will be effectively temporary\nDETAIL:  It depends on temporary type foo.\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "UPDATE foo SET f2 = foo_f.f2 FROM foo_f() WHERE foo_f.f1 = foo.f1\n  RETURNING foo_f;\n      foo_f      \n-----------------\n (2,more,42,141)\n (16,zoo2,57,99)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 | f4  \n----+------+----+-----\n  2 | more | 42 | 141\n 16 | zoo2 | 57 |  99\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "DROP FUNCTION foo_f();\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- As above, but SRF is defined to return a composite type\nCREATE TYPE foo_t AS (f1 int, f2 text, f3 int, f4 int8);\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "CREATE FUNCTION foo_f() RETURNS SETOF foo_t AS\n  $$ SELECT * FROM foo OFFSET 0 $$ LANGUAGE sql STABLE;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "UPDATE foo SET f2 = foo_f.f2 FROM foo_f() WHERE foo_f.f1 = foo.f1\n  RETURNING foo_f;\n      foo_f      \n-----------------\n (2,more,42,141)\n (16,zoo2,57,99)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 | f4  \n----+------+----+-----\n  2 | more | 42 | 141\n 16 | zoo2 | 57 |  99\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "DROP FUNCTION foo_f();\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "DROP TYPE foo_t;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "-- Try a join case\nCREATE TEMP TABLE joinme (f2j text, other int);\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "INSERT INTO joinme VALUES('more', 12345);\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "INSERT INTO joinme VALUES('zoo2', 54321);\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "INSERT INTO joinme VALUES('other', 0);\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "CREATE TEMP VIEW joinview AS\n  SELECT foo.*, other FROM foo JOIN joinme ON (f2 = f2j);\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "SELECT * FROM joinview;\n f1 |  f2  | f3 | f4  | other \n----+------+----+-----+-------\n  2 | more | 42 | 141 | 12345\n 16 | zoo2 | 57 |  99 | 54321\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "CREATE RULE joinview_u AS ON UPDATE TO joinview DO INSTEAD\n  UPDATE foo SET f1 = new.f1, f3 = new.f3\n    FROM joinme WHERE f2 = f2j AND f2 = old.f2\n    RETURNING foo.*, other;\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "UPDATE joinview SET f1 = f1 + 1 WHERE f3 = 57 RETURNING *, other + 1;\n f1 |  f2  | f3 | f4 | other | ?column? \n----+------+----+----+-------+----------\n 17 | zoo2 | 57 | 99 | 54321 |    54322\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "SELECT * FROM joinview;\n f1 |  f2  | f3 | f4  | other \n----+------+----+-----+-------\n  2 | more | 42 | 141 | 12345\n 17 | zoo2 | 57 |  99 | 54321\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "SELECT * FROM foo;\n f1 |  f2  | f3 | f4  \n----+------+----+-----\n  2 | more | 42 | 141\n 17 | zoo2 | 57 |  99\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "SELECT * FROM voo;\n f1 |  f2  \n----+------\n  2 | more\n 17 | zoo2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "-- Check aliased target relation\nINSERT INTO foo AS bar DEFAULT VALUES RETURNING *; -- ok\n f1 | f2 | f3 | f4 \n----+----+----+----\n  4 |    | 42 | 99\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "INSERT INTO foo AS bar DEFAULT VALUES RETURNING foo.*; -- fails, wrong name\nERROR:  invalid reference to FROM-clause entry for table \"foo\"\nLINE 1: INSERT INTO foo AS bar DEFAULT VALUES RETURNING foo.*;\n                                                        ^\nHINT:  Perhaps you meant to reference the table alias \"bar\".\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "INSERT INTO foo AS bar DEFAULT VALUES RETURNING bar.*; -- ok\n f1 | f2 | f3 | f4 \n----+----+----+----\n  5 |    | 42 | 99\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "INSERT INTO foo AS bar DEFAULT VALUES RETURNING bar.f3; -- ok\n f3 \n----\n 42\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "--\n-- Test RETURNING OLD/NEW.\n--\n-- Start with new data, to ensure predictable TIDs.\n--\nTRUNCATE foo;\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "INSERT INTO foo VALUES (1, 'xxx', 10, 20), (2, 'more', 42, 141), (3, 'zoo2', 57, 99);\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "-- Error cases\nINSERT INTO foo DEFAULT VALUES RETURNING WITH (nonsuch AS something) *;\nERROR:  syntax error at or near \"nonsuch\"\nLINE 1: INSERT INTO foo DEFAULT VALUES RETURNING WITH (nonsuch AS so...\n                                                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "INSERT INTO foo DEFAULT VALUES RETURNING WITH (new AS foo) *;\nERROR:  table name \"foo\" specified more than once\nLINE 1: INSERT INTO foo DEFAULT VALUES RETURNING WITH (new AS foo) *...\n                                                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS o, new AS n, old AS o) *;\nERROR:  OLD cannot be specified multiple times\nLINE 1: ...EFAULT VALUES RETURNING WITH (old AS o, new AS n, old AS o) ...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS o, new AS n, new AS n) *;\nERROR:  NEW cannot be specified multiple times\nLINE 1: ...EFAULT VALUES RETURNING WITH (old AS o, new AS n, new AS n) ...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS x, new AS x) *;\nERROR:  table name \"x\" specified more than once\nLINE 1: ...INTO foo DEFAULT VALUES RETURNING WITH (old AS x, new AS x) ...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "-- INSERT has NEW, but not OLD\nEXPLAIN (verbose, costs off)\nINSERT INTO foo VALUES (4)\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n                                                                                    QUERY PLAN                                                                                    \n----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n Insert on pg_temp.foo\n   Output: (old.tableoid)::regclass, old.ctid, old.f1, old.f2, old.f3, old.f4, (new.tableoid)::regclass, new.ctid, new.f1, new.f2, new.f3, new.f4, foo.f1, foo.f2, foo.f3, foo.f4\n   ->  Result\n         Output: 4, NULL::text, 42, '99'::bigint\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "INSERT INTO foo VALUES (4)\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n tableoid | ctid | f1 | f2 | f3 | f4 | tableoid | ctid  | f1 | f2 | f3 | f4 | f1 | f2 | f3 | f4 \n----------+------+----+----+----+----+----------+-------+----+----+----+----+----+----+----+----\n          |      |    |    |    |    | foo      | (0,4) |  4 |    | 42 | 99 |  4 |    | 42 | 99\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "-- INSERT ... ON CONFLICT ... UPDATE has OLD and NEW\nCREATE UNIQUE INDEX foo_f1_idx ON foo (f1);\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "EXPLAIN (verbose, costs off)\nINSERT INTO foo VALUES (4, 'conflict'), (5, 'ok')\n  ON CONFLICT (f1) DO UPDATE SET f2 = excluded.f2||'ed', f3 = -1\n  RETURNING WITH (OLD AS o, NEW AS n)\n            o.tableoid::regclass, o.ctid, o.*,\n            n.tableoid::regclass, n.ctid, n.*, *;\n                                                                        QUERY PLAN                                                                        \n----------------------------------------------------------------------------------------------------------------------------------------------------------\n Insert on pg_temp.foo\n   Output: (o.tableoid)::regclass, o.ctid, o.f1, o.f2, o.f3, o.f4, (n.tableoid)::regclass, n.ctid, n.f1, n.f2, n.f3, n.f4, foo.f1, foo.f2, foo.f3, foo.f4\n   Conflict Resolution: UPDATE\n   Conflict Arbiter Indexes: foo_f1_idx\n   ->  Values Scan on \"*VALUES*\"\n         Output: \"*VALUES*\".column1, \"*VALUES*\".column2, 42, '99'::bigint\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "INSERT INTO foo VALUES (4, 'conflict'), (5, 'ok')\n  ON CONFLICT (f1) DO UPDATE SET f2 = excluded.f2||'ed', f3 = -1\n  RETURNING WITH (OLD AS o, NEW AS n)\n            o.tableoid::regclass, o.ctid, o.*,\n            n.tableoid::regclass, n.ctid, n.*, *;\n tableoid | ctid  | f1 | f2 | f3 | f4 | tableoid | ctid  | f1 |     f2     | f3 | f4 | f1 |     f2     | f3 | f4 \n----------+-------+----+----+----+----+----------+-------+----+------------+----+----+----+------------+----+----\n foo      | (0,4) |  4 |    | 42 | 99 | foo      | (0,5) |  4 | conflicted | -1 | 99 |  4 | conflicted | -1 | 99\n          |       |    |    |    |    | foo      | (0,6) |  5 | ok         | 42 | 99 |  5 | ok         | 42 | 99\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "-- UPDATE has OLD and NEW\nEXPLAIN (verbose, costs off)\nUPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*, old,\n            new.tableoid::regclass, new.ctid, new.*, new,\n            old.f4::text||'->'||new.f4::text AS change;\n                                                                                                     QUERY PLAN                                                                                                     \n--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n Update on pg_temp.foo\n   Output: (old.tableoid)::regclass, old.ctid, old.f1, old.f2, old.f3, old.f4, old.*, (new.tableoid)::regclass, new.ctid, new.f1, new.f2, new.f3, new.f4, new.*, (((old.f4)::text || '->'::text) || (new.f4)::text)\n   Update on pg_temp.foo foo_1\n   ->  Result\n         Output: '100'::bigint, foo_1.tableoid, foo_1.ctid\n         ->  Seq Scan on pg_temp.foo foo_1\n               Output: foo_1.tableoid, foo_1.ctid\n               Filter: (foo_1.f1 = 5)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "UPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*, old,\n            new.tableoid::regclass, new.ctid, new.*, new,\n            old.f4::text||'->'||new.f4::text AS change;\n tableoid | ctid  | f1 | f2 | f3 | f4 |     old      | tableoid | ctid  | f1 | f2 | f3 | f4  |      new      | change  \n----------+-------+----+----+----+----+--------------+----------+-------+----+----+----+-----+---------------+---------\n foo      | (0,6) |  5 | ok | 42 | 99 | (5,ok,42,99) | foo      | (0,7) |  5 | ok | 42 | 100 | (5,ok,42,100) | 99->100\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "-- DELETE has OLD, but not NEW\nEXPLAIN (verbose, costs off)\nDELETE FROM foo WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n                                                                                        QUERY PLAN                                                                                        \n------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n Delete on pg_temp.foo\n   Output: (old.tableoid)::regclass, old.ctid, old.f1, old.f2, old.f3, old.f4, (new.tableoid)::regclass, new.ctid, new.f1, new.f2, new.f3, new.f4, foo_1.f1, foo_1.f2, foo_1.f3, foo_1.f4\n   Delete on pg_temp.foo foo_1\n   ->  Seq Scan on pg_temp.foo foo_1\n         Output: foo_1.tableoid, foo_1.ctid\n         Filter: (foo_1.f1 = 5)\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "DELETE FROM foo WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n tableoid | ctid  | f1 | f2 | f3 | f4  | tableoid | ctid | f1 | f2 | f3 | f4 | f1 | f2 | f3 | f4  \n----------+-------+----+----+----+-----+----------+------+----+----+----+----+----+----+----+-----\n foo      | (0,7) |  5 | ok | 42 | 100 |          |      |    |    |    |    |  5 | ok | 42 | 100\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "-- Parenthesized OLD and NEW\nINSERT INTO foo VALUES (6, 'paren-test', 60, 600)\n  RETURNING old, (old).f4, (old).*,\n            new, (new).f4, (new).*;\n old | f4 | f1 | f2 | f3 | f4 |          new          | f4  | f1 |     f2     | f3 | f4  \n-----+----+----+----+----+----+-----------------------+-----+----+------------+----+-----\n     |    |    |    |    |    | (6,paren-test,60,600) | 600 |  6 | paren-test | 60 | 600\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "UPDATE foo SET f4 = 700 WHERE f1 = 6\n  RETURNING old, (old).f4, (old).*,\n            new, (new).f4, (new).*;\n          old          | f4  | f1 |     f2     | f3 | f4  |          new          | f4  | f1 |     f2     | f3 | f4  \n-----------------------+-----+----+------------+----+-----+-----------------------+-----+----+------------+----+-----\n (6,paren-test,60,600) | 600 |  6 | paren-test | 60 | 600 | (6,paren-test,60,700) | 700 |  6 | paren-test | 60 | 700\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "DELETE FROM foo WHERE f1 = 6\n  RETURNING old, (old).f4, (old).*,\n            new, (new).f4, (new).*;\n          old          | f4  | f1 |     f2     | f3 | f4  | new | f4 | f1 | f2 | f3 | f4 \n-----------------------+-----+----+------------+----+-----+-----+----+----+----+----+----\n (6,paren-test,60,700) | 700 |  6 | paren-test | 60 | 700 |     |    |    |    |    |   \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "-- RETURNING OLD and NEW from subquery\nEXPLAIN (verbose, costs off)\nINSERT INTO foo VALUES (5, 'subquery test')\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Insert on pg_temp.foo\n   Output: (SubPlan expr_1), (SubPlan expr_2)\n   ->  Result\n         Output: 5, 'subquery test'::text, 42, '99'::bigint\n   SubPlan expr_1\n     ->  Aggregate\n           Output: max((old.f4 + x.x))\n           ->  Function Scan on pg_catalog.generate_series x\n                 Output: x.x\n                 Function Call: generate_series(1, 10)\n   SubPlan expr_2\n     ->  Aggregate\n           Output: max((new.f4 + x_1.x))\n           ->  Function Scan on pg_catalog.generate_series x_1\n                 Output: x_1.x\n                 Function Call: generate_series(1, 10)\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "INSERT INTO foo VALUES (5, 'subquery test')\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n old_max | new_max \n---------+---------\n         |     109\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "EXPLAIN (verbose, costs off)\nUPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING (SELECT old.f4 = new.f4),\n            (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n                           QUERY PLAN                           \n----------------------------------------------------------------\n Update on pg_temp.foo\n   Output: (SubPlan expr_1), (SubPlan expr_2), (SubPlan expr_3)\n   Update on pg_temp.foo foo_1\n   ->  Result\n         Output: '100'::bigint, foo_1.tableoid, foo_1.ctid\n         ->  Seq Scan on pg_temp.foo foo_1\n               Output: foo_1.tableoid, foo_1.ctid\n               Filter: (foo_1.f1 = 5)\n   SubPlan expr_1\n     ->  Result\n           Output: (old.f4 = new.f4)\n   SubPlan expr_2\n     ->  Aggregate\n           Output: max((old.f4 + x.x))\n           ->  Function Scan on pg_catalog.generate_series x\n                 Output: x.x\n                 Function Call: generate_series(1, 10)\n   SubPlan expr_3\n     ->  Aggregate\n           Output: max((new.f4 + x_1.x))\n           ->  Function Scan on pg_catalog.generate_series x_1\n                 Output: x_1.x\n                 Function Call: generate_series(1, 10)\n(23 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "UPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING (SELECT old.f4 = new.f4),\n            (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n ?column? | old_max | new_max \n----------+---------+---------\n f        |     109 |     110\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "EXPLAIN (verbose, costs off)\nDELETE FROM foo WHERE f1 = 5\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Delete on pg_temp.foo\n   Output: (SubPlan expr_1), (SubPlan expr_2)\n   Delete on pg_temp.foo foo_1\n   ->  Seq Scan on pg_temp.foo foo_1\n         Output: foo_1.tableoid, foo_1.ctid\n         Filter: (foo_1.f1 = 5)\n   SubPlan expr_1\n     ->  Aggregate\n           Output: max((old.f4 + x.x))\n           ->  Function Scan on pg_catalog.generate_series x\n                 Output: x.x\n                 Function Call: generate_series(1, 10)\n   SubPlan expr_2\n     ->  Aggregate\n           Output: max((new.f4 + x_1.x))\n           ->  Function Scan on pg_catalog.generate_series x_1\n                 Output: x_1.x\n                 Function Call: generate_series(1, 10)\n(18 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "DELETE FROM foo WHERE f1 = 5\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n old_max | new_max \n---------+---------\n     110 |        \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "-- DELETE turned into UPDATE by a rule has OLD and NEW\nCREATE RULE foo_del_rule AS ON DELETE TO foo DO INSTEAD\n  UPDATE foo SET f2 = f2||' (deleted)', f3 = -1, f4 = -1 WHERE f1 = OLD.f1\n  RETURNING *;\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "EXPLAIN (verbose, costs off)\nDELETE FROM foo WHERE f1 = 4 RETURNING old.*,new.*, *;\n                                                              QUERY PLAN                                                               \n---------------------------------------------------------------------------------------------------------------------------------------\n Update on pg_temp.foo\n   Output: old.f1, old.f2, old.f3, old.f4, new.f1, new.f2, new.f3, new.f4, foo_2.f1, foo_2.f2, foo_2.f3, foo_2.f4\n   Update on pg_temp.foo foo_2\n   ->  Nested Loop\n         Output: (foo_2.f2 || ' (deleted)'::text), '-1'::integer, '-1'::bigint, foo_1.ctid, foo_1.tableoid, foo_2.tableoid, foo_2.ctid\n         ->  Seq Scan on pg_temp.foo foo_2\n               Output: foo_2.f2, foo_2.f1, foo_2.tableoid, foo_2.ctid\n               Filter: (foo_2.f1 = 4)\n         ->  Seq Scan on pg_temp.foo foo_1\n               Output: foo_1.ctid, foo_1.f1, foo_1.tableoid\n               Filter: (foo_1.f1 = 4)\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "DELETE FROM foo WHERE f1 = 4 RETURNING old.*,new.*, *;\n f1 |     f2     | f3 | f4 | f1 |          f2          | f3 | f4 | f1 |          f2          | f3 | f4 \n----+------------+----+----+----+----------------------+----+----+----+----------------------+----+----\n  4 | conflicted | -1 | 99 |  4 | conflicted (deleted) | -1 | -1 |  4 | conflicted (deleted) | -1 | -1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "-- system columns are not available when the query is rewritten by a rule\nDELETE FROM foo WHERE f1 = 4 RETURNING tableoid;\nERROR:  cannot use system column \"tableoid\" in RETURNING list of a query that is rewritten by a rule\n",
+    "judged": true
+   },
+   {
+    "step": 106,
+    "expected": "DELETE FROM foo WHERE f1 = 4 RETURNING old.ctid;\nERROR:  cannot use system column \"ctid\" in RETURNING list of a query that is rewritten by a rule\n",
+    "judged": true
+   },
+   {
+    "step": 107,
+    "expected": "DELETE FROM foo WHERE f1 = 4 RETURNING new.xmin;\nERROR:  cannot use system column \"xmin\" in RETURNING list of a query that is rewritten by a rule\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "d39762b8c79a8a825be4af0a22b048a18483afa3",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Test INSERT/UPDATE/DELETE RETURNING\n--\n\n-- Simple cases\n\nCREATE TEMP TABLE foo (f1 serial, f2 text, f3 int default 42);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nINSERT INTO foo (f2,f3)\n  VALUES ('test', DEFAULT), ('More', 11), (upper('more'), 7+9)\n  RETURNING *, f1+f3 AS sum;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nUPDATE foo SET f2 = lower(f2), f3 = DEFAULT RETURNING foo.*, f1+f3 AS sum13;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nDELETE FROM foo WHERE f1 > 2 RETURNING f3, f2, f1, least(f1,f3);\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- Subplans and initplans in the RETURNING list\n\nINSERT INTO foo SELECT f1+10, f2, f3+99 FROM foo\n  RETURNING *, f1+112 IN (SELECT q1 FROM int8_tbl) AS subplan,\n    EXISTS(SELECT * FROM int4_tbl) AS initplan;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nUPDATE foo SET f3 = f3 * 2\n  WHERE f1 > 10\n  RETURNING *, f1+112 IN (SELECT q1 FROM int8_tbl) AS subplan,\n    EXISTS(SELECT * FROM int4_tbl) AS initplan;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nDELETE FROM foo\n  WHERE f1 > 10\n  RETURNING *, f1+112 IN (SELECT q1 FROM int8_tbl) AS subplan,\n    EXISTS(SELECT * FROM int4_tbl) AS initplan;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- Joins\n\nUPDATE foo SET f3 = f3*2\n  FROM int4_tbl i\n  WHERE foo.f1 + 123455 = i.f1\n  RETURNING foo.*, i.f1 as \"i.f1\";\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nDELETE FROM foo\n  USING int4_tbl i\n  WHERE foo.f1 + 123455 = i.f1\n  RETURNING foo.*, i.f1 as \"i.f1\";\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- Check inheritance cases\n\nCREATE TEMP TABLE foochild (fc int) INHERITS (foo);\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nINSERT INTO foochild VALUES(123,'child',999,-123);\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nALTER TABLE foo ADD COLUMN f4 int8 DEFAULT 99;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT * FROM foochild;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\nUPDATE foo SET f4 = f4 + f3 WHERE f4 = 99 RETURNING *;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT * FROM foochild;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nUPDATE foo SET f3 = f3*2\n  FROM int8_tbl i\n  WHERE foo.f1 = i.q2\n  RETURNING *;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT * FROM foochild;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nDELETE FROM foo\n  USING int8_tbl i\n  WHERE foo.f1 = i.q2\n  RETURNING *;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT * FROM foochild;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nDROP TABLE foochild;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- Rules and views\n\nCREATE TEMP VIEW voo AS SELECT f1, f2 FROM foo;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nCREATE RULE voo_i AS ON INSERT TO voo DO INSTEAD\n  INSERT INTO foo VALUES(new.*, 57);\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nINSERT INTO voo VALUES(11,'zit');\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "-- fails:\nINSERT INTO voo VALUES(12,'zoo') RETURNING *, f1*2;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- fails, incompatible list:\nCREATE OR REPLACE RULE voo_i AS ON INSERT TO voo DO INSTEAD\n  INSERT INTO foo VALUES(new.*, 57) RETURNING *;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nCREATE OR REPLACE RULE voo_i AS ON INSERT TO voo DO INSTEAD\n  INSERT INTO foo VALUES(new.*, 57) RETURNING f1, f2;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- should still work\nINSERT INTO voo VALUES(13,'zit2');\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "-- works now\nINSERT INTO voo VALUES(14,'zoo2') RETURNING *;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SELECT * FROM voo;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nCREATE OR REPLACE RULE voo_u AS ON UPDATE TO voo DO INSTEAD\n  UPDATE foo SET f1 = new.f1, f2 = new.f2 WHERE f1 = old.f1\n  RETURNING f1, f2;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nupdate voo set f1 = f1 + 1 where f2 = 'zoo2';\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "update voo set f1 = f1 + 1 where f2 = 'zoo2' RETURNING *, f1*2;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT * FROM voo;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nCREATE OR REPLACE RULE voo_d AS ON DELETE TO voo DO INSTEAD\n  DELETE FROM foo WHERE f1 = old.f1\n  RETURNING f1, f2;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\nDELETE FROM foo WHERE f1 = 13;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "DELETE FROM foo WHERE f2 = 'zit' RETURNING *;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nSELECT * FROM foo;\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT * FROM voo;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- Check use of a whole-row variable for an un-flattenable view\nCREATE TEMP VIEW foo_v AS SELECT * FROM foo OFFSET 0;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "UPDATE foo SET f2 = foo_v.f2 FROM foo_v WHERE foo_v.f1 = foo.f1\n  RETURNING foo_v;\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT * FROM foo;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- Check use of a whole-row variable for an inlined set-returning function\nCREATE FUNCTION foo_f() RETURNS SETOF foo AS\n  $$ SELECT * FROM foo OFFSET 0 $$ LANGUAGE sql STABLE;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "UPDATE foo SET f2 = foo_f.f2 FROM foo_f() WHERE foo_f.f1 = foo.f1\n  RETURNING foo_f;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT * FROM foo;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "DROP FUNCTION foo_f();\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- As above, but SRF is defined to return a composite type\nCREATE TYPE foo_t AS (f1 int, f2 text, f3 int, f4 int8);\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "CREATE FUNCTION foo_f() RETURNS SETOF foo_t AS\n  $$ SELECT * FROM foo OFFSET 0 $$ LANGUAGE sql STABLE;\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "UPDATE foo SET f2 = foo_f.f2 FROM foo_f() WHERE foo_f.f1 = foo.f1\n  RETURNING foo_f;\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT * FROM foo;\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "DROP FUNCTION foo_f();\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "DROP TYPE foo_t;\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\n-- Try a join case\n\nCREATE TEMP TABLE joinme (f2j text, other int);\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "INSERT INTO joinme VALUES('more', 12345);\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "INSERT INTO joinme VALUES('zoo2', 54321);\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "INSERT INTO joinme VALUES('other', 0);\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nCREATE TEMP VIEW joinview AS\n  SELECT foo.*, other FROM foo JOIN joinme ON (f2 = f2j);\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nSELECT * FROM joinview;\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nCREATE RULE joinview_u AS ON UPDATE TO joinview DO INSTEAD\n  UPDATE foo SET f1 = new.f1, f3 = new.f3\n    FROM joinme WHERE f2 = f2j AND f2 = old.f2\n    RETURNING foo.*, other;\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nUPDATE joinview SET f1 = f1 + 1 WHERE f3 = 57 RETURNING *, other + 1;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nSELECT * FROM joinview;\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT * FROM foo;\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT * FROM voo;\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\n-- Check aliased target relation\nINSERT INTO foo AS bar DEFAULT VALUES RETURNING *; -- ok\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "INSERT INTO foo AS bar DEFAULT VALUES RETURNING foo.*; -- fails, wrong name\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "INSERT INTO foo AS bar DEFAULT VALUES RETURNING bar.*; -- ok\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "INSERT INTO foo AS bar DEFAULT VALUES RETURNING bar.f3; -- ok\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n--\n-- Test RETURNING OLD/NEW.\n--\n-- Start with new data, to ensure predictable TIDs.\n--\nTRUNCATE foo;\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "INSERT INTO foo VALUES (1, 'xxx', 10, 20), (2, 'more', 42, 141), (3, 'zoo2', 57, 99);\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\n-- Error cases\nINSERT INTO foo DEFAULT VALUES RETURNING WITH (nonsuch AS something) *;\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "INSERT INTO foo DEFAULT VALUES RETURNING WITH (new AS foo) *;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS o, new AS n, old AS o) *;\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS o, new AS n, new AS n) *;\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "INSERT INTO foo DEFAULT VALUES RETURNING WITH (old AS x, new AS x) *;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\n-- INSERT has NEW, but not OLD\nEXPLAIN (verbose, costs off)\nINSERT INTO foo VALUES (4)\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "INSERT INTO foo VALUES (4)\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\n-- INSERT ... ON CONFLICT ... UPDATE has OLD and NEW\nCREATE UNIQUE INDEX foo_f1_idx ON foo (f1);\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "EXPLAIN (verbose, costs off)\nINSERT INTO foo VALUES (4, 'conflict'), (5, 'ok')\n  ON CONFLICT (f1) DO UPDATE SET f2 = excluded.f2||'ed', f3 = -1\n  RETURNING WITH (OLD AS o, NEW AS n)\n            o.tableoid::regclass, o.ctid, o.*,\n            n.tableoid::regclass, n.ctid, n.*, *;\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "INSERT INTO foo VALUES (4, 'conflict'), (5, 'ok')\n  ON CONFLICT (f1) DO UPDATE SET f2 = excluded.f2||'ed', f3 = -1\n  RETURNING WITH (OLD AS o, NEW AS n)\n            o.tableoid::regclass, o.ctid, o.*,\n            n.tableoid::regclass, n.ctid, n.*, *;\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\n-- UPDATE has OLD and NEW\nEXPLAIN (verbose, costs off)\nUPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*, old,\n            new.tableoid::regclass, new.ctid, new.*, new,\n            old.f4::text||'->'||new.f4::text AS change;\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "UPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*, old,\n            new.tableoid::regclass, new.ctid, new.*, new,\n            old.f4::text||'->'||new.f4::text AS change;\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\n-- DELETE has OLD, but not NEW\nEXPLAIN (verbose, costs off)\nDELETE FROM foo WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "DELETE FROM foo WHERE f1 = 5\n  RETURNING old.tableoid::regclass, old.ctid, old.*,\n            new.tableoid::regclass, new.ctid, new.*, *;\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "\n-- Parenthesized OLD and NEW\nINSERT INTO foo VALUES (6, 'paren-test', 60, 600)\n  RETURNING old, (old).f4, (old).*,\n            new, (new).f4, (new).*;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "UPDATE foo SET f4 = 700 WHERE f1 = 6\n  RETURNING old, (old).f4, (old).*,\n            new, (new).f4, (new).*;\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "DELETE FROM foo WHERE f1 = 6\n  RETURNING old, (old).f4, (old).*,\n            new, (new).f4, (new).*;\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\n-- RETURNING OLD and NEW from subquery\nEXPLAIN (verbose, costs off)\nINSERT INTO foo VALUES (5, 'subquery test')\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "INSERT INTO foo VALUES (5, 'subquery test')\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "offset": 262
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nEXPLAIN (verbose, costs off)\nUPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING (SELECT old.f4 = new.f4),\n            (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "UPDATE foo SET f4 = 100 WHERE f1 = 5\n  RETURNING (SELECT old.f4 = new.f4),\n            (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nEXPLAIN (verbose, costs off)\nDELETE FROM foo WHERE f1 = 5\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "DELETE FROM foo WHERE f1 = 5\n  RETURNING (SELECT max(old.f4 + x) FROM generate_series(1, 10) x) old_max,\n            (SELECT max(new.f4 + x) FROM generate_series(1, 10) x) new_max;\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\n-- DELETE turned into UPDATE by a rule has OLD and NEW\nCREATE RULE foo_del_rule AS ON DELETE TO foo DO INSTEAD\n  UPDATE foo SET f2 = f2||' (deleted)', f3 = -1, f4 = -1 WHERE f1 = OLD.f1\n  RETURNING *;\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "EXPLAIN (verbose, costs off)\nDELETE FROM foo WHERE f1 = 4 RETURNING old.*,new.*, *;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "DELETE FROM foo WHERE f1 = 4 RETURNING old.*,new.*, *;\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "\n-- system columns are not available when the query is rewritten by a rule\nDELETE FROM foo WHERE f1 = 4 RETURNING tableoid;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "DELETE FROM foo WHERE f1 = 4 RETURNING old.ctid;\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "DELETE FROM foo WHERE f1 = 4 RETURNING new.xmin;\n",
+   "offset": 295
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/returning.out\", \"first_judged_line\": 291, \"judged_steps\": [105, 106, 107], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 295], \"test_file\": \"src/test/regress/sql/returning.sql\", \"unechoed_steps\": []}"
+}

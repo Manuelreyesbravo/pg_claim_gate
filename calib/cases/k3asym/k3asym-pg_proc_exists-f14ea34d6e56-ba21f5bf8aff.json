@@ -1,0 +1,1535 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k3asym-pg_proc_exists-f14ea34d6e56-ba21f5bf8aff",
+ "source": {
+  "kind": "git",
+  "commit": "f14ea34d6e563374cd71b4e7b91cf8d2f60aabb3",
+  "date": "2025-09-12T17:43:17-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix oversights in pg_event_trigger_dropped_objects() fixes. (steered: pg_proc_exists, flips at ba21f5bf8aff)",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "-- should fail, return type mismatch\ncreate event trigger regress_event_trigger\n   on ddl_command_start\n   execute procedure pg_backend_pid();\n",
+   "\n-- OK\ncreate function test_event_trigger() returns event_trigger as $$\nBEGIN\n    RAISE NOTICE 'test_event_trigger: % %', tg_event, tg_tag;\nEND\n$$ language plpgsql;\n",
+   "\n-- should fail, can't call it as a plain function\nSELECT test_event_trigger();\n",
+   "\n-- should fail, event triggers cannot have declared arguments\ncreate function test_event_trigger_arg(name text)\nreturns event_trigger as $$ BEGIN RETURN 1; END $$ language plpgsql;\n",
+   "\n-- should fail, SQL functions cannot be event triggers\ncreate function test_event_trigger_sql() returns event_trigger as $$\nSELECT 1 $$ language sql;\n",
+   "\n-- should fail, no elephant_bootstrap entry point\ncreate event trigger regress_event_trigger on elephant_bootstrap\n   execute procedure test_event_trigger();\n",
+   "\n-- OK\ncreate event trigger regress_event_trigger on ddl_command_start\n   execute procedure test_event_trigger();\n",
+   "\n-- OK\ncreate event trigger regress_event_trigger_end on ddl_command_end\n   execute function test_event_trigger();\n",
+   "\n-- should fail, food is not a valid filter variable\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when food in ('sandwich')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, sandwich is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('sandwich')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, create skunkcabbage is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'create skunkcabbage')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have event triggers on event triggers\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('DROP EVENT TRIGGER')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE ROLE')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE DATABASE')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE TABLESPACE')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have same filter variable twice\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table') and tag in ('CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have arguments\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   execute procedure test_event_trigger('argument not allowed');\n",
+   "\n-- OK\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+   "\n-- OK\ncomment on event trigger regress_event_trigger is 'test comment';\n",
+   "\n-- drop as non-superuser should fail\ncreate role regress_evt_user;\n",
+   "set role regress_evt_user;\n",
+   "create event trigger regress_event_trigger_noperms on ddl_command_start\n   execute procedure test_event_trigger();\n",
+   "reset role;\n",
+   "\n-- test enabling and disabling\nalter event trigger regress_event_trigger disable;\n",
+   "-- fires _trigger2 and _trigger_end should fire, but not _trigger\ncreate table event_trigger_fire1 (a int);\n",
+   "alter event trigger regress_event_trigger enable;\n",
+   "set session_replication_role = replica;\n",
+   "-- fires nothing\ncreate table event_trigger_fire2 (a int);\n",
+   "alter event trigger regress_event_trigger enable replica;\n",
+   "-- fires only _trigger\ncreate table event_trigger_fire3 (a int);\n",
+   "alter event trigger regress_event_trigger enable always;\n",
+   "-- fires only _trigger\ncreate table event_trigger_fire4 (a int);\n",
+   "reset session_replication_role;\n",
+   "-- fires all three\ncreate table event_trigger_fire5 (a int);\n",
+   "-- non-top-level command\ncreate function f1() returns int\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire6 (a int);\n  return 0;\nend $$;\n",
+   "select f1();\n",
+   "-- non-top-level command\ncreate procedure p1()\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire7 (a int);\nend $$;\n",
+   "call p1();\n",
+   "\n-- clean up\nalter event trigger regress_event_trigger disable;\n",
+   "drop table event_trigger_fire2, event_trigger_fire3, event_trigger_fire4, event_trigger_fire5, event_trigger_fire6, event_trigger_fire7;\n",
+   "drop routine f1(), p1();\n",
+   "\n-- regress_event_trigger_end should fire on these commands\ngrant all on table event_trigger_fire1 to public;\n",
+   "comment on table event_trigger_fire1 is 'here is a comment';\n",
+   "revoke all on table event_trigger_fire1 from public;\n",
+   "drop table event_trigger_fire1;\n",
+   "create foreign data wrapper useless;\n",
+   "create server useless_server foreign data wrapper useless;\n",
+   "create user mapping for regress_evt_user server useless_server;\n",
+   "alter default privileges for role regress_evt_user\n revoke delete on tables from regress_evt_user;\n",
+   "\n-- alter owner to non-superuser should fail\nalter event trigger regress_event_trigger owner to regress_evt_user;\n",
+   "\n-- alter owner to superuser should work\nalter role regress_evt_user superuser;\n",
+   "alter event trigger regress_event_trigger owner to regress_evt_user;\n",
+   "\n-- should fail, name collision\nalter event trigger regress_event_trigger rename to regress_event_trigger2;\n",
+   "\n-- OK\nalter event trigger regress_event_trigger rename to regress_event_trigger3;\n",
+   "\n-- should fail, doesn't exist any more\ndrop event trigger regress_event_trigger;\n",
+   "\n-- should fail, regress_evt_user owns some objects\ndrop role regress_evt_user;\n",
+   "\n-- cleanup before next test\n-- these are all OK; the second one should emit a NOTICE\ndrop event trigger if exists regress_event_trigger2;\n",
+   "drop event trigger if exists regress_event_trigger2;\n",
+   "drop event trigger regress_event_trigger3;\n",
+   "drop event trigger regress_event_trigger_end;\n",
+   "\n-- test support for dropped objects\nCREATE SCHEMA schema_one authorization regress_evt_user;\n",
+   "CREATE SCHEMA schema_two authorization regress_evt_user;\n",
+   "CREATE SCHEMA audit_tbls authorization regress_evt_user;\n",
+   "CREATE TEMP TABLE a_temp_tbl ();\n",
+   "SET SESSION AUTHORIZATION regress_evt_user;\n",
+   "\nCREATE TABLE schema_one.table_one(a int);\n",
+   "CREATE TABLE schema_one.\"table two\"(a int);\n",
+   "CREATE TABLE schema_one.table_three(a int);\n",
+   "CREATE TABLE audit_tbls.schema_one_table_two(the_value text);\n",
+   "\nCREATE TABLE schema_two.table_two(a int);\n",
+   "CREATE TABLE schema_two.table_three(a int, b text);\n",
+   "CREATE TABLE audit_tbls.schema_two_table_three(the_value text);\n",
+   "\nCREATE OR REPLACE FUNCTION schema_two.add(int, int) RETURNS int LANGUAGE plpgsql\n  CALLED ON NULL INPUT\n  AS $$ BEGIN RETURN coalesce($1,0) + coalesce($2,0); END; $$;\n",
+   "CREATE AGGREGATE schema_two.newton\n  (BASETYPE = int, SFUNC = schema_two.add, STYPE = int);\n",
+   "\nRESET SESSION AUTHORIZATION;\n",
+   "\nCREATE TABLE undroppable_objs (\n\tobject_type text,\n\tobject_identity text\n);\n",
+   "INSERT INTO undroppable_objs VALUES\n('table', 'schema_one.table_three'),\n('table', 'audit_tbls.schema_two_table_three');\n",
+   "\nCREATE TABLE dropped_objects (\n\tobject_type text,\n\tschema_name text,\n\tobject_name text,\n\tobject_identity text,\n\taddress_names text[],\n\taddress_args text[],\n\tis_temporary bool,\n\toriginal bool,\n\tnormal bool\n);\n",
+   "\n-- This tests errors raised within event triggers; the one in audit_tbls\n-- uses 2nd-level recursive invocation via test_evtrig_dropped_objects().\nCREATE OR REPLACE FUNCTION undroppable() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n\tobj record;\nBEGIN\n\tPERFORM 1 FROM pg_tables WHERE tablename = 'undroppable_objs';\n\tIF NOT FOUND THEN\n\t\tRAISE NOTICE 'table undroppable_objs not found, skipping';\n\t\tRETURN;\n\tEND IF;\n\tFOR obj IN\n\t\tSELECT * FROM pg_event_trigger_dropped_objects() JOIN\n\t\t\tundroppable_objs USING (object_type, object_identity)\n\tLOOP\n\t\tRAISE EXCEPTION 'object % of type % cannot be dropped',\n\t\t\tobj.object_identity, obj.object_type;\n\tEND LOOP;\nEND;\n$$;\n",
+   "\nCREATE EVENT TRIGGER undroppable ON sql_drop\n\tEXECUTE PROCEDURE undroppable();\n",
+   "\nCREATE OR REPLACE FUNCTION test_evtrig_dropped_objects() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n    obj record;\nBEGIN\n    FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects()\n    LOOP\n        IF obj.object_type = 'table' THEN\n                EXECUTE format('DROP TABLE IF EXISTS audit_tbls.%I',\n\t\t\t\t\tformat('%s_%s', obj.schema_name, obj.object_name));\n        END IF;\n\n\tINSERT INTO dropped_objects\n\t\t(object_type, schema_name, object_name,\n\t\t object_identity, address_names, address_args,\n\t\t is_temporary, original, normal) VALUES\n\t\t(obj.object_type, obj.schema_name, obj.object_name,\n\t\t obj.object_identity, obj.address_names, obj.address_args,\n\t\t obj.is_temporary, obj.original, obj.normal);\n    END LOOP;\nEND\n$$;\n",
+   "\nCREATE EVENT TRIGGER regress_event_trigger_drop_objects ON sql_drop\n\tWHEN TAG IN ('drop table', 'drop function', 'drop view',\n\t\t'drop owned', 'drop schema', 'alter table')\n\tEXECUTE PROCEDURE test_evtrig_dropped_objects();\n",
+   "\nALTER TABLE schema_one.table_one DROP COLUMN a;\n",
+   "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "DELETE FROM undroppable_objs WHERE object_identity = 'audit_tbls.schema_two_table_three';\n",
+   "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "DELETE FROM undroppable_objs WHERE object_identity = 'schema_one.table_three';\n",
+   "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "\n-- exclude TOAST objects because they have unstable names\nSELECT * FROM dropped_objects\n  WHERE schema_name IS NULL OR schema_name <> 'pg_toast';\n",
+   "\nDROP OWNED BY regress_evt_user;\n",
+   "SELECT * FROM dropped_objects WHERE object_type = 'schema';\n",
+   "\nDROP ROLE regress_evt_user;\n",
+   "\nDROP EVENT TRIGGER regress_event_trigger_drop_objects;\n",
+   "DROP EVENT TRIGGER undroppable;\n",
+   "\n-- Event triggers on relations.\nCREATE OR REPLACE FUNCTION event_trigger_report_dropped()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r record;\nBEGIN\n    FOR r IN SELECT * from pg_event_trigger_dropped_objects()\n    LOOP\n    IF NOT r.normal AND NOT r.original THEN\n        CONTINUE;\n    END IF;\n    RAISE NOTICE 'NORMAL: orig=% normal=% istemp=% type=% identity=% schema=% name=% addr=% args=%',\n        r.original, r.normal, r.is_temporary, r.object_type,\n        r.object_identity, r.schema_name, r.object_name,\n        r.address_names, r.address_args;\n    END LOOP;\nEND; $$;\n",
+   "CREATE EVENT TRIGGER regress_event_trigger_report_dropped ON sql_drop\n    EXECUTE PROCEDURE event_trigger_report_dropped();\n",
+   "CREATE OR REPLACE FUNCTION event_trigger_report_end()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r RECORD;\nBEGIN\n    FOR r IN SELECT * FROM pg_event_trigger_ddl_commands()\n    LOOP\n        RAISE NOTICE 'END: command_tag=% type=% identity=%',\n            r.command_tag, r.object_type, r.object_identity;\n    END LOOP;\nEND; $$;\n",
+   "CREATE EVENT TRIGGER regress_event_trigger_report_end ON ddl_command_end\n  EXECUTE PROCEDURE event_trigger_report_end();\n",
+   "\nCREATE SCHEMA evttrig\n\tCREATE TABLE one (col_a SERIAL PRIMARY KEY, col_b text DEFAULT 'forty two', col_c SERIAL)\n\tCREATE INDEX one_idx ON one (col_b)\n\tCREATE TABLE two (col_c INTEGER CHECK (col_c > 0) REFERENCES one DEFAULT 42)\n\tCREATE TABLE id (col_d int NOT NULL GENERATED ALWAYS AS IDENTITY);\n",
+   "\n-- Partitioned tables with a partitioned index\nCREATE TABLE evttrig.parted (\n    id int PRIMARY KEY)\n    PARTITION BY RANGE (id);\n",
+   "CREATE TABLE evttrig.part_1_10 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (1) TO (10);\n",
+   "CREATE TABLE evttrig.part_10_20 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);\n",
+   "CREATE TABLE evttrig.part_10_15 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (10) TO (15);\n",
+   "CREATE TABLE evttrig.part_15_20 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (15) TO (20);\n",
+   "\nALTER TABLE evttrig.two DROP COLUMN col_c;\n",
+   "ALTER TABLE evttrig.one ALTER COLUMN col_b DROP DEFAULT;\n",
+   "ALTER TABLE evttrig.one DROP CONSTRAINT one_pkey;\n",
+   "ALTER TABLE evttrig.one DROP COLUMN col_c;\n",
+   "ALTER TABLE evttrig.id ALTER COLUMN col_d SET DATA TYPE bigint;\n",
+   "ALTER TABLE evttrig.id ALTER COLUMN col_d DROP IDENTITY,\n  ALTER COLUMN col_d SET DATA TYPE int;\n",
+   "DROP INDEX evttrig.one_idx;\n",
+   "DROP SCHEMA evttrig CASCADE;\n",
+   "DROP TABLE a_temp_tbl;\n",
+   "\n-- check unfiltered results, too\nCREATE OR REPLACE FUNCTION event_trigger_report_dropped()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r record;\nBEGIN\n    FOR r IN SELECT * from pg_event_trigger_dropped_objects()\n    LOOP\n    RAISE NOTICE 'DROP: orig=% normal=% istemp=% type=% identity=% schema=% name=% addr=% args=%',\n        r.original, r.normal, r.is_temporary, r.object_type,\n        r.object_identity, r.schema_name, r.object_name,\n        r.address_names, r.address_args;\n    END LOOP;\nEND; $$;\n",
+   "\nCREATE FUNCTION event_trigger_dummy_trigger()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $$\nBEGIN\n    RETURN new;\nEND; $$;\n",
+   "\nCREATE TABLE evtrg_nontemp_table (f1 int primary key, f2 int default 42);\n",
+   "CREATE TRIGGER evtrg_nontemp_trig\n  BEFORE INSERT ON evtrg_nontemp_table\n  EXECUTE FUNCTION event_trigger_dummy_trigger();\n",
+   "CREATE POLICY evtrg_nontemp_pol ON evtrg_nontemp_table USING (f2 > 0);\n",
+   "DROP TABLE evtrg_nontemp_table;\n",
+   "\nCREATE TEMP TABLE a_temp_tbl (f1 int primary key, f2 int default 42);\n",
+   "CREATE TRIGGER a_temp_trig\n  BEFORE INSERT ON a_temp_tbl\n  EXECUTE FUNCTION event_trigger_dummy_trigger();\n",
+   "CREATE POLICY a_temp_pol ON a_temp_tbl USING (f2 > 0);\n",
+   "DROP TABLE a_temp_tbl;\n",
+   "\nDROP FUNCTION event_trigger_dummy_trigger();\n",
+   "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'uuid') AS probe;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- should fail, return type mismatch\ncreate event trigger regress_event_trigger\n   on ddl_command_start\n   execute procedure pg_backend_pid();\nERROR:  function pg_backend_pid must return type event_trigger\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- OK\ncreate function test_event_trigger() returns event_trigger as $$\nBEGIN\n    RAISE NOTICE 'test_event_trigger: % %', tg_event, tg_tag;\nEND\n$$ language plpgsql;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- should fail, can't call it as a plain function\nSELECT test_event_trigger();\nERROR:  trigger functions can only be called as triggers\nCONTEXT:  compilation of PL/pgSQL function \"test_event_trigger\" near line 1\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- should fail, event triggers cannot have declared arguments\ncreate function test_event_trigger_arg(name text)\nreturns event_trigger as $$ BEGIN RETURN 1; END $$ language plpgsql;\nERROR:  event trigger functions cannot have declared arguments\nCONTEXT:  compilation of PL/pgSQL function \"test_event_trigger_arg\" near line 1\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- should fail, SQL functions cannot be event triggers\ncreate function test_event_trigger_sql() returns event_trigger as $$\nSELECT 1 $$ language sql;\nERROR:  SQL functions cannot return type event_trigger\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- should fail, no elephant_bootstrap entry point\ncreate event trigger regress_event_trigger on elephant_bootstrap\n   execute procedure test_event_trigger();\nERROR:  unrecognized event name \"elephant_bootstrap\"\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- OK\ncreate event trigger regress_event_trigger on ddl_command_start\n   execute procedure test_event_trigger();\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- OK\ncreate event trigger regress_event_trigger_end on ddl_command_end\n   execute function test_event_trigger();\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- should fail, food is not a valid filter variable\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when food in ('sandwich')\n   execute procedure test_event_trigger();\nERROR:  unrecognized filter variable \"food\"\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- should fail, sandwich is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('sandwich')\n   execute procedure test_event_trigger();\nERROR:  filter value \"sandwich\" not recognized for filter variable \"tag\"\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- should fail, create skunkcabbage is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'create skunkcabbage')\n   execute procedure test_event_trigger();\nERROR:  filter value \"create skunkcabbage\" not recognized for filter variable \"tag\"\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- should fail, can't have event triggers on event triggers\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('DROP EVENT TRIGGER')\n   execute procedure test_event_trigger();\nERROR:  event triggers are not supported for DROP EVENT TRIGGER\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE ROLE')\n   execute procedure test_event_trigger();\nERROR:  event triggers are not supported for CREATE ROLE\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE DATABASE')\n   execute procedure test_event_trigger();\nERROR:  event triggers are not supported for CREATE DATABASE\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE TABLESPACE')\n   execute procedure test_event_trigger();\nERROR:  event triggers are not supported for CREATE TABLESPACE\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- should fail, can't have same filter variable twice\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table') and tag in ('CREATE FUNCTION')\n   execute procedure test_event_trigger();\nERROR:  filter variable \"tag\" specified more than once\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- should fail, can't have arguments\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   execute procedure test_event_trigger('argument not allowed');\nERROR:  syntax error at or near \"'argument not allowed'\"\nLINE 2:    execute procedure test_event_trigger('argument not allowe...\n                                                ^\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- OK\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- OK\ncomment on event trigger regress_event_trigger is 'test comment';\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- drop as non-superuser should fail\ncreate role regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "set role regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "create event trigger regress_event_trigger_noperms on ddl_command_start\n   execute procedure test_event_trigger();\nERROR:  permission denied to create event trigger \"regress_event_trigger_noperms\"\nHINT:  Must be superuser to create an event trigger.\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "reset role;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- test enabling and disabling\nalter event trigger regress_event_trigger disable;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- fires _trigger2 and _trigger_end should fire, but not _trigger\ncreate table event_trigger_fire1 (a int);\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_end CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "alter event trigger regress_event_trigger enable;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "set session_replication_role = replica;\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- fires nothing\ncreate table event_trigger_fire2 (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "alter event trigger regress_event_trigger enable replica;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- fires only _trigger\ncreate table event_trigger_fire3 (a int);\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "alter event trigger regress_event_trigger enable always;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- fires only _trigger\ncreate table event_trigger_fire4 (a int);\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "reset session_replication_role;\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- fires all three\ncreate table event_trigger_fire5 (a int);\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_end CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- non-top-level command\ncreate function f1() returns int\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire6 (a int);\n  return 0;\nend $$;\nNOTICE:  test_event_trigger: ddl_command_start CREATE FUNCTION\nNOTICE:  test_event_trigger: ddl_command_start CREATE FUNCTION\nNOTICE:  test_event_trigger: ddl_command_end CREATE FUNCTION\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "select f1();\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_end CREATE TABLE\n f1 \n----\n  0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- non-top-level command\ncreate procedure p1()\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire7 (a int);\nend $$;\nNOTICE:  test_event_trigger: ddl_command_start CREATE PROCEDURE\nNOTICE:  test_event_trigger: ddl_command_end CREATE PROCEDURE\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "call p1();\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_end CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- clean up\nalter event trigger regress_event_trigger disable;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "drop table event_trigger_fire2, event_trigger_fire3, event_trigger_fire4, event_trigger_fire5, event_trigger_fire6, event_trigger_fire7;\nNOTICE:  test_event_trigger: ddl_command_end DROP TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "drop routine f1(), p1();\nNOTICE:  test_event_trigger: ddl_command_end DROP ROUTINE\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- regress_event_trigger_end should fire on these commands\ngrant all on table event_trigger_fire1 to public;\nNOTICE:  test_event_trigger: ddl_command_end GRANT\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "comment on table event_trigger_fire1 is 'here is a comment';\nNOTICE:  test_event_trigger: ddl_command_end COMMENT\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "revoke all on table event_trigger_fire1 from public;\nNOTICE:  test_event_trigger: ddl_command_end REVOKE\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "drop table event_trigger_fire1;\nNOTICE:  test_event_trigger: ddl_command_end DROP TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "create foreign data wrapper useless;\nNOTICE:  test_event_trigger: ddl_command_end CREATE FOREIGN DATA WRAPPER\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "create server useless_server foreign data wrapper useless;\nNOTICE:  test_event_trigger: ddl_command_end CREATE SERVER\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "create user mapping for regress_evt_user server useless_server;\nNOTICE:  test_event_trigger: ddl_command_end CREATE USER MAPPING\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "alter default privileges for role regress_evt_user\n revoke delete on tables from regress_evt_user;\nNOTICE:  test_event_trigger: ddl_command_end ALTER DEFAULT PRIVILEGES\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- alter owner to non-superuser should fail\nalter event trigger regress_event_trigger owner to regress_evt_user;\nERROR:  permission denied to change owner of event trigger \"regress_event_trigger\"\nHINT:  The owner of an event trigger must be a superuser.\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- alter owner to superuser should work\nalter role regress_evt_user superuser;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "alter event trigger regress_event_trigger owner to regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- should fail, name collision\nalter event trigger regress_event_trigger rename to regress_event_trigger2;\nERROR:  event trigger \"regress_event_trigger2\" already exists\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "-- OK\nalter event trigger regress_event_trigger rename to regress_event_trigger3;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- should fail, doesn't exist any more\ndrop event trigger regress_event_trigger;\nERROR:  event trigger \"regress_event_trigger\" does not exist\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- should fail, regress_evt_user owns some objects\ndrop role regress_evt_user;\nERROR:  role \"regress_evt_user\" cannot be dropped because some objects depend on it\nDETAIL:  owner of event trigger regress_event_trigger3\nowner of user mapping for regress_evt_user on server useless_server\nowner of default privileges on new relations belonging to role regress_evt_user\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- cleanup before next test\n-- these are all OK; the second one should emit a NOTICE\ndrop event trigger if exists regress_event_trigger2;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "drop event trigger if exists regress_event_trigger2;\nNOTICE:  event trigger \"regress_event_trigger2\" does not exist, skipping\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "drop event trigger regress_event_trigger3;\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "drop event trigger regress_event_trigger_end;\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- test support for dropped objects\nCREATE SCHEMA schema_one authorization regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "CREATE SCHEMA schema_two authorization regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "CREATE SCHEMA audit_tbls authorization regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "CREATE TEMP TABLE a_temp_tbl ();\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "SET SESSION AUTHORIZATION regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "CREATE TABLE schema_one.table_one(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "CREATE TABLE schema_one.\"table two\"(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "CREATE TABLE schema_one.table_three(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "CREATE TABLE audit_tbls.schema_one_table_two(the_value text);\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "CREATE TABLE schema_two.table_two(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "CREATE TABLE schema_two.table_three(a int, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "CREATE TABLE audit_tbls.schema_two_table_three(the_value text);\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "CREATE OR REPLACE FUNCTION schema_two.add(int, int) RETURNS int LANGUAGE plpgsql\n  CALLED ON NULL INPUT\n  AS $$ BEGIN RETURN coalesce($1,0) + coalesce($2,0); END; $$;\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "CREATE AGGREGATE schema_two.newton\n  (BASETYPE = int, SFUNC = schema_two.add, STYPE = int);\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "RESET SESSION AUTHORIZATION;\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "CREATE TABLE undroppable_objs (\n\tobject_type text,\n\tobject_identity text\n);\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "INSERT INTO undroppable_objs VALUES\n('table', 'schema_one.table_three'),\n('table', 'audit_tbls.schema_two_table_three');\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "CREATE TABLE dropped_objects (\n\tobject_type text,\n\tschema_name text,\n\tobject_name text,\n\tobject_identity text,\n\taddress_names text[],\n\taddress_args text[],\n\tis_temporary bool,\n\toriginal bool,\n\tnormal bool\n);\n",
+    "judged": true
+   },
+   {
+    "step": 78,
+    "expected": "-- This tests errors raised within event triggers; the one in audit_tbls\n-- uses 2nd-level recursive invocation via test_evtrig_dropped_objects().\nCREATE OR REPLACE FUNCTION undroppable() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n\tobj record;\nBEGIN\n\tPERFORM 1 FROM pg_tables WHERE tablename = 'undroppable_objs';\n\tIF NOT FOUND THEN\n\t\tRAISE NOTICE 'table undroppable_objs not found, skipping';\n\t\tRETURN;\n\tEND IF;\n\tFOR obj IN\n\t\tSELECT * FROM pg_event_trigger_dropped_objects() JOIN\n\t\t\tundroppable_objs USING (object_type, object_identity)\n\tLOOP\n\t\tRAISE EXCEPTION 'object % of type % cannot be dropped',\n\t\t\tobj.object_identity, obj.object_type;\n\tEND LOOP;\nEND;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "CREATE EVENT TRIGGER undroppable ON sql_drop\n\tEXECUTE PROCEDURE undroppable();\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "CREATE OR REPLACE FUNCTION test_evtrig_dropped_objects() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n    obj record;\nBEGIN\n    FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects()\n    LOOP\n        IF obj.object_type = 'table' THEN\n                EXECUTE format('DROP TABLE IF EXISTS audit_tbls.%I',\n\t\t\t\t\tformat('%s_%s', obj.schema_name, obj.object_name));\n        END IF;\n\n\tINSERT INTO dropped_objects\n\t\t(object_type, schema_name, object_name,\n\t\t object_identity, address_names, address_args,\n\t\t is_temporary, original, normal) VALUES\n\t\t(obj.object_type, obj.schema_name, obj.object_name,\n\t\t obj.object_identity, obj.address_names, obj.address_args,\n\t\t obj.is_temporary, obj.original, obj.normal);\n    END LOOP;\nEND\n$$;\n",
+    "judged": true
+   },
+   {
+    "step": 81,
+    "expected": "CREATE EVENT TRIGGER regress_event_trigger_drop_objects ON sql_drop\n\tWHEN TAG IN ('drop table', 'drop function', 'drop view',\n\t\t'drop owned', 'drop schema', 'alter table')\n\tEXECUTE PROCEDURE test_evtrig_dropped_objects();\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "ALTER TABLE schema_one.table_one DROP COLUMN a;\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "DROP SCHEMA schema_one, schema_two CASCADE;\nNOTICE:  drop cascades to 7 other objects\nDETAIL:  drop cascades to table schema_two.table_two\ndrop cascades to table schema_two.table_three\ndrop cascades to function schema_two.add(integer,integer)\ndrop cascades to function schema_two.newton(integer)\ndrop cascades to table schema_one.table_one\ndrop cascades to table schema_one.\"table two\"\ndrop cascades to table schema_one.table_three\nNOTICE:  table \"schema_two_table_two\" does not exist, skipping\nNOTICE:  table \"audit_tbls_schema_two_table_three\" does not exist, skipping\nERROR:  object audit_tbls.schema_two_table_three of type table cannot be dropped\nCONTEXT:  PL/pgSQL function undroppable() line 14 at RAISE\nSQL statement \"DROP TABLE IF EXISTS audit_tbls.schema_two_table_three\"\nPL/pgSQL function test_evtrig_dropped_objects() line 8 at EXECUTE\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "DELETE FROM undroppable_objs WHERE object_identity = 'audit_tbls.schema_two_table_three';\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "DROP SCHEMA schema_one, schema_two CASCADE;\nNOTICE:  drop cascades to 7 other objects\nDETAIL:  drop cascades to table schema_two.table_two\ndrop cascades to table schema_two.table_three\ndrop cascades to function schema_two.add(integer,integer)\ndrop cascades to function schema_two.newton(integer)\ndrop cascades to table schema_one.table_one\ndrop cascades to table schema_one.\"table two\"\ndrop cascades to table schema_one.table_three\nNOTICE:  table \"schema_two_table_two\" does not exist, skipping\nNOTICE:  table \"audit_tbls_schema_two_table_three\" does not exist, skipping\nNOTICE:  table \"schema_one_table_one\" does not exist, skipping\nNOTICE:  table \"schema_one_table two\" does not exist, skipping\nNOTICE:  table \"schema_one_table_three\" does not exist, skipping\nERROR:  object schema_one.table_three of type table cannot be dropped\nCONTEXT:  PL/pgSQL function undroppable() line 14 at RAISE\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "DELETE FROM undroppable_objs WHERE object_identity = 'schema_one.table_three';\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "DROP SCHEMA schema_one, schema_two CASCADE;\nNOTICE:  drop cascades to 7 other objects\nDETAIL:  drop cascades to table schema_two.table_two\ndrop cascades to table schema_two.table_three\ndrop cascades to function schema_two.add(integer,integer)\ndrop cascades to function schema_two.newton(integer)\ndrop cascades to table schema_one.table_one\ndrop cascades to table schema_one.\"table two\"\ndrop cascades to table schema_one.table_three\nNOTICE:  table \"schema_two_table_two\" does not exist, skipping\nNOTICE:  table \"audit_tbls_schema_two_table_three\" does not exist, skipping\nNOTICE:  table \"schema_one_table_one\" does not exist, skipping\nNOTICE:  table \"schema_one_table two\" does not exist, skipping\nNOTICE:  table \"schema_one_table_three\" does not exist, skipping\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "-- exclude TOAST objects because they have unstable names\nSELECT * FROM dropped_objects\n  WHERE schema_name IS NULL OR schema_name <> 'pg_toast';\n object_type  | schema_name |       object_name       |           object_identity           |             address_names             |   address_args    | is_temporary | original | normal \n--------------+-------------+-------------------------+-------------------------------------+---------------------------------------+-------------------+--------------+----------+--------\n table column | schema_one  |                         | schema_one.table_one.a              | {schema_one,table_one,a}              | {}                | f            | t        | f\n schema       |             | schema_two              | schema_two                          | {schema_two}                          | {}                | f            | t        | f\n table        | schema_two  | table_two               | schema_two.table_two                | {schema_two,table_two}                | {}                | f            | f        | t\n type         | schema_two  | table_two               | schema_two.table_two                | {schema_two.table_two}                | {}                | f            | f        | f\n type         | schema_two  | _table_two              | schema_two.table_two[]              | {schema_two.table_two[]}              | {}                | f            | f        | f\n table        | audit_tbls  | schema_two_table_three  | audit_tbls.schema_two_table_three   | {audit_tbls,schema_two_table_three}   | {}                | f            | t        | f\n type         | audit_tbls  | schema_two_table_three  | audit_tbls.schema_two_table_three   | {audit_tbls.schema_two_table_three}   | {}                | f            | f        | f\n type         | audit_tbls  | _schema_two_table_three | audit_tbls.schema_two_table_three[] | {audit_tbls.schema_two_table_three[]} | {}                | f            | f        | f\n table        | schema_two  | table_three             | schema_two.table_three              | {schema_two,table_three}              | {}                | f            | f        | t\n type         | schema_two  | table_three             | schema_two.table_three              | {schema_two.table_three}              | {}                | f            | f        | f\n type         | schema_two  | _table_three            | schema_two.table_three[]            | {schema_two.table_three[]}            | {}                | f            | f        | f\n function     | schema_two  |                         | schema_two.add(integer,integer)     | {schema_two,add}                      | {integer,integer} | f            | f        | t\n aggregate    | schema_two  |                         | schema_two.newton(integer)          | {schema_two,newton}                   | {integer}         | f            | f        | t\n schema       |             | schema_one              | schema_one                          | {schema_one}                          | {}                | f            | t        | f\n table        | schema_one  | table_one               | schema_one.table_one                | {schema_one,table_one}                | {}                | f            | f        | t\n type         | schema_one  | table_one               | schema_one.table_one                | {schema_one.table_one}                | {}                | f            | f        | f\n type         | schema_one  | _table_one              | schema_one.table_one[]              | {schema_one.table_one[]}              | {}                | f            | f        | f\n table        | schema_one  | table two               | schema_one.\"table two\"              | {schema_one,\"table two\"}              | {}                | f            | f        | t\n type         | schema_one  | table two               | schema_one.\"table two\"              | {\"schema_one.\\\"table two\\\"\"}          | {}                | f            | f        | f\n type         | schema_one  | _table two              | schema_one.\"table two\"[]            | {\"schema_one.\\\"table two\\\"[]\"}        | {}                | f            | f        | f\n table        | schema_one  | table_three             | schema_one.table_three              | {schema_one,table_three}              | {}                | f            | f        | t\n type         | schema_one  | table_three             | schema_one.table_three              | {schema_one.table_three}              | {}                | f            | f        | f\n type         | schema_one  | _table_three            | schema_one.table_three[]            | {schema_one.table_three[]}            | {}                | f            | f        | f\n(23 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 89,
+    "expected": "DROP OWNED BY regress_evt_user;\nNOTICE:  schema \"audit_tbls\" does not exist, skipping\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "SELECT * FROM dropped_objects WHERE object_type = 'schema';\n object_type | schema_name | object_name | object_identity | address_names | address_args | is_temporary | original | normal \n-------------+-------------+-------------+-----------------+---------------+--------------+--------------+----------+--------\n schema      |             | schema_two  | schema_two      | {schema_two}  | {}           | f            | t        | f\n schema      |             | schema_one  | schema_one      | {schema_one}  | {}           | f            | t        | f\n schema      |             | audit_tbls  | audit_tbls      | {audit_tbls}  | {}           | f            | t        | f\n(3 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 91,
+    "expected": "DROP ROLE regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "DROP EVENT TRIGGER regress_event_trigger_drop_objects;\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "DROP EVENT TRIGGER undroppable;\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "-- Event triggers on relations.\nCREATE OR REPLACE FUNCTION event_trigger_report_dropped()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r record;\nBEGIN\n    FOR r IN SELECT * from pg_event_trigger_dropped_objects()\n    LOOP\n    IF NOT r.normal AND NOT r.original THEN\n        CONTINUE;\n    END IF;\n    RAISE NOTICE 'NORMAL: orig=% normal=% istemp=% type=% identity=% schema=% name=% addr=% args=%',\n        r.original, r.normal, r.is_temporary, r.object_type,\n        r.object_identity, r.schema_name, r.object_name,\n        r.address_names, r.address_args;\n    END LOOP;\nEND; $$;\n",
+    "judged": true
+   },
+   {
+    "step": 95,
+    "expected": "CREATE EVENT TRIGGER regress_event_trigger_report_dropped ON sql_drop\n    EXECUTE PROCEDURE event_trigger_report_dropped();\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "CREATE OR REPLACE FUNCTION event_trigger_report_end()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r RECORD;\nBEGIN\n    FOR r IN SELECT * FROM pg_event_trigger_ddl_commands()\n    LOOP\n        RAISE NOTICE 'END: command_tag=% type=% identity=%',\n            r.command_tag, r.object_type, r.object_identity;\n    END LOOP;\nEND; $$;\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "CREATE EVENT TRIGGER regress_event_trigger_report_end ON ddl_command_end\n  EXECUTE PROCEDURE event_trigger_report_end();\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "CREATE SCHEMA evttrig\n\tCREATE TABLE one (col_a SERIAL PRIMARY KEY, col_b text DEFAULT 'forty two', col_c SERIAL)\n\tCREATE INDEX one_idx ON one (col_b)\n\tCREATE TABLE two (col_c INTEGER CHECK (col_c > 0) REFERENCES one DEFAULT 42)\n\tCREATE TABLE id (col_d int NOT NULL GENERATED ALWAYS AS IDENTITY);\nNOTICE:  END: command_tag=CREATE SCHEMA type=schema identity=evttrig\nNOTICE:  END: command_tag=CREATE SEQUENCE type=sequence identity=evttrig.one_col_a_seq\nNOTICE:  END: command_tag=CREATE SEQUENCE type=sequence identity=evttrig.one_col_c_seq\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.one\nNOTICE:  END: command_tag=CREATE INDEX type=index identity=evttrig.one_pkey\nNOTICE:  END: command_tag=ALTER SEQUENCE type=sequence identity=evttrig.one_col_a_seq\nNOTICE:  END: command_tag=ALTER SEQUENCE type=sequence identity=evttrig.one_col_c_seq\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.two\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.two\nNOTICE:  END: command_tag=CREATE SEQUENCE type=sequence identity=evttrig.id_col_d_seq\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.id\nNOTICE:  END: command_tag=ALTER SEQUENCE type=sequence identity=evttrig.id_col_d_seq\nNOTICE:  END: command_tag=CREATE INDEX type=index identity=evttrig.one_idx\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "-- Partitioned tables with a partitioned index\nCREATE TABLE evttrig.parted (\n    id int PRIMARY KEY)\n    PARTITION BY RANGE (id);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.parted\nNOTICE:  END: command_tag=CREATE INDEX type=index identity=evttrig.parted_pkey\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "CREATE TABLE evttrig.part_1_10 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (1) TO (10);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.part_1_10\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "CREATE TABLE evttrig.part_10_20 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.part_10_20\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "CREATE TABLE evttrig.part_10_15 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (10) TO (15);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.part_10_15\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "CREATE TABLE evttrig.part_15_20 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (15) TO (20);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.part_15_20\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "ALTER TABLE evttrig.two DROP COLUMN col_c;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=table column identity=evttrig.two.col_c schema=evttrig name=<NULL> addr={evttrig,two,col_c} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table constraint identity=two_col_c_check on evttrig.two schema=evttrig name=<NULL> addr={evttrig,two,two_col_c_check} args={}\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.two\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "ALTER TABLE evttrig.one ALTER COLUMN col_b DROP DEFAULT;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=default value identity=for evttrig.one.col_b schema=evttrig name=<NULL> addr={evttrig,one,col_b} args={}\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.one\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "ALTER TABLE evttrig.one DROP CONSTRAINT one_pkey;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=table constraint identity=one_pkey on evttrig.one schema=evttrig name=<NULL> addr={evttrig,one,one_pkey} args={}\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.one\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "ALTER TABLE evttrig.one DROP COLUMN col_c;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=table column identity=evttrig.one.col_c schema=evttrig name=<NULL> addr={evttrig,one,col_c} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=default value identity=for evttrig.one.col_c schema=evttrig name=<NULL> addr={evttrig,one,col_c} args={}\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.one\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "ALTER TABLE evttrig.id ALTER COLUMN col_d SET DATA TYPE bigint;\nNOTICE:  END: command_tag=ALTER SEQUENCE type=sequence identity=evttrig.id_col_d_seq\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.id\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "ALTER TABLE evttrig.id ALTER COLUMN col_d DROP IDENTITY,\n  ALTER COLUMN col_d SET DATA TYPE int;\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.id\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "DROP INDEX evttrig.one_idx;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=index identity=evttrig.one_idx schema=evttrig name=one_idx addr={evttrig,one_idx} args={}\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "DROP SCHEMA evttrig CASCADE;\nNOTICE:  drop cascades to 4 other objects\nDETAIL:  drop cascades to table evttrig.one\ndrop cascades to table evttrig.two\ndrop cascades to table evttrig.id\ndrop cascades to table evttrig.parted\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=schema identity=evttrig schema=<NULL> name=evttrig addr={evttrig} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.one schema=evttrig name=one addr={evttrig,one} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=sequence identity=evttrig.one_col_a_seq schema=evttrig name=one_col_a_seq addr={evttrig,one_col_a_seq} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=default value identity=for evttrig.one.col_a schema=evttrig name=<NULL> addr={evttrig,one,col_a} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.two schema=evttrig name=two addr={evttrig,two} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.id schema=evttrig name=id addr={evttrig,id} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.parted schema=evttrig name=parted addr={evttrig,parted} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.part_1_10 schema=evttrig name=part_1_10 addr={evttrig,part_1_10} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.part_10_20 schema=evttrig name=part_10_20 addr={evttrig,part_10_20} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.part_10_15 schema=evttrig name=part_10_15 addr={evttrig,part_10_15} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.part_15_20 schema=evttrig name=part_15_20 addr={evttrig,part_15_20} args={}\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "DROP TABLE a_temp_tbl;\nNOTICE:  NORMAL: orig=t normal=f istemp=t type=table identity=pg_temp.a_temp_tbl schema=pg_temp name=a_temp_tbl addr={pg_temp,a_temp_tbl} args={}\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "-- check unfiltered results, too\nCREATE OR REPLACE FUNCTION event_trigger_report_dropped()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r record;\nBEGIN\n    FOR r IN SELECT * from pg_event_trigger_dropped_objects()\n    LOOP\n    RAISE NOTICE 'DROP: orig=% normal=% istemp=% type=% identity=% schema=% name=% addr=% args=%',\n        r.original, r.normal, r.is_temporary, r.object_type,\n        r.object_identity, r.schema_name, r.object_name,\n        r.address_names, r.address_args;\n    END LOOP;\nEND; $$;\nNOTICE:  END: command_tag=CREATE FUNCTION type=function identity=public.event_trigger_report_dropped()\n",
+    "judged": true
+   },
+   {
+    "step": 114,
+    "expected": "CREATE FUNCTION event_trigger_dummy_trigger()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $$\nBEGIN\n    RETURN new;\nEND; $$;\nNOTICE:  END: command_tag=CREATE FUNCTION type=function identity=public.event_trigger_dummy_trigger()\n",
+    "judged": true
+   },
+   {
+    "step": 115,
+    "expected": "CREATE TABLE evtrg_nontemp_table (f1 int primary key, f2 int default 42);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=public.evtrg_nontemp_table\nNOTICE:  END: command_tag=CREATE INDEX type=index identity=public.evtrg_nontemp_table_pkey\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "CREATE TRIGGER evtrg_nontemp_trig\n  BEFORE INSERT ON evtrg_nontemp_table\n  EXECUTE FUNCTION event_trigger_dummy_trigger();\nNOTICE:  END: command_tag=CREATE TRIGGER type=trigger identity=evtrg_nontemp_trig on public.evtrg_nontemp_table\n",
+    "judged": true
+   },
+   {
+    "step": 117,
+    "expected": "CREATE POLICY evtrg_nontemp_pol ON evtrg_nontemp_table USING (f2 > 0);\nNOTICE:  END: command_tag=CREATE POLICY type=policy identity=evtrg_nontemp_pol on public.evtrg_nontemp_table\n",
+    "judged": true
+   },
+   {
+    "step": 118,
+    "expected": "DROP TABLE evtrg_nontemp_table;\nNOTICE:  DROP: orig=t normal=f istemp=f type=table identity=public.evtrg_nontemp_table schema=public name=evtrg_nontemp_table addr={public,evtrg_nontemp_table} args={}\nNOTICE:  DROP: orig=f normal=f istemp=f type=type identity=public.evtrg_nontemp_table schema=public name=evtrg_nontemp_table addr={public.evtrg_nontemp_table} args={}\nNOTICE:  DROP: orig=f normal=f istemp=f type=type identity=public.evtrg_nontemp_table[] schema=public name=_evtrg_nontemp_table addr={public.evtrg_nontemp_table[]} args={}\nNOTICE:  DROP: orig=f normal=f istemp=f type=default value identity=for public.evtrg_nontemp_table.f2 schema=public name=<NULL> addr={public,evtrg_nontemp_table,f2} args={}\nNOTICE:  DROP: orig=f normal=f istemp=f type=table constraint identity=evtrg_nontemp_table_f1_not_null on public.evtrg_nontemp_table schema=public name=<NULL> addr={public,evtrg_nontemp_table,evtrg_nontemp_table_f1_not_null} args={}\nNOTICE:  DROP: orig=f normal=f istemp=f type=table constraint identity=evtrg_nontemp_table_pkey on public.evtrg_nontemp_table schema=public name=<NULL> addr={public,evtrg_nontemp_table,evtrg_nontemp_table_pkey} args={}\nNOTICE:  DROP: orig=f normal=f istemp=f type=index identity=public.evtrg_nontemp_table_pkey schema=public name=evtrg_nontemp_table_pkey addr={public,evtrg_nontemp_table_pkey} args={}\nNOTICE:  DROP: orig=f normal=f istemp=f type=trigger identity=evtrg_nontemp_trig on public.evtrg_nontemp_table schema=public name=<NULL> addr={public,evtrg_nontemp_table,evtrg_nontemp_trig} args={}\nNOTICE:  DROP: orig=f normal=t istemp=f type=policy identity=evtrg_nontemp_pol on public.evtrg_nontemp_table schema=public name=<NULL> addr={public,evtrg_nontemp_table,evtrg_nontemp_pol} args={}\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "CREATE TEMP TABLE a_temp_tbl (f1 int primary key, f2 int default 42);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=pg_temp.a_temp_tbl\nNOTICE:  END: command_tag=CREATE INDEX type=index identity=pg_temp.a_temp_tbl_pkey\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "CREATE TRIGGER a_temp_trig\n  BEFORE INSERT ON a_temp_tbl\n  EXECUTE FUNCTION event_trigger_dummy_trigger();\nNOTICE:  END: command_tag=CREATE TRIGGER type=trigger identity=a_temp_trig on pg_temp.a_temp_tbl\n",
+    "judged": true
+   },
+   {
+    "step": 121,
+    "expected": "CREATE POLICY a_temp_pol ON a_temp_tbl USING (f2 > 0);\nNOTICE:  END: command_tag=CREATE POLICY type=policy identity=a_temp_pol on pg_temp.a_temp_tbl\n",
+    "judged": true
+   },
+   {
+    "step": 122,
+    "expected": "DROP TABLE a_temp_tbl;\nNOTICE:  DROP: orig=t normal=f istemp=t type=table identity=pg_temp.a_temp_tbl schema=pg_temp name=a_temp_tbl addr={pg_temp,a_temp_tbl} args={}\nNOTICE:  DROP: orig=f normal=f istemp=t type=type identity=pg_temp.a_temp_tbl schema=pg_temp name=a_temp_tbl addr={pg_temp.a_temp_tbl} args={}\nNOTICE:  DROP: orig=f normal=f istemp=t type=type identity=pg_temp.a_temp_tbl[] schema=pg_temp name=_a_temp_tbl addr={pg_temp.a_temp_tbl[]} args={}\nNOTICE:  DROP: orig=f normal=f istemp=t type=default value identity=for pg_temp.a_temp_tbl.f2 schema=pg_temp name=<NULL> addr={pg_temp,a_temp_tbl,f2} args={}\nNOTICE:  DROP: orig=f normal=f istemp=t type=table constraint identity=a_temp_tbl_f1_not_null on pg_temp.a_temp_tbl schema=pg_temp name=<NULL> addr={pg_temp,a_temp_tbl,a_temp_tbl_f1_not_null} args={}\nNOTICE:  DROP: orig=f normal=f istemp=t type=table constraint identity=a_temp_tbl_pkey on pg_temp.a_temp_tbl schema=pg_temp name=<NULL> addr={pg_temp,a_temp_tbl,a_temp_tbl_pkey} args={}\nNOTICE:  DROP: orig=f normal=f istemp=t type=index identity=pg_temp.a_temp_tbl_pkey schema=pg_temp name=a_temp_tbl_pkey addr={pg_temp,a_temp_tbl_pkey} args={}\nNOTICE:  DROP: orig=f normal=f istemp=t type=trigger identity=a_temp_trig on pg_temp.a_temp_tbl schema=pg_temp name=<NULL> addr={pg_temp,a_temp_tbl,a_temp_trig} args={}\nNOTICE:  DROP: orig=f normal=t istemp=t type=policy identity=a_temp_pol on pg_temp.a_temp_tbl schema=pg_temp name=<NULL> addr={pg_temp,a_temp_tbl,a_temp_pol} args={}\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "DROP FUNCTION event_trigger_dummy_trigger();\nNOTICE:  DROP: orig=t normal=f istemp=f type=function identity=public.event_trigger_dummy_trigger() schema=public name=<NULL> addr={public,event_trigger_dummy_trigger} args={}\n",
+    "judged": true
+   },
+   {
+    "step": 124,
+    "expected": "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'uuid') AS probe;\n probe \n-------\n t\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "ba21f5bf8aff277aa1659a51d26109e0914df182",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- should fail, return type mismatch\ncreate event trigger regress_event_trigger\n   on ddl_command_start\n   execute procedure pg_backend_pid();\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- OK\ncreate function test_event_trigger() returns event_trigger as $$\nBEGIN\n    RAISE NOTICE 'test_event_trigger: % %', tg_event, tg_tag;\nEND\n$$ language plpgsql;\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- should fail, can't call it as a plain function\nSELECT test_event_trigger();\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- should fail, event triggers cannot have declared arguments\ncreate function test_event_trigger_arg(name text)\nreturns event_trigger as $$ BEGIN RETURN 1; END $$ language plpgsql;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- should fail, SQL functions cannot be event triggers\ncreate function test_event_trigger_sql() returns event_trigger as $$\nSELECT 1 $$ language sql;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- should fail, no elephant_bootstrap entry point\ncreate event trigger regress_event_trigger on elephant_bootstrap\n   execute procedure test_event_trigger();\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- OK\ncreate event trigger regress_event_trigger on ddl_command_start\n   execute procedure test_event_trigger();\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- OK\ncreate event trigger regress_event_trigger_end on ddl_command_end\n   execute function test_event_trigger();\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- should fail, food is not a valid filter variable\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when food in ('sandwich')\n   execute procedure test_event_trigger();\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- should fail, sandwich is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('sandwich')\n   execute procedure test_event_trigger();\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- should fail, create skunkcabbage is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'create skunkcabbage')\n   execute procedure test_event_trigger();\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- should fail, can't have event triggers on event triggers\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('DROP EVENT TRIGGER')\n   execute procedure test_event_trigger();\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE ROLE')\n   execute procedure test_event_trigger();\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE DATABASE')\n   execute procedure test_event_trigger();\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE TABLESPACE')\n   execute procedure test_event_trigger();\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- should fail, can't have same filter variable twice\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table') and tag in ('CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\n-- should fail, can't have arguments\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   execute procedure test_event_trigger('argument not allowed');\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- OK\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- OK\ncomment on event trigger regress_event_trigger is 'test comment';\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- drop as non-superuser should fail\ncreate role regress_evt_user;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "set role regress_evt_user;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "create event trigger regress_event_trigger_noperms on ddl_command_start\n   execute procedure test_event_trigger();\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "reset role;\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- test enabling and disabling\nalter event trigger regress_event_trigger disable;\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "-- fires _trigger2 and _trigger_end should fire, but not _trigger\ncreate table event_trigger_fire1 (a int);\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "alter event trigger regress_event_trigger enable;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "set session_replication_role = replica;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "-- fires nothing\ncreate table event_trigger_fire2 (a int);\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "alter event trigger regress_event_trigger enable replica;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "-- fires only _trigger\ncreate table event_trigger_fire3 (a int);\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "alter event trigger regress_event_trigger enable always;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "-- fires only _trigger\ncreate table event_trigger_fire4 (a int);\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "reset session_replication_role;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "-- fires all three\ncreate table event_trigger_fire5 (a int);\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "-- non-top-level command\ncreate function f1() returns int\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire6 (a int);\n  return 0;\nend $$;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "select f1();\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "-- non-top-level command\ncreate procedure p1()\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire7 (a int);\nend $$;\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "call p1();\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- clean up\nalter event trigger regress_event_trigger disable;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "drop table event_trigger_fire2, event_trigger_fire3, event_trigger_fire4, event_trigger_fire5, event_trigger_fire6, event_trigger_fire7;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "drop routine f1(), p1();\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- regress_event_trigger_end should fire on these commands\ngrant all on table event_trigger_fire1 to public;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "comment on table event_trigger_fire1 is 'here is a comment';\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "revoke all on table event_trigger_fire1 from public;\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "drop table event_trigger_fire1;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "create foreign data wrapper useless;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "create server useless_server foreign data wrapper useless;\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "create user mapping for regress_evt_user server useless_server;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "alter default privileges for role regress_evt_user\n revoke delete on tables from regress_evt_user;\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- alter owner to non-superuser should fail\nalter event trigger regress_event_trigger owner to regress_evt_user;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- alter owner to superuser should work\nalter role regress_evt_user superuser;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "alter event trigger regress_event_trigger owner to regress_evt_user;\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- should fail, name collision\nalter event trigger regress_event_trigger rename to regress_event_trigger2;\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\n-- OK\nalter event trigger regress_event_trigger rename to regress_event_trigger3;\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- should fail, doesn't exist any more\ndrop event trigger regress_event_trigger;\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- should fail, regress_evt_user owns some objects\ndrop role regress_evt_user;\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- cleanup before next test\n-- these are all OK; the second one should emit a NOTICE\ndrop event trigger if exists regress_event_trigger2;\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "drop event trigger if exists regress_event_trigger2;\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "drop event trigger regress_event_trigger3;\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "drop event trigger regress_event_trigger_end;\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- test support for dropped objects\nCREATE SCHEMA schema_one authorization regress_evt_user;\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "CREATE SCHEMA schema_two authorization regress_evt_user;\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "CREATE SCHEMA audit_tbls authorization regress_evt_user;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "CREATE TEMP TABLE a_temp_tbl ();\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SET SESSION AUTHORIZATION regress_evt_user;\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\nCREATE TABLE schema_one.table_one(a int);\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "CREATE TABLE schema_one.\"table two\"(a int);\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "CREATE TABLE schema_one.table_three(a int);\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "CREATE TABLE audit_tbls.schema_one_table_two(the_value text);\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nCREATE TABLE schema_two.table_two(a int);\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "CREATE TABLE schema_two.table_three(a int, b text);\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "CREATE TABLE audit_tbls.schema_two_table_three(the_value text);\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\nCREATE OR REPLACE FUNCTION schema_two.add(int, int) RETURNS int LANGUAGE plpgsql\n  CALLED ON NULL INPUT\n  AS $$ BEGIN RETURN coalesce($1,0) + coalesce($2,0); END; $$;\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "CREATE AGGREGATE schema_two.newton\n  (BASETYPE = int, SFUNC = schema_two.add, STYPE = int);\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\nRESET SESSION AUTHORIZATION;\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\nCREATE TABLE undroppable_objs (\n\tobject_type text,\n\tobject_identity text\n);\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "INSERT INTO undroppable_objs VALUES\n('table', 'schema_one.table_three'),\n('table', 'audit_tbls.schema_two_table_three');\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nCREATE TABLE dropped_objects (\n\tobject_type text,\n\tschema_name text,\n\tobject_name text,\n\tobject_identity text,\n\taddress_names text[],\n\taddress_args text[],\n\tis_temporary bool,\n\toriginal bool,\n\tnormal bool\n);\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- This tests errors raised within event triggers; the one in audit_tbls\n-- uses 2nd-level recursive invocation via test_evtrig_dropped_objects().\nCREATE OR REPLACE FUNCTION undroppable() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n\tobj record;\nBEGIN\n\tPERFORM 1 FROM pg_tables WHERE tablename = 'undroppable_objs';\n\tIF NOT FOUND THEN\n\t\tRAISE NOTICE 'table undroppable_objs not found, skipping';\n\t\tRETURN;\n\tEND IF;\n\tFOR obj IN\n\t\tSELECT * FROM pg_event_trigger_dropped_objects() JOIN\n\t\t\tundroppable_objs USING (object_type, object_identity)\n\tLOOP\n\t\tRAISE EXCEPTION 'object % of type % cannot be dropped',\n\t\t\tobj.object_identity, obj.object_type;\n\tEND LOOP;\nEND;\n$$;\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nCREATE EVENT TRIGGER undroppable ON sql_drop\n\tEXECUTE PROCEDURE undroppable();\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\nCREATE OR REPLACE FUNCTION test_evtrig_dropped_objects() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n    obj record;\nBEGIN\n    FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects()\n    LOOP\n        IF obj.object_type = 'table' THEN\n                EXECUTE format('DROP TABLE IF EXISTS audit_tbls.%I',\n\t\t\t\t\tformat('%s_%s', obj.schema_name, obj.object_name));\n        END IF;\n\n\tINSERT INTO dropped_objects\n\t\t(object_type, schema_name, object_name,\n\t\t object_identity, address_names, address_args,\n\t\t is_temporary, original, normal) VALUES\n\t\t(obj.object_type, obj.schema_name, obj.object_name,\n\t\t obj.object_identity, obj.address_names, obj.address_args,\n\t\t obj.is_temporary, obj.original, obj.normal);\n    END LOOP;\nEND\n$$;\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\nCREATE EVENT TRIGGER regress_event_trigger_drop_objects ON sql_drop\n\tWHEN TAG IN ('drop table', 'drop function', 'drop view',\n\t\t'drop owned', 'drop schema', 'alter table')\n\tEXECUTE PROCEDURE test_evtrig_dropped_objects();\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nALTER TABLE schema_one.table_one DROP COLUMN a;\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "DELETE FROM undroppable_objs WHERE object_identity = 'audit_tbls.schema_two_table_three';\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "DELETE FROM undroppable_objs WHERE object_identity = 'schema_one.table_three';\n",
+   "offset": 273
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\n-- exclude TOAST objects because they have unstable names\nSELECT * FROM dropped_objects\n  WHERE schema_name IS NULL OR schema_name <> 'pg_toast';\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\nDROP OWNED BY regress_evt_user;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SELECT * FROM dropped_objects WHERE object_type = 'schema';\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\nDROP ROLE regress_evt_user;\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\nDROP EVENT TRIGGER regress_event_trigger_drop_objects;\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "DROP EVENT TRIGGER undroppable;\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\n-- Event triggers on relations.\nCREATE OR REPLACE FUNCTION event_trigger_report_dropped()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r record;\nBEGIN\n    FOR r IN SELECT * from pg_event_trigger_dropped_objects()\n    LOOP\n    IF NOT r.normal AND NOT r.original THEN\n        CONTINUE;\n    END IF;\n    RAISE NOTICE 'NORMAL: orig=% normal=% istemp=% type=% identity=% schema=% name=% addr=% args=%',\n        r.original, r.normal, r.is_temporary, r.object_type,\n        r.object_identity, r.schema_name, r.object_name,\n        r.address_names, r.address_args;\n    END LOOP;\nEND; $$;\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "CREATE EVENT TRIGGER regress_event_trigger_report_dropped ON sql_drop\n    EXECUTE PROCEDURE event_trigger_report_dropped();\n",
+   "offset": 306
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "CREATE OR REPLACE FUNCTION event_trigger_report_end()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r RECORD;\nBEGIN\n    FOR r IN SELECT * FROM pg_event_trigger_ddl_commands()\n    LOOP\n        RAISE NOTICE 'END: command_tag=% type=% identity=%',\n            r.command_tag, r.object_type, r.object_identity;\n    END LOOP;\nEND; $$;\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "CREATE EVENT TRIGGER regress_event_trigger_report_end ON ddl_command_end\n  EXECUTE PROCEDURE event_trigger_report_end();\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nCREATE SCHEMA evttrig\n\tCREATE TABLE one (col_a SERIAL PRIMARY KEY, col_b text DEFAULT 'forty two', col_c SERIAL)\n\tCREATE INDEX one_idx ON one (col_b)\n\tCREATE TABLE two (col_c INTEGER CHECK (col_c > 0) REFERENCES one DEFAULT 42)\n\tCREATE TABLE id (col_d int NOT NULL GENERATED ALWAYS AS IDENTITY);\n",
+   "offset": 322
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\n-- Partitioned tables with a partitioned index\nCREATE TABLE evttrig.parted (\n    id int PRIMARY KEY)\n    PARTITION BY RANGE (id);\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "CREATE TABLE evttrig.part_1_10 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (1) TO (10);\n",
+   "offset": 333
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "CREATE TABLE evttrig.part_10_20 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);\n",
+   "offset": 335
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "CREATE TABLE evttrig.part_10_15 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (10) TO (15);\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "CREATE TABLE evttrig.part_15_20 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (15) TO (20);\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\nALTER TABLE evttrig.two DROP COLUMN col_c;\n",
+   "offset": 341
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "ALTER TABLE evttrig.one ALTER COLUMN col_b DROP DEFAULT;\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "ALTER TABLE evttrig.one DROP CONSTRAINT one_pkey;\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "ALTER TABLE evttrig.one DROP COLUMN col_c;\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "ALTER TABLE evttrig.id ALTER COLUMN col_d SET DATA TYPE bigint;\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "ALTER TABLE evttrig.id ALTER COLUMN col_d DROP IDENTITY,\n  ALTER COLUMN col_d SET DATA TYPE int;\n",
+   "offset": 347
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "DROP INDEX evttrig.one_idx;\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "DROP SCHEMA evttrig CASCADE;\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "DROP TABLE a_temp_tbl;\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\n-- check unfiltered results, too\nCREATE OR REPLACE FUNCTION event_trigger_report_dropped()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r record;\nBEGIN\n    FOR r IN SELECT * from pg_event_trigger_dropped_objects()\n    LOOP\n    RAISE NOTICE 'DROP: orig=% normal=% istemp=% type=% identity=% schema=% name=% addr=% args=%',\n        r.original, r.normal, r.is_temporary, r.object_type,\n        r.object_identity, r.schema_name, r.object_name,\n        r.address_names, r.address_args;\n    END LOOP;\nEND; $$;\n",
+   "offset": 352
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "\nCREATE FUNCTION event_trigger_dummy_trigger()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $$\nBEGIN\n    RETURN new;\nEND; $$;\n",
+   "offset": 368
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "\nCREATE TABLE evtrg_nontemp_table (f1 int primary key, f2 int default 42);\n",
+   "offset": 376
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "CREATE TRIGGER evtrg_nontemp_trig\n  BEFORE INSERT ON evtrg_nontemp_table\n  EXECUTE FUNCTION event_trigger_dummy_trigger();\n",
+   "offset": 378
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "CREATE POLICY evtrg_nontemp_pol ON evtrg_nontemp_table USING (f2 > 0);\n",
+   "offset": 381
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "DROP TABLE evtrg_nontemp_table;\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\nCREATE TEMP TABLE a_temp_tbl (f1 int primary key, f2 int default 42);\n",
+   "offset": 383
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "CREATE TRIGGER a_temp_trig\n  BEFORE INSERT ON a_temp_tbl\n  EXECUTE FUNCTION event_trigger_dummy_trigger();\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "CREATE POLICY a_temp_pol ON a_temp_tbl USING (f2 > 0);\n",
+   "offset": 388
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "DROP TABLE a_temp_tbl;\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\nDROP FUNCTION event_trigger_dummy_trigger();\n",
+   "offset": 390
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/event_trigger.out\", \"first_judged_line\": 203, \"judged_steps\": [77, 80, 88, 90, 94, 113, 114, 116, 117, 120, 121, 123], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"de1e8dc7626b21ddf4ffcbe0be7d8bdb0a0ca207091c68d43c1c3b50d514ec05\", \"session_flags\": [\"set\", \"temp_object\"], \"steps_lines\": [1, 391], \"test_file\": \"src/test/regress/sql/event_trigger.sql\", \"unechoed_steps\": []}"
+}

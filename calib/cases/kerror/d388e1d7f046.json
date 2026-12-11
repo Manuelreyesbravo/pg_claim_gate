@@ -1,0 +1,2062 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kerror-d388e1d7f046",
+ "source": {
+  "kind": "git",
+  "commit": "d388e1d7f0468db8d046f9101f972d1fa988b19a",
+  "date": "2026-05-11T05:13:46-07:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "error_absent 22023: Fix overflows with ts_headline()",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "\n--\n-- Sanity checks for text search catalogs\n--\n-- NB: we assume the oidjoins test will have caught any dangling links,\n-- that is OID or REGPROC fields that are not zero and do not match some\n-- row in the linked-to table.  However, if we want to enforce that a link\n-- field can't be 0, we have to check it here.\n\n-- Find unexpected zero link entries\n\nSELECT oid, prsname\nFROM pg_ts_parser\nWHERE prsnamespace = 0 OR prsstart = 0 OR prstoken = 0 OR prsend = 0 OR\n      -- prsheadline is optional\n      prslextype = 0;\n",
+   "\nSELECT oid, dictname\nFROM pg_ts_dict\nWHERE dictnamespace = 0 OR dictowner = 0 OR dicttemplate = 0;\n",
+   "\nSELECT oid, tmplname\nFROM pg_ts_template\nWHERE tmplnamespace = 0 OR tmpllexize = 0;  -- tmplinit is optional\n",
+   "\nSELECT oid, cfgname\nFROM pg_ts_config\nWHERE cfgnamespace = 0 OR cfgowner = 0 OR cfgparser = 0;\n",
+   "\nSELECT mapcfg, maptokentype, mapseqno\nFROM pg_ts_config_map\nWHERE mapcfg = 0 OR mapdict = 0;\n",
+   "\n-- Look for pg_ts_config_map entries that aren't one of parser's token types\nSELECT * FROM\n  ( SELECT oid AS cfgid, (ts_token_type(cfgparser)).tokid AS tokid\n    FROM pg_ts_config ) AS tt\nRIGHT JOIN pg_ts_config_map AS m\n    ON (tt.cfgid=m.mapcfg AND tt.tokid=m.maptokentype)\nWHERE\n    tt.cfgid IS NULL OR tt.tokid IS NULL;\n",
+   "\n-- Load some test data\nCREATE TABLE test_tsvector(\n\tt text,\n\ta tsvector\n);\n",
+   "\n\\set filename :abs_srcdir '/data/tsearch.data'\n",
+   "COPY test_tsvector FROM :'filename';\n",
+   "\nANALYZE test_tsvector;\n",
+   "\n-- test basic text search behavior without indexes, then with\n\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\ncreate index wowidx on test_tsvector using gist (a);\n",
+   "\nSET enable_seqscan=OFF;\n",
+   "SET enable_indexscan=ON;\n",
+   "SET enable_bitmapscan=OFF;\n",
+   "\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\nSET enable_indexscan=OFF;\n",
+   "SET enable_bitmapscan=ON;\n",
+   "\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\n-- Test siglen parameter of GiST tsvector_ops\nCREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(foo=1));\n",
+   "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=0));\n",
+   "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=2048));\n",
+   "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100,foo='bar'));\n",
+   "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100, siglen = 200));\n",
+   "\nCREATE INDEX wowidx2 ON test_tsvector USING gist (a tsvector_ops(siglen=1));\n",
+   "\n\\d test_tsvector\n",
+   "\nDROP INDEX wowidx;\n",
+   "\nEXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\nDROP INDEX wowidx2;\n",
+   "\nCREATE INDEX wowidx ON test_tsvector USING gist (a tsvector_ops(siglen=484));\n",
+   "\n\\d test_tsvector\n",
+   "\nEXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\nRESET enable_seqscan;\n",
+   "RESET enable_indexscan;\n",
+   "RESET enable_bitmapscan;\n",
+   "\nDROP INDEX wowidx;\n",
+   "\nALTER TABLE test_tsvector SET (parallel_workers = 2);\n",
+   "CREATE INDEX wowidx ON test_tsvector USING gin (a);\n",
+   "\nSET enable_seqscan=OFF;\n",
+   "-- GIN only supports bitmapscan, so no need to test plain indexscan\n\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\n-- Test optimization of non-empty GIN_SEARCH_MODE_ALL queries\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM test_tsvector WHERE a @@ '!qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qh';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr' AND a @@ '!qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr' AND a @@ '!qh';\n",
+   "\nRESET enable_seqscan;\n",
+   "\nINSERT INTO test_tsvector VALUES ('???', 'DFG:1A,2B,6C,10 FGH');\n",
+   "SELECT * FROM ts_stat('SELECT a FROM test_tsvector') ORDER BY ndoc DESC, nentry DESC, word LIMIT 10;\n",
+   "SELECT * FROM ts_stat('SELECT a FROM test_tsvector', 'AB') ORDER BY ndoc DESC, nentry DESC, word;\n",
+   "\n--dictionaries and to_tsvector\n\nSELECT ts_lexize('english_stem', 'skies');\n",
+   "SELECT ts_lexize('english_stem', 'identity');\n",
+   "\nSELECT * FROM ts_token_type('default');\n",
+   "\nSELECT * FROM ts_parse('default', '345 qwe@efd.r '' http://www.com/ http://aew.werc.ewr/?ad=qwe&dw 1aew.werc.ewr/?ad=qwe&dw 2aew.werc.ewr http://3aew.werc.ewr/?ad=qwe&dw http://4aew.werc.ewr http://5aew.werc.ewr:8100/?  ad=qwe&dw 6aew.werc.ewr:8100/?ad=qwe&dw 7aew.werc.ewr:8100/?ad=qwe&dw=%20%32 +4.0e-10 qwe qwe qwqwe 234.435 455 5.005 teodor@stack.net teodor@123-stack.net 123_teodor@stack.net 123-teodor@stack.net qwe-wer asdf <fr>qwer jf sdjk<we hjwer <werrwe> ewr1> ewri2 <a href=\"qwe<qwe>\">\n/usr/local/fff /awdf/dwqe/4325 rewt/ewr wefjn /wqe-324/ewr gist.h gist.h.c gist.c. readline 4.2 4.2. 4.2, readline-4.2 readline-4.2. 234\n<i <b> wow  < jqw <> qwerty');\n",
+   "\nSELECT to_tsvector('english', '345 qwe@efd.r '' http://www.com/ http://aew.werc.ewr/?ad=qwe&dw 1aew.werc.ewr/?ad=qwe&dw 2aew.werc.ewr http://3aew.werc.ewr/?ad=qwe&dw http://4aew.werc.ewr http://5aew.werc.ewr:8100/?  ad=qwe&dw 6aew.werc.ewr:8100/?ad=qwe&dw 7aew.werc.ewr:8100/?ad=qwe&dw=%20%32 +4.0e-10 qwe qwe qwqwe 234.435 455 5.005 teodor@stack.net teodor@123-stack.net 123_teodor@stack.net 123-teodor@stack.net qwe-wer asdf <fr>qwer jf sdjk<we hjwer <werrwe> ewr1> ewri2 <a href=\"qwe<qwe>\">\n/usr/local/fff /awdf/dwqe/4325 rewt/ewr wefjn /wqe-324/ewr gist.h gist.h.c gist.c. readline 4.2 4.2. 4.2, readline-4.2 readline-4.2. 234\n<i <b> wow  < jqw <> qwerty');\n",
+   "\nSELECT length(to_tsvector('english', '345 qwe@efd.r '' http://www.com/ http://aew.werc.ewr/?ad=qwe&dw 1aew.werc.ewr/?ad=qwe&dw 2aew.werc.ewr http://3aew.werc.ewr/?ad=qwe&dw http://4aew.werc.ewr http://5aew.werc.ewr:8100/?  ad=qwe&dw 6aew.werc.ewr:8100/?ad=qwe&dw 7aew.werc.ewr:8100/?ad=qwe&dw=%20%32 +4.0e-10 qwe qwe qwqwe 234.435 455 5.005 teodor@stack.net teodor@123-stack.net 123_teodor@stack.net 123-teodor@stack.net qwe-wer asdf <fr>qwer jf sdjk<we hjwer <werrwe> ewr1> ewri2 <a href=\"qwe<qwe>\">\n/usr/local/fff /awdf/dwqe/4325 rewt/ewr wefjn /wqe-324/ewr gist.h gist.h.c gist.c. readline 4.2 4.2. 4.2, readline-4.2 readline-4.2. 234\n<i <b> wow  < jqw <> qwerty'));\n",
+   "\n-- ts_debug\n\nSELECT * from ts_debug('english', '<myns:foo-bar_baz.blurfl>abc&nm1;def&#xa9;ghi&#245;jkl</myns:foo-bar_baz.blurfl>');\n",
+   "\n-- check parsing of URLs\nSELECT * from ts_debug('english', 'http://www.harewoodsolutions.co.uk/press.aspx</span>');\n",
+   "SELECT * from ts_debug('english', 'http://aew.wer0c.ewr/id?ad=qwe&dw<span>');\n",
+   "SELECT * from ts_debug('english', 'http://5aew.werc.ewr:8100/?');\n",
+   "SELECT * from ts_debug('english', '5aew.werc.ewr:8100/?xx');\n",
+   "SELECT token, alias,\n  dictionaries, dictionaries is null as dnull, array_dims(dictionaries) as ddims,\n  lexemes, lexemes is null as lnull, array_dims(lexemes) as ldims\nfrom ts_debug('english', 'a title');\n",
+   "\n-- to_tsquery\n\nSELECT to_tsquery('english', 'qwe & sKies ');\n",
+   "SELECT to_tsquery('simple', 'qwe & sKies ');\n",
+   "SELECT to_tsquery('english', '''the wether'':dc & ''           sKies '':BC ');\n",
+   "SELECT to_tsquery('english', 'asd&(and|fghj)');\n",
+   "SELECT to_tsquery('english', '(asd&and)|fghj');\n",
+   "SELECT to_tsquery('english', '(asd&!and)|fghj');\n",
+   "SELECT to_tsquery('english', '(the|and&(i&1))&fghj');\n",
+   "\nSELECT plainto_tsquery('english', 'the and z 1))& fghj');\n",
+   "SELECT plainto_tsquery('english', 'foo bar') && plainto_tsquery('english', 'asd');\n",
+   "SELECT plainto_tsquery('english', 'foo bar') || plainto_tsquery('english', 'asd fg');\n",
+   "SELECT plainto_tsquery('english', 'foo bar') || !!plainto_tsquery('english', 'asd fg');\n",
+   "SELECT plainto_tsquery('english', 'foo bar') && 'asd | fg';\n",
+   "\n-- Check stop word deletion, a and s are stop-words\nSELECT to_tsquery('english', '!(a & !b) & c');\n",
+   "SELECT to_tsquery('english', '!(a & !b)');\n",
+   "\nSELECT to_tsquery('english', '(1 <-> 2) <-> a');\n",
+   "SELECT to_tsquery('english', '(1 <-> a) <-> 2');\n",
+   "SELECT to_tsquery('english', '(a <-> 1) <-> 2');\n",
+   "SELECT to_tsquery('english', 'a <-> (1 <-> 2)');\n",
+   "SELECT to_tsquery('english', '1 <-> (a <-> 2)');\n",
+   "SELECT to_tsquery('english', '1 <-> (2 <-> a)');\n",
+   "\nSELECT to_tsquery('english', '(1 <-> 2) <3> a');\n",
+   "SELECT to_tsquery('english', '(1 <-> a) <3> 2');\n",
+   "SELECT to_tsquery('english', '(a <-> 1) <3> 2');\n",
+   "SELECT to_tsquery('english', 'a <3> (1 <-> 2)');\n",
+   "SELECT to_tsquery('english', '1 <3> (a <-> 2)');\n",
+   "SELECT to_tsquery('english', '1 <3> (2 <-> a)');\n",
+   "\nSELECT to_tsquery('english', '(1 <3> 2) <-> a');\n",
+   "SELECT to_tsquery('english', '(1 <3> a) <-> 2');\n",
+   "SELECT to_tsquery('english', '(a <3> 1) <-> 2');\n",
+   "SELECT to_tsquery('english', 'a <-> (1 <3> 2)');\n",
+   "SELECT to_tsquery('english', '1 <-> (a <3> 2)');\n",
+   "SELECT to_tsquery('english', '1 <-> (2 <3> a)');\n",
+   "\nSELECT to_tsquery('english', '((a <-> 1) <-> 2) <-> s');\n",
+   "SELECT to_tsquery('english', '(2 <-> (a <-> 1)) <-> s');\n",
+   "SELECT to_tsquery('english', '((1 <-> a) <-> 2) <-> s');\n",
+   "SELECT to_tsquery('english', '(2 <-> (1 <-> a)) <-> s');\n",
+   "SELECT to_tsquery('english', 's <-> ((a <-> 1) <-> 2)');\n",
+   "SELECT to_tsquery('english', 's <-> (2 <-> (a <-> 1))');\n",
+   "SELECT to_tsquery('english', 's <-> ((1 <-> a) <-> 2)');\n",
+   "SELECT to_tsquery('english', 's <-> (2 <-> (1 <-> a))');\n",
+   "\nSELECT to_tsquery('english', '((a <-> 1) <-> s) <-> 2');\n",
+   "SELECT to_tsquery('english', '(s <-> (a <-> 1)) <-> 2');\n",
+   "SELECT to_tsquery('english', '((1 <-> a) <-> s) <-> 2');\n",
+   "SELECT to_tsquery('english', '(s <-> (1 <-> a)) <-> 2');\n",
+   "SELECT to_tsquery('english', '2 <-> ((a <-> 1) <-> s)');\n",
+   "SELECT to_tsquery('english', '2 <-> (s <-> (a <-> 1))');\n",
+   "SELECT to_tsquery('english', '2 <-> ((1 <-> a) <-> s)');\n",
+   "SELECT to_tsquery('english', '2 <-> (s <-> (1 <-> a))');\n",
+   "\nSELECT to_tsquery('english', 'foo <-> (a <-> (the <-> bar))');\n",
+   "SELECT to_tsquery('english', '((foo <-> a) <-> the) <-> bar');\n",
+   "SELECT to_tsquery('english', 'foo <-> a <-> the <-> bar');\n",
+   "SELECT phraseto_tsquery('english', 'PostgreSQL can be extended by the user in many ways');\n",
+   "\n\nSELECT ts_rank_cd(to_tsvector('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n'), to_tsquery('english', 'paint&water'));\n",
+   "\nSELECT ts_rank_cd(to_tsvector('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n'), to_tsquery('english', 'breath&motion&water'));\n",
+   "\nSELECT ts_rank_cd(to_tsvector('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n'), to_tsquery('english', 'ocean'));\n",
+   "\nSELECT ts_rank_cd(to_tsvector('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n'), to_tsquery('english', 'painted <-> Ship'));\n",
+   "\nSELECT ts_rank_cd(strip(to_tsvector('both stripped')),\n                  to_tsquery('both & stripped'));\n",
+   "\nSELECT ts_rank_cd(to_tsvector('unstripped') || strip(to_tsvector('stripped')),\n                  to_tsquery('unstripped & stripped'));\n",
+   "\n--headline tests\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'paint&water'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'breath&motion&water'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'ocean'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'day & drink'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'day | drink'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'day | !drink'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'painted <-> Ship & drink'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'painted <-> Ship | drink'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'painted <-> Ship | !drink'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', phraseto_tsquery('english', 'painted Ocean'));\n",
+   "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', phraseto_tsquery('english', 'idle as a painted Ship'));\n",
+   "\nSELECT ts_headline('english',\n'Lorem ipsum urna.  Nullam nullam ullamcorper urna.',\nto_tsquery('english','Lorem') && phraseto_tsquery('english','ullamcorper urna'),\n'MaxWords=100, MinWords=1');\n",
+   "\nSELECT ts_headline('english',\n'Lorem ipsum urna.  Nullam nullam ullamcorper urna.',\nphraseto_tsquery('english','ullamcorper urna'),\n'MaxWords=100, MinWords=5');\n",
+   "\nSELECT ts_headline('english', '\n<html>\n<!-- some comment -->\n<body>\nSea view wow <u>foo bar</u> <i>qq</i>\n<a href=\"http://www.google.com/foo.bar.html\" target=\"_blank\">YES &nbsp;</a>\nff-bg\n<script>\n       document.write(15);\n</script>\n</body>\n</html>',\nto_tsquery('english', 'sea&foo'), 'HighlightAll=true');\n",
+   "\nSELECT ts_headline('simple', '1 2 3 1 3'::text, '1 <-> 3', 'MaxWords=2, MinWords=1');\n",
+   "SELECT ts_headline('simple', '1 2 3 1 3'::text, '1 & 3', 'MaxWords=4, MinWords=1');\n",
+   "SELECT ts_headline('simple', '1 2 3 1 3'::text, '1 <-> 3', 'MaxWords=4, MinWords=1');\n",
+   "\n--Check if headline fragments work\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'ocean'), 'MaxFragments=1');\n",
+   "\n--Check if more than one fragments are displayed\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'Coleridge & stuck'), 'MaxFragments=2');\n",
+   "\n--Fragments when there all query words are not in the document\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'ocean & seahorse'), 'MaxFragments=1');\n",
+   "\n--FragmentDelimiter option\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'Coleridge & stuck'), 'MaxFragments=2,FragmentDelimiter=***');\n",
+   "\n--Fragments with phrase search\nSELECT ts_headline('english',\n'Lorem ipsum urna.  Nullam nullam ullamcorper urna.',\nto_tsquery('english','Lorem') && phraseto_tsquery('english','ullamcorper urna'),\n'MaxFragments=100, MaxWords=100, MinWords=1');\n",
+   "\n-- Edge cases with empty query\nSELECT ts_headline('english',\n'', to_tsquery('english', ''));\n",
+   "SELECT ts_headline('english',\n'foo bar', to_tsquery('english', ''));\n",
+   "\n-- Test for large values of StartSel, StopSel and FragmentDelimiter\nSELECT ts_headline('english', 'foo barbar', to_tsquery('english', 'foo'),\n  'StartSel=' || repeat('x', 32768));\n",
+   "SELECT ts_headline('english', 'foo barbar', to_tsquery('english', 'foo'),\n  'StopSel=' || repeat('x', 32768));\n",
+   "SELECT ts_headline('english', 'foo barbar', to_tsquery('english', 'foo'),\n  'FragmentDelimiter=' || repeat('x', 32768));\n"
+  ]
+ },
+ "oracle": {
+  "kind": "error_absent",
+  "step": 286,
+  "sqlstate": "22023"
+ },
+ "claimed": {
+  "fixed_by": "d388e1d7f0468db8d046f9101f972d1fa988b19a",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n--\n-- Sanity checks for text search catalogs\n--\n-- NB: we assume the oidjoins test will have caught any dangling links,\n-- that is OID or REGPROC fields that are not zero and do not match some\n-- row in the linked-to table.  However, if we want to enforce that a link\n-- field can't be 0, we have to check it here.\n\n-- Find unexpected zero link entries\n\nSELECT oid, prsname\nFROM pg_ts_parser\nWHERE prsnamespace = 0 OR prsstart = 0 OR prstoken = 0 OR prsend = 0 OR\n      -- prsheadline is optional\n      prslextype = 0;\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nSELECT oid, dictname\nFROM pg_ts_dict\nWHERE dictnamespace = 0 OR dictowner = 0 OR dicttemplate = 0;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSELECT oid, tmplname\nFROM pg_ts_template\nWHERE tmplnamespace = 0 OR tmpllexize = 0;  -- tmplinit is optional\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nSELECT oid, cfgname\nFROM pg_ts_config\nWHERE cfgnamespace = 0 OR cfgowner = 0 OR cfgparser = 0;\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nSELECT mapcfg, maptokentype, mapseqno\nFROM pg_ts_config_map\nWHERE mapcfg = 0 OR mapdict = 0;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- Look for pg_ts_config_map entries that aren't one of parser's token types\nSELECT * FROM\n  ( SELECT oid AS cfgid, (ts_token_type(cfgparser)).tokid AS tokid\n    FROM pg_ts_config ) AS tt\nRIGHT JOIN pg_ts_config_map AS m\n    ON (tt.cfgid=m.mapcfg AND tt.tokid=m.maptokentype)\nWHERE\n    tt.cfgid IS NULL OR tt.tokid IS NULL;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- Load some test data\nCREATE TABLE test_tsvector(\n\tt text,\n\ta tsvector\n);\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n\\set filename :abs_srcdir '/data/tsearch.data'\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "COPY test_tsvector FROM :'filename';\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nANALYZE test_tsvector;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- test basic text search behavior without indexes, then with\n\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\ncreate index wowidx on test_tsvector using gist (a);\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nSET enable_seqscan=OFF;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SET enable_indexscan=ON;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SET enable_bitmapscan=OFF;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nSET enable_indexscan=OFF;\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "SET enable_bitmapscan=ON;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\n-- Test siglen parameter of GiST tsvector_ops\nCREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(foo=1));\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=0));\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=2048));\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100,foo='bar'));\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100, siglen = 200));\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\nCREATE INDEX wowidx2 ON test_tsvector USING gist (a tsvector_ops(siglen=1));\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "\n\\d test_tsvector\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nDROP INDEX wowidx;\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\nEXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\nDROP INDEX wowidx2;\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "\nCREATE INDEX wowidx ON test_tsvector USING gist (a tsvector_ops(siglen=484));\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\n\\d test_tsvector\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\nEXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "\nRESET enable_seqscan;\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "RESET enable_indexscan;\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "RESET enable_bitmapscan;\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "\nDROP INDEX wowidx;\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "\nALTER TABLE test_tsvector SET (parallel_workers = 2);\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "CREATE INDEX wowidx ON test_tsvector USING gin (a);\n",
+   "offset": 226
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "\nSET enable_seqscan=OFF;\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "-- GIN only supports bitmapscan, so no need to test plain indexscan\n\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 243
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 249
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 251
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 252
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "\n-- Test optimization of non-empty GIN_SEARCH_MODE_ALL queries\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM test_tsvector WHERE a @@ '!qh';\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qh';\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr' AND a @@ '!qh';\n",
+   "offset": 262
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr' AND a @@ '!qh';\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "\nRESET enable_seqscan;\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "\nINSERT INTO test_tsvector VALUES ('???', 'DFG:1A,2B,6C,10 FGH');\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "SELECT * FROM ts_stat('SELECT a FROM test_tsvector') ORDER BY ndoc DESC, nentry DESC, word LIMIT 10;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "SELECT * FROM ts_stat('SELECT a FROM test_tsvector', 'AB') ORDER BY ndoc DESC, nentry DESC, word;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "\n--dictionaries and to_tsvector\n\nSELECT ts_lexize('english_stem', 'skies');\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "SELECT ts_lexize('english_stem', 'identity');\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "\nSELECT * FROM ts_token_type('default');\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "\nSELECT * FROM ts_parse('default', '345 qwe@efd.r '' http://www.com/ http://aew.werc.ewr/?ad=qwe&dw 1aew.werc.ewr/?ad=qwe&dw 2aew.werc.ewr http://3aew.werc.ewr/?ad=qwe&dw http://4aew.werc.ewr http://5aew.werc.ewr:8100/?  ad=qwe&dw 6aew.werc.ewr:8100/?ad=qwe&dw 7aew.werc.ewr:8100/?ad=qwe&dw=%20%32 +4.0e-10 qwe qwe qwqwe 234.435 455 5.005 teodor@stack.net teodor@123-stack.net 123_teodor@stack.net 123-teodor@stack.net qwe-wer asdf <fr>qwer jf sdjk<we hjwer <werrwe> ewr1> ewri2 <a href=\"qwe<qwe>\">\n/usr/local/fff /awdf/dwqe/4325 rewt/ewr wefjn /wqe-324/ewr gist.h gist.h.c gist.c. readline 4.2 4.2. 4.2, readline-4.2 readline-4.2. 234\n<i <b> wow  < jqw <> qwerty');\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "\nSELECT to_tsvector('english', '345 qwe@efd.r '' http://www.com/ http://aew.werc.ewr/?ad=qwe&dw 1aew.werc.ewr/?ad=qwe&dw 2aew.werc.ewr http://3aew.werc.ewr/?ad=qwe&dw http://4aew.werc.ewr http://5aew.werc.ewr:8100/?  ad=qwe&dw 6aew.werc.ewr:8100/?ad=qwe&dw 7aew.werc.ewr:8100/?ad=qwe&dw=%20%32 +4.0e-10 qwe qwe qwqwe 234.435 455 5.005 teodor@stack.net teodor@123-stack.net 123_teodor@stack.net 123-teodor@stack.net qwe-wer asdf <fr>qwer jf sdjk<we hjwer <werrwe> ewr1> ewri2 <a href=\"qwe<qwe>\">\n/usr/local/fff /awdf/dwqe/4325 rewt/ewr wefjn /wqe-324/ewr gist.h gist.h.c gist.c. readline 4.2 4.2. 4.2, readline-4.2 readline-4.2. 234\n<i <b> wow  < jqw <> qwerty');\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "\nSELECT length(to_tsvector('english', '345 qwe@efd.r '' http://www.com/ http://aew.werc.ewr/?ad=qwe&dw 1aew.werc.ewr/?ad=qwe&dw 2aew.werc.ewr http://3aew.werc.ewr/?ad=qwe&dw http://4aew.werc.ewr http://5aew.werc.ewr:8100/?  ad=qwe&dw 6aew.werc.ewr:8100/?ad=qwe&dw 7aew.werc.ewr:8100/?ad=qwe&dw=%20%32 +4.0e-10 qwe qwe qwqwe 234.435 455 5.005 teodor@stack.net teodor@123-stack.net 123_teodor@stack.net 123-teodor@stack.net qwe-wer asdf <fr>qwer jf sdjk<we hjwer <werrwe> ewr1> ewri2 <a href=\"qwe<qwe>\">\n/usr/local/fff /awdf/dwqe/4325 rewt/ewr wefjn /wqe-324/ewr gist.h gist.h.c gist.c. readline 4.2 4.2. 4.2, readline-4.2 readline-4.2. 234\n<i <b> wow  < jqw <> qwerty'));\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "\n-- ts_debug\n\nSELECT * from ts_debug('english', '<myns:foo-bar_baz.blurfl>abc&nm1;def&#xa9;ghi&#245;jkl</myns:foo-bar_baz.blurfl>');\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "\n-- check parsing of URLs\nSELECT * from ts_debug('english', 'http://www.harewoodsolutions.co.uk/press.aspx</span>');\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "SELECT * from ts_debug('english', 'http://aew.wer0c.ewr/id?ad=qwe&dw<span>');\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "SELECT * from ts_debug('english', 'http://5aew.werc.ewr:8100/?');\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "SELECT * from ts_debug('english', '5aew.werc.ewr:8100/?xx');\n",
+   "offset": 300
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "SELECT token, alias,\n  dictionaries, dictionaries is null as dnull, array_dims(dictionaries) as ddims,\n  lexemes, lexemes is null as lnull, array_dims(lexemes) as ldims\nfrom ts_debug('english', 'a title');\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "\n-- to_tsquery\n\nSELECT to_tsquery('english', 'qwe & sKies ');\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "SELECT to_tsquery('simple', 'qwe & sKies ');\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "SELECT to_tsquery('english', '''the wether'':dc & ''           sKies '':BC ');\n",
+   "offset": 310
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "SELECT to_tsquery('english', 'asd&(and|fghj)');\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "SELECT to_tsquery('english', '(asd&and)|fghj');\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "SELECT to_tsquery('english', '(asd&!and)|fghj');\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "SELECT to_tsquery('english', '(the|and&(i&1))&fghj');\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "\nSELECT plainto_tsquery('english', 'the and z 1))& fghj');\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "SELECT plainto_tsquery('english', 'foo bar') && plainto_tsquery('english', 'asd');\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "SELECT plainto_tsquery('english', 'foo bar') || plainto_tsquery('english', 'asd fg');\n",
+   "offset": 318
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "SELECT plainto_tsquery('english', 'foo bar') || !!plainto_tsquery('english', 'asd fg');\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "SELECT plainto_tsquery('english', 'foo bar') && 'asd | fg';\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "\n-- Check stop word deletion, a and s are stop-words\nSELECT to_tsquery('english', '!(a & !b) & c');\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "SELECT to_tsquery('english', '!(a & !b)');\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "\nSELECT to_tsquery('english', '(1 <-> 2) <-> a');\n",
+   "offset": 325
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "SELECT to_tsquery('english', '(1 <-> a) <-> 2');\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "SELECT to_tsquery('english', '(a <-> 1) <-> 2');\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "SELECT to_tsquery('english', 'a <-> (1 <-> 2)');\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "SELECT to_tsquery('english', '1 <-> (a <-> 2)');\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "SELECT to_tsquery('english', '1 <-> (2 <-> a)');\n",
+   "offset": 331
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "\nSELECT to_tsquery('english', '(1 <-> 2) <3> a');\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "SELECT to_tsquery('english', '(1 <-> a) <3> 2');\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "SELECT to_tsquery('english', '(a <-> 1) <3> 2');\n",
+   "offset": 335
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "SELECT to_tsquery('english', 'a <3> (1 <-> 2)');\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "SELECT to_tsquery('english', '1 <3> (a <-> 2)');\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "SELECT to_tsquery('english', '1 <3> (2 <-> a)');\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "\nSELECT to_tsquery('english', '(1 <3> 2) <-> a');\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "SELECT to_tsquery('english', '(1 <3> a) <-> 2');\n",
+   "offset": 341
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "SELECT to_tsquery('english', '(a <3> 1) <-> 2');\n",
+   "offset": 342
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "SELECT to_tsquery('english', 'a <-> (1 <3> 2)');\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "SELECT to_tsquery('english', '1 <-> (a <3> 2)');\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "SELECT to_tsquery('english', '1 <-> (2 <3> a)');\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "\nSELECT to_tsquery('english', '((a <-> 1) <-> 2) <-> s');\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "SELECT to_tsquery('english', '(2 <-> (a <-> 1)) <-> s');\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "SELECT to_tsquery('english', '((1 <-> a) <-> 2) <-> s');\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "SELECT to_tsquery('english', '(2 <-> (1 <-> a)) <-> s');\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "SELECT to_tsquery('english', 's <-> ((a <-> 1) <-> 2)');\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "SELECT to_tsquery('english', 's <-> (2 <-> (a <-> 1))');\n",
+   "offset": 352
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "SELECT to_tsquery('english', 's <-> ((1 <-> a) <-> 2)');\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "SELECT to_tsquery('english', 's <-> (2 <-> (1 <-> a))');\n",
+   "offset": 354
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "\nSELECT to_tsquery('english', '((a <-> 1) <-> s) <-> 2');\n",
+   "offset": 355
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "SELECT to_tsquery('english', '(s <-> (a <-> 1)) <-> 2');\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "SELECT to_tsquery('english', '((1 <-> a) <-> s) <-> 2');\n",
+   "offset": 358
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "SELECT to_tsquery('english', '(s <-> (1 <-> a)) <-> 2');\n",
+   "offset": 359
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "SELECT to_tsquery('english', '2 <-> ((a <-> 1) <-> s)');\n",
+   "offset": 360
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "SELECT to_tsquery('english', '2 <-> (s <-> (a <-> 1))');\n",
+   "offset": 361
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "SELECT to_tsquery('english', '2 <-> ((1 <-> a) <-> s)');\n",
+   "offset": 362
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "SELECT to_tsquery('english', '2 <-> (s <-> (1 <-> a))');\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "\nSELECT to_tsquery('english', 'foo <-> (a <-> (the <-> bar))');\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "SELECT to_tsquery('english', '((foo <-> a) <-> the) <-> bar');\n",
+   "offset": 366
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "SELECT to_tsquery('english', 'foo <-> a <-> the <-> bar');\n",
+   "offset": 367
+  },
+  {
+   "part": "steps",
+   "index": 255,
+   "span": "SELECT phraseto_tsquery('english', 'PostgreSQL can be extended by the user in many ways');\n",
+   "offset": 368
+  },
+  {
+   "part": "steps",
+   "index": 256,
+   "span": "\n\nSELECT ts_rank_cd(to_tsvector('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n'), to_tsquery('english', 'paint&water'));\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 257,
+   "span": "\nSELECT ts_rank_cd(to_tsvector('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n'), to_tsquery('english', 'breath&motion&water'));\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 258,
+   "span": "\nSELECT ts_rank_cd(to_tsvector('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n'), to_tsquery('english', 'ocean'));\n",
+   "offset": 394
+  },
+  {
+   "part": "steps",
+   "index": 259,
+   "span": "\nSELECT ts_rank_cd(to_tsvector('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n'), to_tsquery('english', 'painted <-> Ship'));\n",
+   "offset": 406
+  },
+  {
+   "part": "steps",
+   "index": 260,
+   "span": "\nSELECT ts_rank_cd(strip(to_tsvector('both stripped')),\n                  to_tsquery('both & stripped'));\n",
+   "offset": 418
+  },
+  {
+   "part": "steps",
+   "index": 261,
+   "span": "\nSELECT ts_rank_cd(to_tsvector('unstripped') || strip(to_tsvector('stripped')),\n                  to_tsquery('unstripped & stripped'));\n",
+   "offset": 421
+  },
+  {
+   "part": "steps",
+   "index": 262,
+   "span": "\n--headline tests\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'paint&water'));\n",
+   "offset": 424
+  },
+  {
+   "part": "steps",
+   "index": 263,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'breath&motion&water'));\n",
+   "offset": 437
+  },
+  {
+   "part": "steps",
+   "index": 264,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'ocean'));\n",
+   "offset": 449
+  },
+  {
+   "part": "steps",
+   "index": 265,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'day & drink'));\n",
+   "offset": 461
+  },
+  {
+   "part": "steps",
+   "index": 266,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'day | drink'));\n",
+   "offset": 473
+  },
+  {
+   "part": "steps",
+   "index": 267,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'day | !drink'));\n",
+   "offset": 485
+  },
+  {
+   "part": "steps",
+   "index": 268,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'painted <-> Ship & drink'));\n",
+   "offset": 497
+  },
+  {
+   "part": "steps",
+   "index": 269,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'painted <-> Ship | drink'));\n",
+   "offset": 509
+  },
+  {
+   "part": "steps",
+   "index": 270,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'painted <-> Ship | !drink'));\n",
+   "offset": 521
+  },
+  {
+   "part": "steps",
+   "index": 271,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', phraseto_tsquery('english', 'painted Ocean'));\n",
+   "offset": 533
+  },
+  {
+   "part": "steps",
+   "index": 272,
+   "span": "\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', phraseto_tsquery('english', 'idle as a painted Ship'));\n",
+   "offset": 545
+  },
+  {
+   "part": "steps",
+   "index": 273,
+   "span": "\nSELECT ts_headline('english',\n'Lorem ipsum urna.  Nullam nullam ullamcorper urna.',\nto_tsquery('english','Lorem') && phraseto_tsquery('english','ullamcorper urna'),\n'MaxWords=100, MinWords=1');\n",
+   "offset": 557
+  },
+  {
+   "part": "steps",
+   "index": 274,
+   "span": "\nSELECT ts_headline('english',\n'Lorem ipsum urna.  Nullam nullam ullamcorper urna.',\nphraseto_tsquery('english','ullamcorper urna'),\n'MaxWords=100, MinWords=5');\n",
+   "offset": 562
+  },
+  {
+   "part": "steps",
+   "index": 275,
+   "span": "\nSELECT ts_headline('english', '\n<html>\n<!-- some comment -->\n<body>\nSea view wow <u>foo bar</u> <i>qq</i>\n<a href=\"http://www.google.com/foo.bar.html\" target=\"_blank\">YES &nbsp;</a>\nff-bg\n<script>\n       document.write(15);\n</script>\n</body>\n</html>',\nto_tsquery('english', 'sea&foo'), 'HighlightAll=true');\n",
+   "offset": 567
+  },
+  {
+   "part": "steps",
+   "index": 276,
+   "span": "\nSELECT ts_headline('simple', '1 2 3 1 3'::text, '1 <-> 3', 'MaxWords=2, MinWords=1');\n",
+   "offset": 581
+  },
+  {
+   "part": "steps",
+   "index": 277,
+   "span": "SELECT ts_headline('simple', '1 2 3 1 3'::text, '1 & 3', 'MaxWords=4, MinWords=1');\n",
+   "offset": 583
+  },
+  {
+   "part": "steps",
+   "index": 278,
+   "span": "SELECT ts_headline('simple', '1 2 3 1 3'::text, '1 <-> 3', 'MaxWords=4, MinWords=1');\n",
+   "offset": 584
+  },
+  {
+   "part": "steps",
+   "index": 279,
+   "span": "\n--Check if headline fragments work\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'ocean'), 'MaxFragments=1');\n",
+   "offset": 585
+  },
+  {
+   "part": "steps",
+   "index": 280,
+   "span": "\n--Check if more than one fragments are displayed\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'Coleridge & stuck'), 'MaxFragments=2');\n",
+   "offset": 598
+  },
+  {
+   "part": "steps",
+   "index": 281,
+   "span": "\n--Fragments when there all query words are not in the document\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'ocean & seahorse'), 'MaxFragments=1');\n",
+   "offset": 611
+  },
+  {
+   "part": "steps",
+   "index": 282,
+   "span": "\n--FragmentDelimiter option\nSELECT ts_headline('english', '\nDay after day, day after day,\n  We stuck, nor breath nor motion,\nAs idle as a painted Ship\n  Upon a painted Ocean.\nWater, water, every where\n  And all the boards did shrink;\nWater, water, every where,\n  Nor any drop to drink.\nS. T. Coleridge (1772-1834)\n', to_tsquery('english', 'Coleridge & stuck'), 'MaxFragments=2,FragmentDelimiter=***');\n",
+   "offset": 624
+  },
+  {
+   "part": "steps",
+   "index": 283,
+   "span": "\n--Fragments with phrase search\nSELECT ts_headline('english',\n'Lorem ipsum urna.  Nullam nullam ullamcorper urna.',\nto_tsquery('english','Lorem') && phraseto_tsquery('english','ullamcorper urna'),\n'MaxFragments=100, MaxWords=100, MinWords=1');\n",
+   "offset": 637
+  },
+  {
+   "part": "steps",
+   "index": 284,
+   "span": "\n-- Edge cases with empty query\nSELECT ts_headline('english',\n'', to_tsquery('english', ''));\n",
+   "offset": 643
+  },
+  {
+   "part": "steps",
+   "index": 285,
+   "span": "SELECT ts_headline('english',\n'foo bar', to_tsquery('english', ''));\n",
+   "offset": 647
+  },
+  {
+   "part": "steps",
+   "index": 286,
+   "span": "\n-- Test for large values of StartSel, StopSel and FragmentDelimiter\nSELECT ts_headline('english', 'foo barbar', to_tsquery('english', 'foo'),\n  'StartSel=' || repeat('x', 32768));\n",
+   "offset": 649
+  },
+  {
+   "part": "steps",
+   "index": 287,
+   "span": "SELECT ts_headline('english', 'foo barbar', to_tsquery('english', 'foo'),\n  'StopSel=' || repeat('x', 32768));\n",
+   "offset": 653
+  },
+  {
+   "part": "steps",
+   "index": 288,
+   "span": "SELECT ts_headline('english', 'foo barbar', to_tsquery('english', 'foo'),\n  'FragmentDelimiter=' || repeat('x', 32768));\n",
+   "offset": 655
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/tsearch.out\", \"first_judged_line\": 649, \"judged_steps\": [286, 287, 288], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"psql_variable\", \"set\"], \"set\": \"kerror\", \"steps_lines\": [1, 656], \"test_file\": \"src/test/regress/sql/tsearch.sql\", \"unechoed_steps\": []}"
+}

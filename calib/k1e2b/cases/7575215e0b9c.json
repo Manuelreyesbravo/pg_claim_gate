@@ -1,0 +1,781 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-7575215e0b9c",
+ "source": {
+  "kind": "git",
+  "commit": "7575215e0b9cf56340ea5fc202fa45f7613852c9",
+  "date": "2026-07-16T11:50:10-07:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Reject infinite and out-of-range interval shifts in uuidv7().",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- regression test for the uuid datatype\n-- creating test tables\nCREATE TABLE guid1\n(\n\tguid_field UUID,\n\ttext_field TEXT DEFAULT(now())\n);\n",
+   "CREATE TABLE guid2\n(\n\tguid_field UUID,\n\ttext_field TEXT DEFAULT(now())\n);\n",
+   "CREATE TABLE guid3\n(\n\tid SERIAL,\n\tguid_field UUID,\n\tguid_encoded text GENERATED ALWAYS AS (encode(guid_field::bytea, 'base32hex')) STORED\n);\n",
+   "\n-- inserting invalid data tests\n-- too long\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-1111-111111111111F');\n",
+   "-- too short\nINSERT INTO guid1(guid_field) VALUES('{11111111-1111-1111-1111-11111111111}');\n",
+   "-- valid data but invalid format\nINSERT INTO guid1(guid_field) VALUES('111-11111-1111-1111-1111-111111111111');\n",
+   "INSERT INTO guid1(guid_field) VALUES('{22222222-2222-2222-2222-222222222222 ');\n",
+   "-- invalid data\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-G111-111111111111');\n",
+   "INSERT INTO guid1(guid_field) VALUES('11+11111-1111-1111-1111-111111111111');\n",
+   "\n-- test non-error-throwing API\nSELECT pg_input_is_valid('11', 'uuid');\n",
+   "SELECT * FROM pg_input_error_info('11', 'uuid');\n",
+   "\n--inserting three input formats\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-1111-111111111111');\n",
+   "INSERT INTO guid1(guid_field) VALUES('{22222222-2222-2222-2222-222222222222}');\n",
+   "INSERT INTO guid1(guid_field) VALUES('3f3e3c3b3a3039383736353433a2313e');\n",
+   "\n-- retrieving the inserted data\nSELECT guid_field FROM guid1;\n",
+   "\n-- ordering test\nSELECT guid_field FROM guid1 ORDER BY guid_field ASC;\n",
+   "SELECT guid_field FROM guid1 ORDER BY guid_field DESC;\n",
+   "\n-- = operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field = '3f3e3c3b-3a30-3938-3736-353433a2313e';\n",
+   "\n-- <> operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field <> '11111111111111111111111111111111';\n",
+   "\n-- < operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field < '22222222-2222-2222-2222-222222222222';\n",
+   "\n-- <= operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field <= '22222222-2222-2222-2222-222222222222';\n",
+   "\n-- > operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field > '22222222-2222-2222-2222-222222222222';\n",
+   "\n-- >= operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field >= '22222222-2222-2222-2222-222222222222';\n",
+   "\n-- min() and max() aggregate test\nSELECT MIN(guid_field), MAX(guid_field) FROM guid1;\n",
+   "\n-- btree and hash index creation test\nCREATE INDEX guid1_btree ON guid1 USING BTREE (guid_field);\n",
+   "CREATE INDEX guid1_hash  ON guid1 USING HASH  (guid_field);\n",
+   "\n-- unique index test\nCREATE UNIQUE INDEX guid1_unique_BTREE ON guid1 USING BTREE (guid_field);\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM guid1 WHERE guid_field <> '11111111111111111111111111111111' OR\n\t\t\t\t\t\t\tguid_field <> '3f3e3c3b-3a30-3938-3736-353433a2313e';\n",
+   "EXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM guid1 WHERE guid_field <= '22222222-2222-2222-2222-222222222222' OR\n\t\t\t\t\t\t\t\t\tguid_field <= '11111111111111111111111111111111' OR\n\t\t\t\t\t\t\t\t\tguid_field <= '3f3e3c3b-3a30-3938-3736-353433a2313e';\n",
+   "EXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM guid1 WHERE guid_field = '3f3e3c3b-3a30-3938-3736-353433a2313e' OR\n\t\t\t\t\t\t\tguid_field = '11111111111111111111111111111111';\n",
+   "\n-- should fail\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-1111-111111111111');\n",
+   "\n-- check to see whether the new indexes are actually there\nSELECT count(*) FROM pg_class WHERE relkind='i' AND relname LIKE 'guid%';\n",
+   "\n-- populating the test tables with additional records\nINSERT INTO guid1(guid_field) VALUES('44444444-4444-4444-4444-444444444444');\n",
+   "INSERT INTO guid2(guid_field) VALUES('11111111-1111-1111-1111-111111111111');\n",
+   "INSERT INTO guid2(guid_field) VALUES('{22222222-2222-2222-2222-222222222222}');\n",
+   "INSERT INTO guid2(guid_field) VALUES('3f3e3c3b3a3039383736353433a2313e');\n",
+   "\n-- join test\nSELECT COUNT(*) FROM guid1 g1 INNER JOIN guid2 g2 ON g1.guid_field = g2.guid_field;\n",
+   "SELECT COUNT(*) FROM guid1 g1 LEFT JOIN guid2 g2 ON g1.guid_field = g2.guid_field WHERE g2.guid_field IS NULL;\n",
+   "\n-- generation test\nTRUNCATE guid1;\n",
+   "INSERT INTO guid1 (guid_field) VALUES (gen_random_uuid());\n",
+   "INSERT INTO guid1 (guid_field) VALUES (gen_random_uuid());\n",
+   "SELECT count(DISTINCT guid_field) FROM guid1;\n",
+   "\n-- test of uuidv4() alias\nTRUNCATE guid1;\n",
+   "INSERT INTO guid1 (guid_field) VALUES (uuidv4());\n",
+   "INSERT INTO guid1 (guid_field) VALUES (uuidv4());\n",
+   "SELECT count(DISTINCT guid_field) FROM guid1;\n",
+   "\n-- generation test for v7\nTRUNCATE guid1;\n",
+   "INSERT INTO guid1 (guid_field) VALUES (uuidv7());\n",
+   "INSERT INTO guid1 (guid_field) VALUES (uuidv7());\n",
+   "INSERT INTO guid1 (guid_field) VALUES (uuidv7(INTERVAL '1 day'));\n",
+   "SELECT count(DISTINCT guid_field) FROM guid1;\n",
+   "\n-- test sortability of v7\nINSERT INTO guid3 (guid_field) VALUES ('00000000-0000-0000-0000-000000000000'::uuid);\n",
+   "INSERT INTO guid3 (guid_field) SELECT uuidv7() FROM generate_series(1, 10);\n",
+   "INSERT INTO guid3 (guid_field) VALUES ('ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid);\n",
+   "SELECT array_agg(id ORDER BY guid_field) FROM guid3;\n",
+   "\n-- Test base32hex encoding of UUIDs and its lexicographical sorting property.\n-- COLLATE \"C\" is required to prevent buildfarm failures in non-C locales\n-- where natural language collations (such as cs_CZ) would break strict\n-- byte-wise ordering.\nSELECT array_agg(id ORDER BY guid_encoded COLLATE \"C\") FROM guid3;\n",
+   "\n-- Check the timestamp offsets for v7.\n--\n-- generate UUIDv7 values with timestamps ranging from 1970 (the Unix epoch year)\n-- to 10888 (one year before the maximum possible year), and then verify that\n-- the extracted timestamps from these UUIDv7 values have not overflowed.\nWITH uuidts AS (\n    SELECT y, ts as ts, lag(ts) OVER (ORDER BY y) AS prev_ts\n    FROM (SELECT y, uuid_extract_timestamp(uuidv7((y || ' years')::interval)) AS ts\n        FROM generate_series(1970 - extract(year from now())::int, 10888 - extract(year from now())::int) y)\n)\nSELECT y, ts, prev_ts FROM uuidts WHERE ts < prev_ts;\n",
+   "\n-- uuidv7: infinite intervals are rejected\nSELECT uuidv7('infinity'::interval);\n",
+   "SELECT uuidv7('-infinity'::interval);\n",
+   "\n-- uuidv7: timestamps before Unix epoch are rejected\nSELECT uuidv7('-1000 years'::interval);\n",
+   "\n-- uuidv7: timestamps beyond 48-bit ms field (~year 10889) are rejected\nSELECT uuidv7('9000 years'::interval);\n",
+   "\n-- uuidv7: a large but in-range forward shift is accepted\nSELECT uuid_extract_timestamp(uuidv7('1000 years'::interval)) > now() + '999 years'::interval;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "uuid"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- regression test for the uuid datatype\n-- creating test tables\nCREATE TABLE guid1\n(\n\tguid_field UUID,\n\ttext_field TEXT DEFAULT(now())\n);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE TABLE guid2\n(\n\tguid_field UUID,\n\ttext_field TEXT DEFAULT(now())\n);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE guid3\n(\n\tid SERIAL,\n\tguid_field UUID,\n\tguid_encoded text GENERATED ALWAYS AS (encode(guid_field::bytea, 'base32hex')) STORED\n);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- inserting invalid data tests\n-- too long\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-1111-111111111111F');\nERROR:  invalid input syntax for type uuid: \"11111111-1111-1111-1111-111111111111F\"\nLINE 1: INSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-111...\n                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- too short\nINSERT INTO guid1(guid_field) VALUES('{11111111-1111-1111-1111-11111111111}');\nERROR:  invalid input syntax for type uuid: \"{11111111-1111-1111-1111-11111111111}\"\nLINE 1: INSERT INTO guid1(guid_field) VALUES('{11111111-1111-1111-11...\n                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- valid data but invalid format\nINSERT INTO guid1(guid_field) VALUES('111-11111-1111-1111-1111-111111111111');\nERROR:  invalid input syntax for type uuid: \"111-11111-1111-1111-1111-111111111111\"\nLINE 1: INSERT INTO guid1(guid_field) VALUES('111-11111-1111-1111-11...\n                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "INSERT INTO guid1(guid_field) VALUES('{22222222-2222-2222-2222-222222222222 ');\nERROR:  invalid input syntax for type uuid: \"{22222222-2222-2222-2222-222222222222 \"\nLINE 1: INSERT INTO guid1(guid_field) VALUES('{22222222-2222-2222-22...\n                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- invalid data\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-G111-111111111111');\nERROR:  invalid input syntax for type uuid: \"11111111-1111-1111-G111-111111111111\"\nLINE 1: INSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-G11...\n                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "INSERT INTO guid1(guid_field) VALUES('11+11111-1111-1111-1111-111111111111');\nERROR:  invalid input syntax for type uuid: \"11+11111-1111-1111-1111-111111111111\"\nLINE 1: INSERT INTO guid1(guid_field) VALUES('11+11111-1111-1111-111...\n                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- test non-error-throwing API\nSELECT pg_input_is_valid('11', 'uuid');\n pg_input_is_valid \n-------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT * FROM pg_input_error_info('11', 'uuid');\n                 message                  | detail | hint | sql_error_code \n------------------------------------------+--------+------+----------------\n invalid input syntax for type uuid: \"11\" |        |      | 22P02\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "--inserting three input formats\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-1111-111111111111');\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "INSERT INTO guid1(guid_field) VALUES('{22222222-2222-2222-2222-222222222222}');\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "INSERT INTO guid1(guid_field) VALUES('3f3e3c3b3a3039383736353433a2313e');\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- retrieving the inserted data\nSELECT guid_field FROM guid1;\n              guid_field              \n--------------------------------------\n 11111111-1111-1111-1111-111111111111\n 22222222-2222-2222-2222-222222222222\n 3f3e3c3b-3a30-3938-3736-353433a2313e\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- ordering test\nSELECT guid_field FROM guid1 ORDER BY guid_field ASC;\n              guid_field              \n--------------------------------------\n 11111111-1111-1111-1111-111111111111\n 22222222-2222-2222-2222-222222222222\n 3f3e3c3b-3a30-3938-3736-353433a2313e\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT guid_field FROM guid1 ORDER BY guid_field DESC;\n              guid_field              \n--------------------------------------\n 3f3e3c3b-3a30-3938-3736-353433a2313e\n 22222222-2222-2222-2222-222222222222\n 11111111-1111-1111-1111-111111111111\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- = operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field = '3f3e3c3b-3a30-3938-3736-353433a2313e';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- <> operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field <> '11111111111111111111111111111111';\n count \n-------\n     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- < operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field < '22222222-2222-2222-2222-222222222222';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- <= operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field <= '22222222-2222-2222-2222-222222222222';\n count \n-------\n     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "-- > operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field > '22222222-2222-2222-2222-222222222222';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- >= operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field >= '22222222-2222-2222-2222-222222222222';\n count \n-------\n     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- min() and max() aggregate test\nSELECT MIN(guid_field), MAX(guid_field) FROM guid1;\n                 min                  |                 max                  \n--------------------------------------+--------------------------------------\n 11111111-1111-1111-1111-111111111111 | 3f3e3c3b-3a30-3938-3736-353433a2313e\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- btree and hash index creation test\nCREATE INDEX guid1_btree ON guid1 USING BTREE (guid_field);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "CREATE INDEX guid1_hash  ON guid1 USING HASH  (guid_field);\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "-- unique index test\nCREATE UNIQUE INDEX guid1_unique_BTREE ON guid1 USING BTREE (guid_field);\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM guid1 WHERE guid_field <> '11111111111111111111111111111111' OR\n\t\t\t\t\t\t\tguid_field <> '3f3e3c3b-3a30-3938-3736-353433a2313e';\n                                                                   QUERY PLAN                                                                   \n------------------------------------------------------------------------------------------------------------------------------------------------\n Aggregate\n   ->  Seq Scan on guid1\n         Filter: ((guid_field <> '11111111-1111-1111-1111-111111111111'::uuid) OR (guid_field <> '3f3e3c3b-3a30-3938-3736-353433a2313e'::uuid))\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM guid1 WHERE guid_field <= '22222222-2222-2222-2222-222222222222' OR\n\t\t\t\t\t\t\t\t\tguid_field <= '11111111111111111111111111111111' OR\n\t\t\t\t\t\t\t\t\tguid_field <= '3f3e3c3b-3a30-3938-3736-353433a2313e';\n                                                                                                   QUERY PLAN                                                                                                   \n----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n Aggregate\n   ->  Seq Scan on guid1\n         Filter: ((guid_field <= '22222222-2222-2222-2222-222222222222'::uuid) OR (guid_field <= '11111111-1111-1111-1111-111111111111'::uuid) OR (guid_field <= '3f3e3c3b-3a30-3938-3736-353433a2313e'::uuid))\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM guid1 WHERE guid_field = '3f3e3c3b-3a30-3938-3736-353433a2313e' OR\n\t\t\t\t\t\t\tguid_field = '11111111111111111111111111111111';\n                                                                  QUERY PLAN                                                                  \n----------------------------------------------------------------------------------------------------------------------------------------------\n Aggregate\n   ->  Seq Scan on guid1\n         Filter: ((guid_field = '3f3e3c3b-3a30-3938-3736-353433a2313e'::uuid) OR (guid_field = '11111111-1111-1111-1111-111111111111'::uuid))\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- should fail\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-1111-111111111111');\nERROR:  duplicate key value violates unique constraint \"guid1_unique_btree\"\nDETAIL:  Key (guid_field)=(11111111-1111-1111-1111-111111111111) already exists.\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- check to see whether the new indexes are actually there\nSELECT count(*) FROM pg_class WHERE relkind='i' AND relname LIKE 'guid%';\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- populating the test tables with additional records\nINSERT INTO guid1(guid_field) VALUES('44444444-4444-4444-4444-444444444444');\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO guid2(guid_field) VALUES('11111111-1111-1111-1111-111111111111');\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "INSERT INTO guid2(guid_field) VALUES('{22222222-2222-2222-2222-222222222222}');\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "INSERT INTO guid2(guid_field) VALUES('3f3e3c3b3a3039383736353433a2313e');\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- join test\nSELECT COUNT(*) FROM guid1 g1 INNER JOIN guid2 g2 ON g1.guid_field = g2.guid_field;\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT COUNT(*) FROM guid1 g1 LEFT JOIN guid2 g2 ON g1.guid_field = g2.guid_field WHERE g2.guid_field IS NULL;\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- generation test\nTRUNCATE guid1;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "INSERT INTO guid1 (guid_field) VALUES (gen_random_uuid());\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "INSERT INTO guid1 (guid_field) VALUES (gen_random_uuid());\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "SELECT count(DISTINCT guid_field) FROM guid1;\n count \n-------\n     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "-- test of uuidv4() alias\nTRUNCATE guid1;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "INSERT INTO guid1 (guid_field) VALUES (uuidv4());\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "INSERT INTO guid1 (guid_field) VALUES (uuidv4());\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "SELECT count(DISTINCT guid_field) FROM guid1;\n count \n-------\n     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "-- generation test for v7\nTRUNCATE guid1;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "INSERT INTO guid1 (guid_field) VALUES (uuidv7());\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "INSERT INTO guid1 (guid_field) VALUES (uuidv7());\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "INSERT INTO guid1 (guid_field) VALUES (uuidv7(INTERVAL '1 day'));\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT count(DISTINCT guid_field) FROM guid1;\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "-- test sortability of v7\nINSERT INTO guid3 (guid_field) VALUES ('00000000-0000-0000-0000-000000000000'::uuid);\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "INSERT INTO guid3 (guid_field) SELECT uuidv7() FROM generate_series(1, 10);\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "INSERT INTO guid3 (guid_field) VALUES ('ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid);\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SELECT array_agg(id ORDER BY guid_field) FROM guid3;\n          array_agg           \n------------------------------\n {1,2,3,4,5,6,7,8,9,10,11,12}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- Test base32hex encoding of UUIDs and its lexicographical sorting property.\n-- COLLATE \"C\" is required to prevent buildfarm failures in non-C locales\n-- where natural language collations (such as cs_CZ) would break strict\n-- byte-wise ordering.\nSELECT array_agg(id ORDER BY guid_encoded COLLATE \"C\") FROM guid3;\n          array_agg           \n------------------------------\n {1,2,3,4,5,6,7,8,9,10,11,12}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- Check the timestamp offsets for v7.\n--\n-- generate UUIDv7 values with timestamps ranging from 1970 (the Unix epoch year)\n-- to 10888 (one year before the maximum possible year), and then verify that\n-- the extracted timestamps from these UUIDv7 values have not overflowed.\nWITH uuidts AS (\n    SELECT y, ts as ts, lag(ts) OVER (ORDER BY y) AS prev_ts\n    FROM (SELECT y, uuid_extract_timestamp(uuidv7((y || ' years')::interval)) AS ts\n        FROM generate_series(1970 - extract(year from now())::int, 10888 - extract(year from now())::int) y)\n)\nSELECT y, ts, prev_ts FROM uuidts WHERE ts < prev_ts;\n y | ts | prev_ts \n---+----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "-- uuidv7: infinite intervals are rejected\nSELECT uuidv7('infinity'::interval);\nERROR:  interval out of range for UUID version 7\nDETAIL:  UUID version 7 does not support infinite intervals.\n",
+    "judged": true
+   },
+   {
+    "step": 58,
+    "expected": "SELECT uuidv7('-infinity'::interval);\nERROR:  interval out of range for UUID version 7\nDETAIL:  UUID version 7 does not support infinite intervals.\n",
+    "judged": true
+   },
+   {
+    "step": 59,
+    "expected": "-- uuidv7: timestamps before Unix epoch are rejected\nSELECT uuidv7('-1000 years'::interval);\nERROR:  timestamp out of range for UUID version 7\nDETAIL:  UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889.\n",
+    "judged": true
+   },
+   {
+    "step": 60,
+    "expected": "-- uuidv7: timestamps beyond 48-bit ms field (~year 10889) are rejected\nSELECT uuidv7('9000 years'::interval);\nERROR:  timestamp out of range for UUID version 7\nDETAIL:  UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889.\n",
+    "judged": true
+   },
+   {
+    "step": 61,
+    "expected": "-- uuidv7: a large but in-range forward shift is accepted\nSELECT uuid_extract_timestamp(uuidv7('1000 years'::interval)) > now() + '999 years'::interval;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "7575215e0b9cf56340ea5fc202fa45f7613852c9",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- regression test for the uuid datatype\n-- creating test tables\nCREATE TABLE guid1\n(\n\tguid_field UUID,\n\ttext_field TEXT DEFAULT(now())\n);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "CREATE TABLE guid2\n(\n\tguid_field UUID,\n\ttext_field TEXT DEFAULT(now())\n);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE TABLE guid3\n(\n\tid SERIAL,\n\tguid_field UUID,\n\tguid_encoded text GENERATED ALWAYS AS (encode(guid_field::bytea, 'base32hex')) STORED\n);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- inserting invalid data tests\n-- too long\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-1111-111111111111F');\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "-- too short\nINSERT INTO guid1(guid_field) VALUES('{11111111-1111-1111-1111-11111111111}');\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "-- valid data but invalid format\nINSERT INTO guid1(guid_field) VALUES('111-11111-1111-1111-1111-111111111111');\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "INSERT INTO guid1(guid_field) VALUES('{22222222-2222-2222-2222-222222222222 ');\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "-- invalid data\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-G111-111111111111');\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "INSERT INTO guid1(guid_field) VALUES('11+11111-1111-1111-1111-111111111111');\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- test non-error-throwing API\nSELECT pg_input_is_valid('11', 'uuid');\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT * FROM pg_input_error_info('11', 'uuid');\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n--inserting three input formats\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-1111-111111111111');\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "INSERT INTO guid1(guid_field) VALUES('{22222222-2222-2222-2222-222222222222}');\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "INSERT INTO guid1(guid_field) VALUES('3f3e3c3b3a3039383736353433a2313e');\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- retrieving the inserted data\nSELECT guid_field FROM guid1;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- ordering test\nSELECT guid_field FROM guid1 ORDER BY guid_field ASC;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT guid_field FROM guid1 ORDER BY guid_field DESC;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- = operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field = '3f3e3c3b-3a30-3938-3736-353433a2313e';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- <> operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field <> '11111111111111111111111111111111';\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- < operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field < '22222222-2222-2222-2222-222222222222';\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\n-- <= operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field <= '22222222-2222-2222-2222-222222222222';\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n-- > operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field > '22222222-2222-2222-2222-222222222222';\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- >= operator test\nSELECT COUNT(*) FROM guid1 WHERE guid_field >= '22222222-2222-2222-2222-222222222222';\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- min() and max() aggregate test\nSELECT MIN(guid_field), MAX(guid_field) FROM guid1;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n-- btree and hash index creation test\nCREATE INDEX guid1_btree ON guid1 USING BTREE (guid_field);\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "CREATE INDEX guid1_hash  ON guid1 USING HASH  (guid_field);\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n-- unique index test\nCREATE UNIQUE INDEX guid1_unique_BTREE ON guid1 USING BTREE (guid_field);\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM guid1 WHERE guid_field <> '11111111111111111111111111111111' OR\n\t\t\t\t\t\t\tguid_field <> '3f3e3c3b-3a30-3938-3736-353433a2313e';\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM guid1 WHERE guid_field <= '22222222-2222-2222-2222-222222222222' OR\n\t\t\t\t\t\t\t\t\tguid_field <= '11111111111111111111111111111111' OR\n\t\t\t\t\t\t\t\t\tguid_field <= '3f3e3c3b-3a30-3938-3736-353433a2313e';\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM guid1 WHERE guid_field = '3f3e3c3b-3a30-3938-3736-353433a2313e' OR\n\t\t\t\t\t\t\tguid_field = '11111111111111111111111111111111';\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- should fail\nINSERT INTO guid1(guid_field) VALUES('11111111-1111-1111-1111-111111111111');\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- check to see whether the new indexes are actually there\nSELECT count(*) FROM pg_class WHERE relkind='i' AND relname LIKE 'guid%';\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- populating the test tables with additional records\nINSERT INTO guid1(guid_field) VALUES('44444444-4444-4444-4444-444444444444');\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "INSERT INTO guid2(guid_field) VALUES('11111111-1111-1111-1111-111111111111');\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "INSERT INTO guid2(guid_field) VALUES('{22222222-2222-2222-2222-222222222222}');\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "INSERT INTO guid2(guid_field) VALUES('3f3e3c3b3a3039383736353433a2313e');\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n-- join test\nSELECT COUNT(*) FROM guid1 g1 INNER JOIN guid2 g2 ON g1.guid_field = g2.guid_field;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SELECT COUNT(*) FROM guid1 g1 LEFT JOIN guid2 g2 ON g1.guid_field = g2.guid_field WHERE g2.guid_field IS NULL;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- generation test\nTRUNCATE guid1;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "INSERT INTO guid1 (guid_field) VALUES (gen_random_uuid());\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "INSERT INTO guid1 (guid_field) VALUES (gen_random_uuid());\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SELECT count(DISTINCT guid_field) FROM guid1;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n-- test of uuidv4() alias\nTRUNCATE guid1;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "INSERT INTO guid1 (guid_field) VALUES (uuidv4());\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "INSERT INTO guid1 (guid_field) VALUES (uuidv4());\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT count(DISTINCT guid_field) FROM guid1;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- generation test for v7\nTRUNCATE guid1;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "INSERT INTO guid1 (guid_field) VALUES (uuidv7());\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "INSERT INTO guid1 (guid_field) VALUES (uuidv7());\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "INSERT INTO guid1 (guid_field) VALUES (uuidv7(INTERVAL '1 day'));\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT count(DISTINCT guid_field) FROM guid1;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\n-- test sortability of v7\nINSERT INTO guid3 (guid_field) VALUES ('00000000-0000-0000-0000-000000000000'::uuid);\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "INSERT INTO guid3 (guid_field) SELECT uuidv7() FROM generate_series(1, 10);\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "INSERT INTO guid3 (guid_field) VALUES ('ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid);\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT array_agg(id ORDER BY guid_field) FROM guid3;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- Test base32hex encoding of UUIDs and its lexicographical sorting property.\n-- COLLATE \"C\" is required to prevent buildfarm failures in non-C locales\n-- where natural language collations (such as cs_CZ) would break strict\n-- byte-wise ordering.\nSELECT array_agg(id ORDER BY guid_encoded COLLATE \"C\") FROM guid3;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- Check the timestamp offsets for v7.\n--\n-- generate UUIDv7 values with timestamps ranging from 1970 (the Unix epoch year)\n-- to 10888 (one year before the maximum possible year), and then verify that\n-- the extracted timestamps from these UUIDv7 values have not overflowed.\nWITH uuidts AS (\n    SELECT y, ts as ts, lag(ts) OVER (ORDER BY y) AS prev_ts\n    FROM (SELECT y, uuid_extract_timestamp(uuidv7((y || ' years')::interval)) AS ts\n        FROM generate_series(1970 - extract(year from now())::int, 10888 - extract(year from now())::int) y)\n)\nSELECT y, ts, prev_ts FROM uuidts WHERE ts < prev_ts;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\n-- uuidv7: infinite intervals are rejected\nSELECT uuidv7('infinity'::interval);\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT uuidv7('-infinity'::interval);\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- uuidv7: timestamps before Unix epoch are rejected\nSELECT uuidv7('-1000 years'::interval);\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- uuidv7: timestamps beyond 48-bit ms field (~year 10889) are rejected\nSELECT uuidv7('9000 years'::interval);\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- uuidv7: a large but in-range forward shift is accepted\nSELECT uuid_extract_timestamp(uuidv7('1000 years'::interval)) > now() + '999 years'::interval;\n",
+   "offset": 155
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/uuid.out\", \"first_judged_line\": 145, \"judged_steps\": [57, 58, 59, 60, 61], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [], \"setup_files\": [], \"steps_lines\": [1, 157], \"test_file\": \"src/test/regress/sql/uuid.sql\", \"unechoed_steps\": []}"
+}

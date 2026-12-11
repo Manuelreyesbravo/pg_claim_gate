@@ -1,0 +1,901 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-45ff0b4a317f",
+ "source": {
+  "kind": "git",
+  "commit": "45ff0b4a317f14539567a3500eb41ec8b06cde3d",
+  "date": "2026-11-03T09:45:51+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Make Memoize cache keys only of Params from outer query levels",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- Perform tests on the Memoize node.\n\n-- The cache hits/misses/evictions from the Memoize node can vary between\n-- machines.  Let's just replace the number with an 'N'.  In order to allow us\n-- to perform validation when the measure was zero, we replace a zero value\n-- with \"Zero\".  All other numbers are replaced with 'N'.\ncreate function explain_memoize(query text, hide_hitmiss bool) returns setof text\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\nbegin\n    for ln in\n        execute format('explain (analyze, costs off, summary off, timing off, buffers off) %s',\n            query)\n    loop\n        if hide_hitmiss = true then\n                ln := regexp_replace(ln, 'Hits: 0', 'Hits: Zero');\n                ln := regexp_replace(ln, 'Hits: \\d+', 'Hits: N');\n                ln := regexp_replace(ln, 'Misses: 0', 'Misses: Zero');\n                ln := regexp_replace(ln, 'Misses: \\d+', 'Misses: N');\n        end if;\n        ln := regexp_replace(ln, 'Evictions: 0', 'Evictions: Zero');\n        ln := regexp_replace(ln, 'Evictions: \\d+', 'Evictions: N');\n        ln := regexp_replace(ln, 'Memory Usage: \\d+', 'Memory Usage: N');\n        ln := regexp_replace(ln, 'Heap Fetches: \\d+', 'Heap Fetches: N');\n        ln := regexp_replace(ln, 'loops=\\d+', 'loops=N');\n        ln := regexp_replace(ln, 'Index Searches: \\d+', 'Index Searches: N');\n        ln := regexp_replace(ln, 'Memory: \\d+kB', 'Memory: NkB');\n        return next ln;\n    end loop;\nend;\n$$;\n",
+   "\n-- Ensure we get a memoize node on the inner side of the nested loop\nSET enable_hashjoin TO off;\n",
+   "SET enable_bitmapscan TO off;\n",
+   "\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;', false);\n",
+   "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;\n",
+   "\n-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;', false);\n",
+   "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;\n",
+   "\n-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;', false);\n",
+   "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;\n",
+   "\n-- Try with LATERAL references within PlaceHolderVars\nSELECT explain_memoize('\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.two+1 AS c1, t2.unique1 AS c2 FROM tenk1 t2) s ON TRUE\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;', false);\n",
+   "\n-- And check we get the expected results.\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.two+1 AS c1, t2.unique1 AS c2 FROM tenk1 t2) s ON TRUE\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;\n",
+   "\n-- Ensure we do not omit the cache keys from PlaceHolderVars\nSELECT explain_memoize('\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.twenty AS c1, t2.unique1 AS c2, t2.two FROM tenk1 t2) s\nON t1.two = s.two\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;', false);\n",
+   "\n-- And check we get the expected results.\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.twenty AS c1, t2.unique1 AS c2, t2.two FROM tenk1 t2) s\nON t1.two = s.two\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;\n",
+   "\nSET enable_mergejoin TO off;\n",
+   "\n-- Test for varlena datatype with expr evaluation\nCREATE TABLE expr_key (x numeric, t text);\n",
+   "INSERT INTO expr_key (x, t)\nSELECT d1::numeric, d1::text FROM (\n    SELECT round((d / pi())::numeric, 7) AS d1 FROM generate_series(1, 20) AS d\n) t;\n",
+   "\n-- duplicate rows so we get some cache hits\nINSERT INTO expr_key SELECT * FROM expr_key;\n",
+   "\nCREATE INDEX expr_key_idx_x_t ON expr_key (x, t);\n",
+   "VACUUM ANALYZE expr_key;\n",
+   "\n-- Ensure we get we get a cache miss and hit for each of the 20 distinct values\nSELECT explain_memoize('\nSELECT * FROM expr_key t1 INNER JOIN expr_key t2\nON t1.x = t2.t::numeric AND t1.t::numeric = t2.x;', false);\n",
+   "\nDROP TABLE expr_key;\n",
+   "\n-- Reduce work_mem and hash_mem_multiplier so that we see some cache evictions\nSET work_mem TO '64kB';\n",
+   "SET hash_mem_multiplier TO 1.0;\n",
+   "-- Ensure we get some evictions.  We're unable to validate the hits and misses\n-- here as the number of entries that fit in the cache at once will vary\n-- between different machines.\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t1.unique1),SUM(t1.ten) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.thousand\nWHERE t2.unique1 < 1200;', true);\n",
+   "\nCREATE TABLE flt (f float);\n",
+   "CREATE INDEX flt_f_idx ON flt (f);\n",
+   "INSERT INTO flt VALUES('-0.0'::float),('+0.0'::float);\n",
+   "ANALYZE flt;\n",
+   "\nSET enable_seqscan TO off;\n",
+   "SET enable_material TO off;\n",
+   "\n-- Ensure memoize operates in logical mode\nSELECT explain_memoize('\nSELECT * FROM flt f1 INNER JOIN flt f2 ON f1.f = f2.f;', false);\n",
+   "\n-- Ensure memoize operates in binary mode\nSELECT explain_memoize('\nSELECT * FROM flt f1 INNER JOIN flt f2 ON f1.f >= f2.f;', false);\n",
+   "\nDROP TABLE flt;\n",
+   "\n-- Exercise Memoize in binary mode with a large fixed width type and a\n-- varlena type.\nCREATE TABLE strtest (n name, t text);\n",
+   "CREATE INDEX strtest_n_idx ON strtest (n);\n",
+   "CREATE INDEX strtest_t_idx ON strtest (t);\n",
+   "INSERT INTO strtest VALUES('one','one'),('two','two'),('three',repeat(fipshash('three'),100));\n",
+   "-- duplicate rows so we get some cache hits\nINSERT INTO strtest SELECT * FROM strtest;\n",
+   "ANALYZE strtest;\n",
+   "\n-- Ensure we get 3 hits and 3 misses\nSELECT explain_memoize('\nSELECT * FROM strtest s1 INNER JOIN strtest s2 ON s1.n >= s2.n;', false);\n",
+   "\n-- Ensure we get 3 hits and 3 misses\nSELECT explain_memoize('\nSELECT * FROM strtest s1 INNER JOIN strtest s2 ON s1.t >= s2.t;', false);\n",
+   "\nDROP TABLE strtest;\n",
+   "\n-- Ensure memoize works with partitionwise join\nSET enable_partitionwise_join TO on;\n",
+   "\nCREATE TABLE prt (a int) PARTITION BY RANGE(a);\n",
+   "CREATE TABLE prt_p1 PARTITION OF prt FOR VALUES FROM (0) TO (10);\n",
+   "CREATE TABLE prt_p2 PARTITION OF prt FOR VALUES FROM (10) TO (20);\n",
+   "INSERT INTO prt VALUES (0), (0), (0), (0);\n",
+   "INSERT INTO prt VALUES (10), (10), (10), (10);\n",
+   "CREATE INDEX iprt_p1_a ON prt_p1 (a);\n",
+   "CREATE INDEX iprt_p2_a ON prt_p2 (a);\n",
+   "ANALYZE prt;\n",
+   "\nSELECT explain_memoize('\nSELECT * FROM prt t1 INNER JOIN prt t2 ON t1.a = t2.a;', false);\n",
+   "\n-- Ensure memoize works with parameterized union-all Append path\nSET enable_partitionwise_join TO off;\n",
+   "\nSELECT explain_memoize('\nSELECT * FROM prt_p1 t1 INNER JOIN\n(SELECT * FROM prt_p1 UNION ALL SELECT * FROM prt_p2) t2\nON t1.a = t2.a;', false);\n",
+   "\nDROP TABLE prt;\n",
+   "\nRESET enable_partitionwise_join;\n",
+   "\n-- Ensure Params which are part of the base quals are also added as a cache\n-- key.\n\n-- Ensure we get a Memoize plan with the Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT unique1 FROM tenk1 t0\nWHERE unique1 < 3\n  AND EXISTS (\n\tSELECT 1 FROM tenk1 t1\n\tINNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred\n\tWHERE t0.ten = t1.twenty AND t0.two <> t2.four OFFSET 0);\n",
+   "\n-- Ensure the above query returns the correct result\nSELECT unique1 FROM tenk1 t0\nWHERE unique1 < 3\n  AND EXISTS (\n\tSELECT 1 FROM tenk1 t1\n\tINNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred\n\tWHERE t0.ten = t1.twenty AND t0.two <> t2.four OFFSET 0);\n",
+   "\n-- Ensure a Param which is buried inside a larger cache key expression is made\n-- a cache key by itself too.\n\n-- Ensure we get a Memoize plan with both cache keys\nEXPLAIN (COSTS OFF)\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred + t0.ten\n          WHERE t1.twenty = t0.ten) AS c\n  FROM tenk1 t0 WHERE t0.unique1 < 2) s;\n",
+   "\n-- Ensure the above query returns the correct result\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred + t0.ten\n          WHERE t1.twenty = t0.ten) AS c\n  FROM tenk1 t0 WHERE t0.unique1 < 2) s;\n",
+   "\n-- Ensure a buried Param which can't be made a cache key, here of type point,\n-- still purges the cache when it changes.\n\n-- Ensure we get a Memoize plan without the Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2\n          ON t1.unique1 = t2.hundred + (t0.p <-> point '(0,0)')::int\n          WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c\n  FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;\n",
+   "\n-- Ensure the above query returns the correct result\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2\n          ON t1.unique1 = t2.hundred + (t0.p <-> point '(0,0)')::int\n          WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c\n  FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;\n",
+   "\n-- Ensure an external Param inside a cache key isn't mistaken for the executor\n-- Param of the same number.  The initplan takes executor Param 0, so the\n-- point Param gets number 1, the same as $1.\nSET plan_cache_mode TO force_generic_plan;\n",
+   "PREPARE memoize_extern_param(int) AS\nSELECT sum(c) FROM (\n  SELECT (SELECT sum(t1.unique1) FROM tenk1 t1\n          INNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred + $1\n                              AND t2.hundred >= (SELECT 0)\n          WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c\n  FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;\n",
+   "\n-- Ensure we get a Memoize plan with the external Param in the cache key\nEXPLAIN (COSTS OFF) EXECUTE memoize_extern_param(0);\n",
+   "\n-- Ensure the above query returns the correct result\nEXECUTE memoize_extern_param(0);\n",
+   "\nDEALLOCATE memoize_extern_param;\n",
+   "RESET plan_cache_mode;\n",
+   "\n-- Ensure an initplan's output Param isn't made a cache key, as that would run\n-- the initplan where it's not needed.\n\n-- Ensure we get a Memoize plan without the initplan Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = COALESCE(t2.twenty, (SELECT 1 / unique1 FROM tenk1 WHERE unique1 = 0));\n",
+   "\n-- Ensure the above query doesn't run the initplan\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = COALESCE(t2.twenty, (SELECT 1 / unique1 FROM tenk1 WHERE unique1 = 0));\n",
+   "\n-- Ensure a SubPlan's output Param isn't made a cache key, as it has no value\n-- outside the SubPlan.\n\n-- Ensure we get a Memoize plan without the SubPlan Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = CASE WHEN t2.twenty < ALL (SELECT 10000) THEN t2.twenty END;\n",
+   "\n-- Ensure the above query returns the correct result\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = CASE WHEN t2.twenty < ALL (SELECT 10000) THEN t2.twenty END;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "memoize"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- Perform tests on the Memoize node.\n-- The cache hits/misses/evictions from the Memoize node can vary between\n-- machines.  Let's just replace the number with an 'N'.  In order to allow us\n-- to perform validation when the measure was zero, we replace a zero value\n-- with \"Zero\".  All other numbers are replaced with 'N'.\ncreate function explain_memoize(query text, hide_hitmiss bool) returns setof text\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\nbegin\n    for ln in\n        execute format('explain (analyze, costs off, summary off, timing off, buffers off) %s',\n            query)\n    loop\n        if hide_hitmiss = true then\n                ln := regexp_replace(ln, 'Hits: 0', 'Hits: Zero');\n                ln := regexp_replace(ln, 'Hits: \\d+', 'Hits: N');\n                ln := regexp_replace(ln, 'Misses: 0', 'Misses: Zero');\n                ln := regexp_replace(ln, 'Misses: \\d+', 'Misses: N');\n        end if;\n        ln := regexp_replace(ln, 'Evictions: 0', 'Evictions: Zero');\n        ln := regexp_replace(ln, 'Evictions: \\d+', 'Evictions: N');\n        ln := regexp_replace(ln, 'Memory Usage: \\d+', 'Memory Usage: N');\n        ln := regexp_replace(ln, 'Heap Fetches: \\d+', 'Heap Fetches: N');\n        ln := regexp_replace(ln, 'loops=\\d+', 'loops=N');\n        ln := regexp_replace(ln, 'Index Searches: \\d+', 'Index Searches: N');\n        ln := regexp_replace(ln, 'Memory: \\d+kB', 'Memory: NkB');\n        return next ln;\n    end loop;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- Ensure we get a memoize node on the inner side of the nested loop\nSET enable_hashjoin TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SET enable_bitmapscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT explain_memoize('\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;', false);\n                                       explain_memoize                                        \n----------------------------------------------------------------------------------------------\n Aggregate (actual rows=1.00 loops=N)\n   ->  Nested Loop (actual rows=1000.00 loops=N)\n         ->  Seq Scan on tenk1 t2 (actual rows=1000.00 loops=N)\n               Filter: (unique1 < 1000)\n               Rows Removed by Filter: 9000\n         ->  Memoize (actual rows=1.00 loops=N)\n               Cache Key: t2.twenty\n               Cache Mode: logical\n               Hits: 980  Misses: 20  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Index Only Scan using tenk1_unique1 on tenk1 t1 (actual rows=1.00 loops=N)\n                     Index Cond: (unique1 = t2.twenty)\n                     Heap Fetches: N\n                     Index Searches: N\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- And check we get the expected results.\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;\n count |        avg         \n-------+--------------------\n  1000 | 9.5000000000000000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;', false);\n                                       explain_memoize                                        \n----------------------------------------------------------------------------------------------\n Aggregate (actual rows=1.00 loops=N)\n   ->  Nested Loop (actual rows=1000.00 loops=N)\n         ->  Seq Scan on tenk1 t1 (actual rows=1000.00 loops=N)\n               Filter: (unique1 < 1000)\n               Rows Removed by Filter: 9000\n         ->  Memoize (actual rows=1.00 loops=N)\n               Cache Key: t1.twenty\n               Cache Mode: binary\n               Hits: 980  Misses: 20  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Index Only Scan using tenk1_unique1 on tenk1 t2 (actual rows=1.00 loops=N)\n                     Index Cond: (unique1 = t1.twenty)\n                     Heap Fetches: N\n                     Index Searches: N\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;\n count |        avg         \n-------+--------------------\n  1000 | 9.5000000000000000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;', false);\n                                         explain_memoize                                         \n-------------------------------------------------------------------------------------------------\n Aggregate (actual rows=1.00 loops=N)\n   ->  Nested Loop Left Join (actual rows=20.00 loops=N)\n         ->  Index Scan using tenk1_unique1 on tenk1 t1 (actual rows=10.00 loops=N)\n               Index Cond: (unique1 < 10)\n               Index Searches: N\n         ->  Memoize (actual rows=2.00 loops=N)\n               Cache Key: t1.two\n               Cache Mode: binary\n               Hits: 8  Misses: 2  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Subquery Scan on t2 (actual rows=2.00 loops=N)\n                     Filter: (t1.two = t2.two)\n                     Rows Removed by Filter: 2\n                     ->  Index Scan using tenk1_unique1 on tenk1 t2_1 (actual rows=4.00 loops=N)\n                           Index Cond: (unique1 < 4)\n                           Index Searches: N\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;\n count |          avg           \n-------+------------------------\n    20 | 0.50000000000000000000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- Try with LATERAL references within PlaceHolderVars\nSELECT explain_memoize('\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.two+1 AS c1, t2.unique1 AS c2 FROM tenk1 t2) s ON TRUE\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;', false);\n                                       explain_memoize                                        \n----------------------------------------------------------------------------------------------\n Aggregate (actual rows=1.00 loops=N)\n   ->  Nested Loop (actual rows=1000.00 loops=N)\n         ->  Seq Scan on tenk1 t1 (actual rows=1000.00 loops=N)\n               Filter: (unique1 < 1000)\n               Rows Removed by Filter: 9000\n         ->  Memoize (actual rows=1.00 loops=N)\n               Cache Key: (t1.two + 1)\n               Cache Mode: binary\n               Hits: 998  Misses: 2  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Index Only Scan using tenk1_unique1 on tenk1 t2 (actual rows=1.00 loops=N)\n                     Filter: ((t1.two + 1) = unique1)\n                     Rows Removed by Filter: 9999\n                     Heap Fetches: N\n                     Index Searches: N\n(14 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- And check we get the expected results.\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.two+1 AS c1, t2.unique1 AS c2 FROM tenk1 t2) s ON TRUE\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;\n count |        avg         \n-------+--------------------\n  1000 | 9.5000000000000000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- Ensure we do not omit the cache keys from PlaceHolderVars\nSELECT explain_memoize('\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.twenty AS c1, t2.unique1 AS c2, t2.two FROM tenk1 t2) s\nON t1.two = s.two\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;', false);\n                                    explain_memoize                                    \n---------------------------------------------------------------------------------------\n Aggregate (actual rows=1.00 loops=N)\n   ->  Nested Loop (actual rows=1000.00 loops=N)\n         ->  Seq Scan on tenk1 t1 (actual rows=1000.00 loops=N)\n               Filter: (unique1 < 1000)\n               Rows Removed by Filter: 9000\n         ->  Memoize (actual rows=1.00 loops=N)\n               Cache Key: t1.two, t1.twenty\n               Cache Mode: binary\n               Hits: 980  Misses: 20  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Seq Scan on tenk1 t2 (actual rows=1.00 loops=N)\n                     Filter: ((t1.twenty = unique1) AND (t1.two = two))\n                     Rows Removed by Filter: 9999\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- And check we get the expected results.\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.twenty AS c1, t2.unique1 AS c2, t2.two FROM tenk1 t2) s\nON t1.two = s.two\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;\n count |        avg         \n-------+--------------------\n  1000 | 9.5000000000000000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SET enable_mergejoin TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- Test for varlena datatype with expr evaluation\nCREATE TABLE expr_key (x numeric, t text);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "INSERT INTO expr_key (x, t)\nSELECT d1::numeric, d1::text FROM (\n    SELECT round((d / pi())::numeric, 7) AS d1 FROM generate_series(1, 20) AS d\n) t;\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- duplicate rows so we get some cache hits\nINSERT INTO expr_key SELECT * FROM expr_key;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "CREATE INDEX expr_key_idx_x_t ON expr_key (x, t);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "VACUUM ANALYZE expr_key;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- Ensure we get we get a cache miss and hit for each of the 20 distinct values\nSELECT explain_memoize('\nSELECT * FROM expr_key t1 INNER JOIN expr_key t2\nON t1.x = t2.t::numeric AND t1.t::numeric = t2.x;', false);\n                                       explain_memoize                                        \n----------------------------------------------------------------------------------------------\n Nested Loop (actual rows=80.00 loops=N)\n   ->  Seq Scan on expr_key t1 (actual rows=40.00 loops=N)\n   ->  Memoize (actual rows=2.00 loops=N)\n         Cache Key: t1.x, (t1.t)::numeric\n         Cache Mode: logical\n         Hits: 20  Misses: 20  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n         ->  Index Only Scan using expr_key_idx_x_t on expr_key t2 (actual rows=2.00 loops=N)\n               Index Cond: (x = (t1.t)::numeric)\n               Filter: (t1.x = (t)::numeric)\n               Heap Fetches: N\n               Index Searches: N\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "DROP TABLE expr_key;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "-- Reduce work_mem and hash_mem_multiplier so that we see some cache evictions\nSET work_mem TO '64kB';\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SET hash_mem_multiplier TO 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- Ensure we get some evictions.  We're unable to validate the hits and misses\n-- here as the number of entries that fit in the cache at once will vary\n-- between different machines.\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t1.unique1),SUM(t1.ten) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.thousand\nWHERE t2.unique1 < 1200;', true);\n                                     explain_memoize                                     \n-----------------------------------------------------------------------------------------\n Aggregate (actual rows=1.00 loops=N)\n   ->  Nested Loop (actual rows=1200.00 loops=N)\n         ->  Seq Scan on tenk1 t2 (actual rows=1200.00 loops=N)\n               Filter: (unique1 < 1200)\n               Rows Removed by Filter: 8800\n         ->  Memoize (actual rows=1.00 loops=N)\n               Cache Key: t2.thousand\n               Cache Mode: logical\n               Hits: N  Misses: N  Evictions: N  Overflows: 0  Memory Usage: NkB\n               ->  Index Scan using tenk1_unique1 on tenk1 t1 (actual rows=1.00 loops=N)\n                     Index Cond: (unique1 = t2.thousand)\n                     Index Searches: N\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "CREATE TABLE flt (f float);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "CREATE INDEX flt_f_idx ON flt (f);\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "INSERT INTO flt VALUES('-0.0'::float),('+0.0'::float);\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "ANALYZE flt;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SET enable_seqscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SET enable_material TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- Ensure memoize operates in logical mode\nSELECT explain_memoize('\nSELECT * FROM flt f1 INNER JOIN flt f2 ON f1.f = f2.f;', false);\n                                 explain_memoize                                  \n----------------------------------------------------------------------------------\n Nested Loop (actual rows=4.00 loops=N)\n   ->  Index Only Scan using flt_f_idx on flt f1 (actual rows=2.00 loops=N)\n         Heap Fetches: N\n         Index Searches: N\n   ->  Memoize (actual rows=2.00 loops=N)\n         Cache Key: f1.f\n         Cache Mode: logical\n         Hits: 1  Misses: 1  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n         ->  Index Only Scan using flt_f_idx on flt f2 (actual rows=2.00 loops=N)\n               Index Cond: (f = f1.f)\n               Heap Fetches: N\n               Index Searches: N\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- Ensure memoize operates in binary mode\nSELECT explain_memoize('\nSELECT * FROM flt f1 INNER JOIN flt f2 ON f1.f >= f2.f;', false);\n                                 explain_memoize                                  \n----------------------------------------------------------------------------------\n Nested Loop (actual rows=4.00 loops=N)\n   ->  Index Only Scan using flt_f_idx on flt f1 (actual rows=2.00 loops=N)\n         Heap Fetches: N\n         Index Searches: N\n   ->  Memoize (actual rows=2.00 loops=N)\n         Cache Key: f1.f\n         Cache Mode: binary\n         Hits: 0  Misses: 2  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n         ->  Index Only Scan using flt_f_idx on flt f2 (actual rows=2.00 loops=N)\n               Index Cond: (f <= f1.f)\n               Heap Fetches: N\n               Index Searches: N\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "DROP TABLE flt;\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- Exercise Memoize in binary mode with a large fixed width type and a\n-- varlena type.\nCREATE TABLE strtest (n name, t text);\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "CREATE INDEX strtest_n_idx ON strtest (n);\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "CREATE INDEX strtest_t_idx ON strtest (t);\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "INSERT INTO strtest VALUES('one','one'),('two','two'),('three',repeat(fipshash('three'),100));\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- duplicate rows so we get some cache hits\nINSERT INTO strtest SELECT * FROM strtest;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "ANALYZE strtest;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- Ensure we get 3 hits and 3 misses\nSELECT explain_memoize('\nSELECT * FROM strtest s1 INNER JOIN strtest s2 ON s1.n >= s2.n;', false);\n                                   explain_memoize                                   \n-------------------------------------------------------------------------------------\n Nested Loop (actual rows=24.00 loops=N)\n   ->  Seq Scan on strtest s1 (actual rows=6.00 loops=N)\n         Disabled: true\n   ->  Memoize (actual rows=4.00 loops=N)\n         Cache Key: s1.n\n         Cache Mode: binary\n         Hits: 3  Misses: 3  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n         ->  Index Scan using strtest_n_idx on strtest s2 (actual rows=4.00 loops=N)\n               Index Cond: (n <= s1.n)\n               Index Searches: N\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "-- Ensure we get 3 hits and 3 misses\nSELECT explain_memoize('\nSELECT * FROM strtest s1 INNER JOIN strtest s2 ON s1.t >= s2.t;', false);\n                                   explain_memoize                                   \n-------------------------------------------------------------------------------------\n Nested Loop (actual rows=24.00 loops=N)\n   ->  Seq Scan on strtest s1 (actual rows=6.00 loops=N)\n         Disabled: true\n   ->  Memoize (actual rows=4.00 loops=N)\n         Cache Key: s1.t\n         Cache Mode: binary\n         Hits: 3  Misses: 3  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n         ->  Index Scan using strtest_t_idx on strtest s2 (actual rows=4.00 loops=N)\n               Index Cond: (t <= s1.t)\n               Index Searches: N\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "DROP TABLE strtest;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "-- Ensure memoize works with partitionwise join\nSET enable_partitionwise_join TO on;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "CREATE TABLE prt (a int) PARTITION BY RANGE(a);\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "CREATE TABLE prt_p1 PARTITION OF prt FOR VALUES FROM (0) TO (10);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "CREATE TABLE prt_p2 PARTITION OF prt FOR VALUES FROM (10) TO (20);\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "INSERT INTO prt VALUES (0), (0), (0), (0);\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "INSERT INTO prt VALUES (10), (10), (10), (10);\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "CREATE INDEX iprt_p1_a ON prt_p1 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "CREATE INDEX iprt_p2_a ON prt_p2 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "ANALYZE prt;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT explain_memoize('\nSELECT * FROM prt t1 INNER JOIN prt t2 ON t1.a = t2.a;', false);\n                                       explain_memoize                                       \n---------------------------------------------------------------------------------------------\n Append (actual rows=32.00 loops=N)\n   ->  Nested Loop (actual rows=16.00 loops=N)\n         ->  Index Only Scan using iprt_p1_a on prt_p1 t1_1 (actual rows=4.00 loops=N)\n               Heap Fetches: N\n               Index Searches: N\n         ->  Memoize (actual rows=4.00 loops=N)\n               Cache Key: t1_1.a\n               Cache Mode: logical\n               Hits: 3  Misses: 1  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Index Only Scan using iprt_p1_a on prt_p1 t2_1 (actual rows=4.00 loops=N)\n                     Index Cond: (a = t1_1.a)\n                     Heap Fetches: N\n                     Index Searches: N\n   ->  Nested Loop (actual rows=16.00 loops=N)\n         ->  Index Only Scan using iprt_p2_a on prt_p2 t1_2 (actual rows=4.00 loops=N)\n               Heap Fetches: N\n               Index Searches: N\n         ->  Memoize (actual rows=4.00 loops=N)\n               Cache Key: t1_2.a\n               Cache Mode: logical\n               Hits: 3  Misses: 1  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Index Only Scan using iprt_p2_a on prt_p2 t2_2 (actual rows=4.00 loops=N)\n                     Index Cond: (a = t1_2.a)\n                     Heap Fetches: N\n                     Index Searches: N\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- Ensure memoize works with parameterized union-all Append path\nSET enable_partitionwise_join TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT explain_memoize('\nSELECT * FROM prt_p1 t1 INNER JOIN\n(SELECT * FROM prt_p1 UNION ALL SELECT * FROM prt_p2) t2\nON t1.a = t2.a;', false);\n                                    explain_memoize                                     \n----------------------------------------------------------------------------------------\n Nested Loop (actual rows=16.00 loops=N)\n   ->  Index Only Scan using iprt_p1_a on prt_p1 t1 (actual rows=4.00 loops=N)\n         Heap Fetches: N\n         Index Searches: N\n   ->  Memoize (actual rows=4.00 loops=N)\n         Cache Key: t1.a\n         Cache Mode: logical\n         Hits: 3  Misses: 1  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n         ->  Append (actual rows=4.00 loops=N)\n               ->  Index Only Scan using iprt_p1_a on prt_p1 (actual rows=4.00 loops=N)\n                     Index Cond: (a = t1.a)\n                     Heap Fetches: N\n                     Index Searches: N\n               ->  Index Only Scan using iprt_p2_a on prt_p2 (actual rows=0.00 loops=N)\n                     Index Cond: (a = t1.a)\n                     Heap Fetches: N\n                     Index Searches: N\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "DROP TABLE prt;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "RESET enable_partitionwise_join;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- Ensure Params which are part of the base quals are also added as a cache\n-- key.\n-- Ensure we get a Memoize plan with the Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT unique1 FROM tenk1 t0\nWHERE unique1 < 3\n  AND EXISTS (\n\tSELECT 1 FROM tenk1 t1\n\tINNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred\n\tWHERE t0.ten = t1.twenty AND t0.two <> t2.four OFFSET 0);\n                           QUERY PLAN                           \n----------------------------------------------------------------\n Index Scan using tenk1_unique1 on tenk1 t0\n   Index Cond: (unique1 < 3)\n   Filter: EXISTS(SubPlan exists_1)\n   SubPlan exists_1\n     ->  Nested Loop\n           ->  Index Scan using tenk1_hundred on tenk1 t2\n                 Filter: (t0.two <> four)\n           ->  Memoize\n                 Cache Key: t2.hundred, t0.ten\n                 Cache Mode: binary\n                 ->  Index Scan using tenk1_unique1 on tenk1 t1\n                       Index Cond: (unique1 = t2.hundred)\n                       Filter: (t0.ten = twenty)\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "-- Ensure the above query returns the correct result\nSELECT unique1 FROM tenk1 t0\nWHERE unique1 < 3\n  AND EXISTS (\n\tSELECT 1 FROM tenk1 t1\n\tINNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred\n\tWHERE t0.ten = t1.twenty AND t0.two <> t2.four OFFSET 0);\n unique1 \n---------\n       2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "-- Ensure a Param which is buried inside a larger cache key expression is made\n-- a cache key by itself too.\n-- Ensure we get a Memoize plan with both cache keys\nEXPLAIN (COSTS OFF)\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred + t0.ten\n          WHERE t1.twenty = t0.ten) AS c\n  FROM tenk1 t0 WHERE t0.unique1 < 2) s;\n                                QUERY PLAN                                 \n---------------------------------------------------------------------------\n Aggregate\n   ->  Index Scan using tenk1_unique1 on tenk1 t0\n         Index Cond: (unique1 < 2)\n   SubPlan expr_1\n     ->  Aggregate\n           ->  Nested Loop\n                 ->  Index Only Scan using tenk1_hundred on tenk1 t2\n                 ->  Memoize\n                       Cache Key: (t2.hundred + t0.ten), t0.ten\n                       Cache Mode: binary\n                       ->  Index Scan using tenk1_unique1 on tenk1 t1\n                             Index Cond: (unique1 = (t2.hundred + t0.ten))\n                             Filter: (twenty = t0.ten)\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "-- Ensure the above query returns the correct result\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred + t0.ten\n          WHERE t1.twenty = t0.ten) AS c\n  FROM tenk1 t0 WHERE t0.unique1 < 2) s;\n sum  \n------\n 1000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- Ensure a buried Param which can't be made a cache key, here of type point,\n-- still purges the cache when it changes.\n-- Ensure we get a Memoize plan without the Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2\n          ON t1.unique1 = t2.hundred + (t0.p <-> point '(0,0)')::int\n          WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c\n  FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;\n                                                      QUERY PLAN                                                       \n-----------------------------------------------------------------------------------------------------------------------\n Aggregate\n   ->  Values Scan on \"*VALUES*\"\n   SubPlan expr_1\n     ->  Aggregate\n           ->  Nested Loop\n                 ->  Index Only Scan using tenk1_hundred on tenk1 t2\n                 ->  Memoize\n                       Cache Key: (t2.hundred + ((\"*VALUES*\".column1 <-> '(0,0)'::point))::integer)\n                       Cache Mode: logical\n                       ->  Index Scan using tenk1_unique1 on tenk1 t1\n                             Index Cond: (unique1 = (t2.hundred + ((\"*VALUES*\".column1 <-> '(0,0)'::point))::integer))\n                             Filter: (twenty = ((\"*VALUES*\".column1 <-> '(0,0)'::point))::integer)\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- Ensure the above query returns the correct result\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2\n          ON t1.unique1 = t2.hundred + (t0.p <-> point '(0,0)')::int\n          WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c\n  FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;\n sum  \n------\n 1000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "-- Ensure an external Param inside a cache key isn't mistaken for the executor\n-- Param of the same number.  The initplan takes executor Param 0, so the\n-- point Param gets number 1, the same as $1.\nSET plan_cache_mode TO force_generic_plan;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "PREPARE memoize_extern_param(int) AS\nSELECT sum(c) FROM (\n  SELECT (SELECT sum(t1.unique1) FROM tenk1 t1\n          INNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred + $1\n                              AND t2.hundred >= (SELECT 0)\n          WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c\n  FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "-- Ensure we get a Memoize plan with the external Param in the cache key\nEXPLAIN (COSTS OFF) EXECUTE memoize_extern_param(0);\n                                            QUERY PLAN                                             \n---------------------------------------------------------------------------------------------------\n Aggregate\n   ->  Values Scan on \"*VALUES*\"\n   SubPlan expr_1\n     ->  Aggregate\n           InitPlan expr_2\n             ->  Result\n           ->  Nested Loop\n                 ->  Index Only Scan using tenk1_hundred on tenk1 t2\n                       Index Cond: (hundred >= (InitPlan expr_2).col1)\n                 ->  Memoize\n                       Cache Key: (t2.hundred + $1)\n                       Cache Mode: logical\n                       ->  Index Scan using tenk1_unique1 on tenk1 t1\n                             Index Cond: (unique1 = (t2.hundred + $1))\n                             Filter: (twenty = ((\"*VALUES*\".column1 <-> '(0,0)'::point))::integer)\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- Ensure the above query returns the correct result\nEXECUTE memoize_extern_param(0);\n  sum  \n-------\n 40500\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "DEALLOCATE memoize_extern_param;\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "RESET plan_cache_mode;\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "-- Ensure an initplan's output Param isn't made a cache key, as that would run\n-- the initplan where it's not needed.\n-- Ensure we get a Memoize plan without the initplan Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = COALESCE(t2.twenty, (SELECT 1 / unique1 FROM tenk1 WHERE unique1 = 0));\n                                       QUERY PLAN                                        \n-----------------------------------------------------------------------------------------\n Aggregate\n   InitPlan expr_1\n     ->  Index Only Scan using tenk1_unique1 on tenk1\n           Index Cond: (unique1 = 0)\n   ->  Nested Loop\n         ->  Seq Scan on tenk1 t2\n               Disabled: true\n         ->  Memoize\n               Cache Key: COALESCE(t2.twenty, (InitPlan expr_1).col1)\n               Cache Mode: logical\n               ->  Index Only Scan using tenk1_unique1 on tenk1 t1\n                     Index Cond: (unique1 = COALESCE(t2.twenty, (InitPlan expr_1).col1))\n(12 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 69,
+    "expected": "-- Ensure the above query doesn't run the initplan\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = COALESCE(t2.twenty, (SELECT 1 / unique1 FROM tenk1 WHERE unique1 = 0));\n count \n-------\n 10000\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 70,
+    "expected": "-- Ensure a SubPlan's output Param isn't made a cache key, as it has no value\n-- outside the SubPlan.\n-- Ensure we get a Memoize plan without the SubPlan Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = CASE WHEN t2.twenty < ALL (SELECT 10000) THEN t2.twenty END;\n                                                              QUERY PLAN                                                              \n--------------------------------------------------------------------------------------------------------------------------------------\n Aggregate\n   ->  Nested Loop\n         ->  Seq Scan on tenk1 t2\n               Disabled: true\n         ->  Memoize\n               Cache Key: CASE WHEN (ALL (t2.twenty < (SubPlan all_1).col1)) THEN t2.twenty ELSE NULL::integer END\n               Cache Mode: logical\n               ->  Index Only Scan using tenk1_unique1 on tenk1 t1\n                     Index Cond: (unique1 = CASE WHEN (ALL (t2.twenty < (SubPlan all_1).col1)) THEN t2.twenty ELSE NULL::integer END)\n                     SubPlan all_1\n                       ->  Result\n(11 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 71,
+    "expected": "-- Ensure the above query returns the correct result\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = CASE WHEN t2.twenty < ALL (SELECT 10000) THEN t2.twenty END;\n count \n-------\n 10000\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "45ff0b4a317f14539567a3500eb41ec8b06cde3d",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- Perform tests on the Memoize node.\n\n-- The cache hits/misses/evictions from the Memoize node can vary between\n-- machines.  Let's just replace the number with an 'N'.  In order to allow us\n-- to perform validation when the measure was zero, we replace a zero value\n-- with \"Zero\".  All other numbers are replaced with 'N'.\ncreate function explain_memoize(query text, hide_hitmiss bool) returns setof text\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\nbegin\n    for ln in\n        execute format('explain (analyze, costs off, summary off, timing off, buffers off) %s',\n            query)\n    loop\n        if hide_hitmiss = true then\n                ln := regexp_replace(ln, 'Hits: 0', 'Hits: Zero');\n                ln := regexp_replace(ln, 'Hits: \\d+', 'Hits: N');\n                ln := regexp_replace(ln, 'Misses: 0', 'Misses: Zero');\n                ln := regexp_replace(ln, 'Misses: \\d+', 'Misses: N');\n        end if;\n        ln := regexp_replace(ln, 'Evictions: 0', 'Evictions: Zero');\n        ln := regexp_replace(ln, 'Evictions: \\d+', 'Evictions: N');\n        ln := regexp_replace(ln, 'Memory Usage: \\d+', 'Memory Usage: N');\n        ln := regexp_replace(ln, 'Heap Fetches: \\d+', 'Heap Fetches: N');\n        ln := regexp_replace(ln, 'loops=\\d+', 'loops=N');\n        ln := regexp_replace(ln, 'Index Searches: \\d+', 'Index Searches: N');\n        ln := regexp_replace(ln, 'Memory: \\d+kB', 'Memory: NkB');\n        return next ln;\n    end loop;\nend;\n$$;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- Ensure we get a memoize node on the inner side of the nested loop\nSET enable_hashjoin TO off;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SET enable_bitmapscan TO off;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;', false);\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;', false);\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;', false);\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- Try with LATERAL references within PlaceHolderVars\nSELECT explain_memoize('\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.two+1 AS c1, t2.unique1 AS c2 FROM tenk1 t2) s ON TRUE\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;', false);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- And check we get the expected results.\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.two+1 AS c1, t2.unique1 AS c2 FROM tenk1 t2) s ON TRUE\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- Ensure we do not omit the cache keys from PlaceHolderVars\nSELECT explain_memoize('\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.twenty AS c1, t2.unique1 AS c2, t2.two FROM tenk1 t2) s\nON t1.two = s.two\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;', false);\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- And check we get the expected results.\nSELECT COUNT(*), AVG(t1.twenty) FROM tenk1 t1 LEFT JOIN\nLATERAL (SELECT t1.twenty AS c1, t2.unique1 AS c2, t2.two FROM tenk1 t2) s\nON t1.two = s.two\nWHERE s.c1 = s.c2 AND t1.unique1 < 1000;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nSET enable_mergejoin TO off;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- Test for varlena datatype with expr evaluation\nCREATE TABLE expr_key (x numeric, t text);\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "INSERT INTO expr_key (x, t)\nSELECT d1::numeric, d1::text FROM (\n    SELECT round((d / pi())::numeric, 7) AS d1 FROM generate_series(1, 20) AS d\n) t;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\n-- duplicate rows so we get some cache hits\nINSERT INTO expr_key SELECT * FROM expr_key;\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\nCREATE INDEX expr_key_idx_x_t ON expr_key (x, t);\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "VACUUM ANALYZE expr_key;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- Ensure we get we get a cache miss and hit for each of the 20 distinct values\nSELECT explain_memoize('\nSELECT * FROM expr_key t1 INNER JOIN expr_key t2\nON t1.x = t2.t::numeric AND t1.t::numeric = t2.x;', false);\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nDROP TABLE expr_key;\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n-- Reduce work_mem and hash_mem_multiplier so that we see some cache evictions\nSET work_mem TO '64kB';\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SET hash_mem_multiplier TO 1.0;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "-- Ensure we get some evictions.  We're unable to validate the hits and misses\n-- here as the number of entries that fit in the cache at once will vary\n-- between different machines.\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t1.unique1),SUM(t1.ten) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.thousand\nWHERE t2.unique1 < 1200;', true);\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nCREATE TABLE flt (f float);\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "CREATE INDEX flt_f_idx ON flt (f);\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "INSERT INTO flt VALUES('-0.0'::float),('+0.0'::float);\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "ANALYZE flt;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSET enable_seqscan TO off;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SET enable_material TO off;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- Ensure memoize operates in logical mode\nSELECT explain_memoize('\nSELECT * FROM flt f1 INNER JOIN flt f2 ON f1.f = f2.f;', false);\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- Ensure memoize operates in binary mode\nSELECT explain_memoize('\nSELECT * FROM flt f1 INNER JOIN flt f2 ON f1.f >= f2.f;', false);\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nDROP TABLE flt;\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- Exercise Memoize in binary mode with a large fixed width type and a\n-- varlena type.\nCREATE TABLE strtest (n name, t text);\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "CREATE INDEX strtest_n_idx ON strtest (n);\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "CREATE INDEX strtest_t_idx ON strtest (t);\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "INSERT INTO strtest VALUES('one','one'),('two','two'),('three',repeat(fipshash('three'),100));\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "-- duplicate rows so we get some cache hits\nINSERT INTO strtest SELECT * FROM strtest;\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "ANALYZE strtest;\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- Ensure we get 3 hits and 3 misses\nSELECT explain_memoize('\nSELECT * FROM strtest s1 INNER JOIN strtest s2 ON s1.n >= s2.n;', false);\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n-- Ensure we get 3 hits and 3 misses\nSELECT explain_memoize('\nSELECT * FROM strtest s1 INNER JOIN strtest s2 ON s1.t >= s2.t;', false);\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nDROP TABLE strtest;\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n-- Ensure memoize works with partitionwise join\nSET enable_partitionwise_join TO on;\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nCREATE TABLE prt (a int) PARTITION BY RANGE(a);\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "CREATE TABLE prt_p1 PARTITION OF prt FOR VALUES FROM (0) TO (10);\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "CREATE TABLE prt_p2 PARTITION OF prt FOR VALUES FROM (10) TO (20);\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "INSERT INTO prt VALUES (0), (0), (0), (0);\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "INSERT INTO prt VALUES (10), (10), (10), (10);\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "CREATE INDEX iprt_p1_a ON prt_p1 (a);\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "CREATE INDEX iprt_p2_a ON prt_p2 (a);\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "ANALYZE prt;\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\nSELECT explain_memoize('\nSELECT * FROM prt t1 INNER JOIN prt t2 ON t1.a = t2.a;', false);\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- Ensure memoize works with parameterized union-all Append path\nSET enable_partitionwise_join TO off;\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nSELECT explain_memoize('\nSELECT * FROM prt_p1 t1 INNER JOIN\n(SELECT * FROM prt_p1 UNION ALL SELECT * FROM prt_p2) t2\nON t1.a = t2.a;', false);\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nDROP TABLE prt;\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nRESET enable_partitionwise_join;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- Ensure Params which are part of the base quals are also added as a cache\n-- key.\n\n-- Ensure we get a Memoize plan with the Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT unique1 FROM tenk1 t0\nWHERE unique1 < 3\n  AND EXISTS (\n\tSELECT 1 FROM tenk1 t1\n\tINNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred\n\tWHERE t0.ten = t1.twenty AND t0.two <> t2.four OFFSET 0);\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\n-- Ensure the above query returns the correct result\nSELECT unique1 FROM tenk1 t0\nWHERE unique1 < 3\n  AND EXISTS (\n\tSELECT 1 FROM tenk1 t1\n\tINNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred\n\tWHERE t0.ten = t1.twenty AND t0.two <> t2.four OFFSET 0);\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\n-- Ensure a Param which is buried inside a larger cache key expression is made\n-- a cache key by itself too.\n\n-- Ensure we get a Memoize plan with both cache keys\nEXPLAIN (COSTS OFF)\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred + t0.ten\n          WHERE t1.twenty = t0.ten) AS c\n  FROM tenk1 t0 WHERE t0.unique1 < 2) s;\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- Ensure the above query returns the correct result\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred + t0.ten\n          WHERE t1.twenty = t0.ten) AS c\n  FROM tenk1 t0 WHERE t0.unique1 < 2) s;\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- Ensure a buried Param which can't be made a cache key, here of type point,\n-- still purges the cache when it changes.\n\n-- Ensure we get a Memoize plan without the Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2\n          ON t1.unique1 = t2.hundred + (t0.p <-> point '(0,0)')::int\n          WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c\n  FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- Ensure the above query returns the correct result\nSELECT sum(c) FROM (\n  SELECT (SELECT count(*) FROM tenk1 t1\n          INNER JOIN tenk1 t2\n          ON t1.unique1 = t2.hundred + (t0.p <-> point '(0,0)')::int\n          WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c\n  FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\n-- Ensure an external Param inside a cache key isn't mistaken for the executor\n-- Param of the same number.  The initplan takes executor Param 0, so the\n-- point Param gets number 1, the same as $1.\nSET plan_cache_mode TO force_generic_plan;\n",
+   "offset": 258
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "PREPARE memoize_extern_param(int) AS\nSELECT sum(c) FROM (\n  SELECT (SELECT sum(t1.unique1) FROM tenk1 t1\n          INNER JOIN tenk1 t2 ON t1.unique1 = t2.hundred + $1\n                              AND t2.hundred >= (SELECT 0)\n          WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c\n  FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\n-- Ensure we get a Memoize plan with the external Param in the cache key\nEXPLAIN (COSTS OFF) EXECUTE memoize_extern_param(0);\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- Ensure the above query returns the correct result\nEXECUTE memoize_extern_param(0);\n",
+   "offset": 273
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nDEALLOCATE memoize_extern_param;\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "RESET plan_cache_mode;\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\n-- Ensure an initplan's output Param isn't made a cache key, as that would run\n-- the initplan where it's not needed.\n\n-- Ensure we get a Memoize plan without the initplan Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = COALESCE(t2.twenty, (SELECT 1 / unique1 FROM tenk1 WHERE unique1 = 0));\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\n-- Ensure the above query doesn't run the initplan\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = COALESCE(t2.twenty, (SELECT 1 / unique1 FROM tenk1 WHERE unique1 = 0));\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n-- Ensure a SubPlan's output Param isn't made a cache key, as it has no value\n-- outside the SubPlan.\n\n-- Ensure we get a Memoize plan without the SubPlan Param as a cache key\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = CASE WHEN t2.twenty < ALL (SELECT 10000) THEN t2.twenty END;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- Ensure the above query returns the correct result\nSELECT count(*) FROM tenk1 t1 INNER JOIN tenk1 t2\n  ON t1.unique1 = CASE WHEN t2.twenty < ALL (SELECT 10000) THEN t2.twenty END;\n",
+   "offset": 299
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/memoize.out\", \"first_judged_line\": 279, \"judged_steps\": [68, 69, 70, 71], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"prepare\", \"set\"], \"setup_files\": [], \"steps_lines\": [1, 302], \"test_file\": \"src/test/regress/sql/memoize.sql\", \"unechoed_steps\": []}"
+}

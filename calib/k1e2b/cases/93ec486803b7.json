@@ -1,0 +1,1849 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-93ec486803b7",
+ "source": {
+  "kind": "git",
+  "commit": "93ec486803b703fbc7fe7ea332da92e30cefc381",
+  "date": "2026-10-30T09:49:59+13:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix issue with code manually adjusting a TupleTableSlot",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- grouping sets\n--\n\n-- test data sources\n\ncreate temp view gstest1(a,b,v)\n  as values (1,1,10),(1,1,11),(1,2,12),(1,2,13),(1,3,14),\n            (2,3,15),\n            (3,3,16),(3,4,17),\n            (4,1,18),(4,1,19);\n",
+   "\ncreate temp table gstest2 (a integer, b integer, c integer, d integer,\n                           e integer, f integer, g integer, h integer);\n",
+   "copy gstest2 from stdin;\n1\t1\t1\t1\t1\t1\t1\t1\n1\t1\t1\t1\t1\t1\t1\t2\n1\t1\t1\t1\t1\t1\t2\t2\n1\t1\t1\t1\t1\t2\t2\t2\n1\t1\t1\t1\t2\t2\t2\t2\n1\t1\t1\t2\t2\t2\t2\t2\n1\t1\t2\t2\t2\t2\t2\t2\n1\t2\t2\t2\t2\t2\t2\t2\n2\t2\t2\t2\t2\t2\t2\t2\n\\.\n",
+   "\ncreate temp table gstest3 (a integer, b integer, c integer, d integer);\n",
+   "copy gstest3 from stdin;\n1\t1\t1\t1\n2\t2\t2\t2\n\\.\n",
+   "alter table gstest3 add primary key (a);\n",
+   "\ncreate temp table gstest4(id integer, v integer,\n                          unhashable_col bit(4), unsortable_col xid);\n",
+   "insert into gstest4\nvalues (1,1,b'0000','1'), (2,2,b'0001','1'),\n       (3,4,b'0010','2'), (4,8,b'0011','2'),\n       (5,16,b'0000','2'), (6,32,b'0001','2'),\n       (7,64,b'0010','1'), (8,128,b'0011','1');\n",
+   "\ncreate temp table gstest_empty (a integer, b integer, v integer);\n",
+   "\ncreate function gstest_data(v integer, out a integer, out b integer)\n  returns setof record\n  as $f$\n    begin\n      return query select v, i from generate_series(1,3) i;\n    end;\n  $f$ language plpgsql;\n",
+   "\n-- basic functionality\n\nset enable_hashagg = false;  -- test hashing explicitly later\n",
+   "\n-- simple rollup with multiple plain aggregates, with and without ordering\n-- (and with ordering differing from grouping)\n\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b);\n",
+   "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b) order by a,b;\n",
+   "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b) order by b desc, a;\n",
+   "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b) order by coalesce(a,0)+coalesce(b,0);\n",
+   "\n-- various types of ordered aggs\nselect a, b, grouping(a,b),\n       array_agg(v order by v),\n       string_agg(v::text, ':' order by v desc),\n       percentile_disc(0.5) within group (order by v),\n       rank(1,2,12) within group (order by a,b,v)\n  from gstest1 group by rollup (a,b) order by a,b;\n",
+   "\n-- test usage of grouped columns in direct args of aggs\nselect grouping(a), a, array_agg(b),\n       rank(a) within group (order by b nulls first),\n       rank(a) within group (order by b nulls last)\n  from (values (1,1),(1,4),(1,5),(3,1),(3,2)) v(a,b)\n group by rollup (a) order by a;\n",
+   "\n-- nesting with window functions\nselect a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n  from gstest2 group by rollup (a,b) order by rsum, a, b;\n",
+   "\n-- nesting with grouping sets\nselect sum(c) from gstest2\n  group by grouping sets((), grouping sets((), grouping sets(())))\n  order by 1 desc;\n",
+   "select sum(c) from gstest2\n  group by grouping sets((), grouping sets((), grouping sets(((a, b)))))\n  order by 1 desc;\n",
+   "select sum(c) from gstest2\n  group by grouping sets(grouping sets(rollup(c), grouping sets(cube(c))))\n  order by 1 desc;\n",
+   "select sum(c) from gstest2\n  group by grouping sets(a, grouping sets(a, cube(b)))\n  order by 1 desc;\n",
+   "select sum(c) from gstest2\n  group by grouping sets(grouping sets((a, (b))))\n  order by 1 desc;\n",
+   "select sum(c) from gstest2\n  group by grouping sets(grouping sets((a, b)))\n  order by 1 desc;\n",
+   "select sum(c) from gstest2\n  group by grouping sets(grouping sets(a, grouping sets(a), a))\n  order by 1 desc;\n",
+   "select sum(c) from gstest2\n  group by grouping sets(grouping sets(a, grouping sets(a, grouping sets(a), ((a)), a, grouping sets(a), (a)), a))\n  order by 1 desc;\n",
+   "select sum(c) from gstest2\n  group by grouping sets((a,(a,b)), grouping sets((a,(a,b)),a))\n  order by 1 desc;\n",
+   "\n-- empty input: first is 0 rows, second 1, third 3 etc.\nselect a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);\n",
+   "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),());\n",
+   "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());\n",
+   "select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());\n",
+   "\n-- empty input with joins tests some important code paths\nselect t1.a, t2.b, sum(t1.v), count(*) from gstest_empty t1, gstest_empty t2\n group by grouping sets ((t1.a,t2.b),());\n",
+   "\n-- simple joins, var resolution, GROUPING on join vars\nselect t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a)\n  from gstest1 t1, gstest2 t2\n group by grouping sets ((t1.a, t2.b), ());\n",
+   "\nselect t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a)\n  from gstest1 t1 join gstest2 t2 on (t1.a=t2.a)\n group by grouping sets ((t1.a, t2.b), ());\n",
+   "\nselect a, b, grouping(a, b), sum(t1.v), max(t2.c)\n  from gstest1 t1 join gstest2 t2 using (a,b)\n group by grouping sets ((a, b), ());\n",
+   "\nselect a, b, grouping(a, b), sum(t1.v), max(t2.c)\n  from gstest1 t1 full join gstest2 t2 using (a,b)\n group by grouping sets ((a, b), ());\n",
+   "\n-- references in subqueries should work too\nselect (select a),\n       (select b),\n       (select grouping(a, b)),\n       (select sum(t1.v)),\n       (select max(t2.c))\n  from gstest1 t1 full join gstest2 t2 using (a,b)\n group by grouping sets ((a, b), ());\n",
+   "\n-- check that functionally dependent cols are not nulled\nselect a, d, grouping(a,b,c)\n  from gstest3\n group by grouping sets ((a,b), (a,c));\n",
+   "\n-- check that distinct grouping columns are kept separate\n-- even if they are equal()\nexplain (costs off)\nselect g as alias1, g as alias2\n  from generate_series(1,3) g\n group by alias1, rollup(alias2);\n",
+   "\nselect g as alias1, g as alias2\n  from generate_series(1,3) g\n group by alias1, rollup(alias2);\n",
+   "\n-- check that pulled-up subquery outputs still go to null when appropriate\nselect four, x\n  from (select four, ten, 'foo'::text as x from tenk1) as t\n  group by grouping sets (four, x)\n  having x = 'foo';\n",
+   "\nselect four, x || 'x'\n  from (select four, ten, 'foo'::text as x from tenk1) as t\n  group by grouping sets (four, x)\n  order by four;\n",
+   "\nselect (x+y)*1, sum(z)\n from (select 1 as x, 2 as y, 3 as z) s\n group by grouping sets (x+y, x);\n",
+   "\nselect x, not x as not_x, q2 from\n  (select *, q1 = 1 as x from int8_tbl i1) as t\n  group by grouping sets(x, q2)\n  order by x, q2;\n",
+   "\nselect x, y\n  from (select four as x, four as y from tenk1) as t\n  group by grouping sets (x, y)\n  having y is null\n  order by 1, 2;\n",
+   "\nselect x, y || 'y'\n  from (select four as x, four as y from tenk1) as t\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "\n-- check that operands wrapped in PlaceHolderVars are capable of index matching\nbegin;\n",
+   "\nset local enable_bitmapscan = off;\n",
+   "\nexplain (costs off)\nselect x, y\n  from (select unique1 as x, unique2 as y from tenk1) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "\nselect x, y\n  from (select unique1 as x, unique2 as y from tenk1) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "\nexplain (costs off)\nselect x, y\n  from (select unique1::oid as x, unique2 as y from tenk1) as t\n  where x::integer = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "\nselect x, y\n  from (select unique1::oid as x, unique2 as y from tenk1) as t\n  where x::integer = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "\nexplain (costs off)\nselect x, y\n  from (select t1.unique1 as x, t1.unique2 as y from tenk1 t1, tenk1 t2) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "\nselect x, y\n  from (select t1.unique1 as x, t1.unique2 as y from tenk1 t1, tenk1 t2) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "\nrollback;\n",
+   "\n-- check qual push-down rules for a subquery with grouping sets\nexplain (verbose, costs off)\nselect * from (\n  select 1 as x, q1, sum(q2)\n  from int8_tbl i1\n  group by grouping sets(1, 2)\n) ss\nwhere x = 1 and q1 = 123;\n",
+   "\nselect * from (\n  select 1 as x, q1, sum(q2)\n  from int8_tbl i1\n  group by grouping sets(1, 2)\n) ss\nwhere x = 1 and q1 = 123;\n",
+   "\n-- check handling of pulled-up SubPlan in GROUPING() argument (bug #17479)\nexplain (verbose, costs off)\nselect grouping(ss.x)\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n",
+   "\nselect grouping(ss.x)\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n",
+   "\nexplain (verbose, costs off)\nselect (select grouping(ss.x))\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n",
+   "\nselect (select grouping(ss.x))\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n",
+   "\n-- simple rescan tests\n\nselect a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by rollup (a,b);\n",
+   "\nselect *\n  from (values (1),(2)) v(x),\n       lateral (select a, b, sum(v.x) from gstest_data(v.x) group by rollup (a,b)) s;\n",
+   "\n-- min max optimization should still work with GROUP BY ()\nexplain (costs off)\n  select min(unique1) from tenk1 GROUP BY ();\n",
+   "\n-- Views with GROUPING SET queries\nCREATE VIEW gstest_view AS select a, b, grouping(a,b), sum(c), count(*), max(c)\n  from gstest2 group by rollup ((a,b,c),(c,d));\n",
+   "\nselect pg_get_viewdef('gstest_view'::regclass, true);\n",
+   "\n-- Nested queries with 3 or more levels of nesting\nselect(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n",
+   "select(select (select grouping(e,f) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n",
+   "select(select (select grouping(c) from (values (1)) v2(c) GROUP BY c) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n",
+   "\n-- Combinations of operations\nselect a, b, c, d from gstest2 group by rollup(a,b),grouping sets(c,d);\n",
+   "select a, b from (values (1,2),(2,3)) v(a,b) group by a,b, grouping sets(a);\n",
+   "\n-- Tests for chained aggregates\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;\n",
+   "select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP((e+1),(f+1));\n",
+   "select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY CUBE((e+1),(f+1)) ORDER BY (e+1),(f+1);\n",
+   "select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n  from gstest2 group by cube (a,b) order by rsum, a, b;\n",
+   "select a, b, sum(c) from (values (1,1,10),(1,1,11),(1,2,12),(1,2,13),(1,3,14),(2,3,15),(3,3,16),(3,4,17),(4,1,18),(4,1,19)) v(a,b,c) group by rollup (a,b);\n",
+   "select a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by cube (a,b) order by a,b;\n",
+   "\n-- Test reordering of grouping sets\nexplain (costs off)\nselect * from gstest1 group by grouping sets((a,b,v),(v)) order by v,b,a;\n",
+   "\n-- Agg level check. This query should error out.\nselect (select grouping(a,b) from gstest2) from gstest2 group by a,b;\n",
+   "\n--Nested queries\nselect a, b, sum(c), count(*) from gstest2 group by grouping sets (rollup(a,b),a);\n",
+   "\n-- HAVING queries\nselect ten, sum(distinct four) from onek a\ngroup by grouping sets((ten,four),(ten))\nhaving exists (select 1 from onek b where sum(distinct a.four) = b.four);\n",
+   "\n-- Tests around pushdown of HAVING clauses, partially testing against previous bugs\nselect a,count(*) from gstest2 group by rollup(a) order by a;\n",
+   "select a,count(*) from gstest2 group by rollup(a) having a is distinct from 1 order by a;\n",
+   "explain (costs off)\n  select a,count(*) from gstest2 group by rollup(a) having a is distinct from 1 order by a;\n",
+   "\nselect v.c, (select count(*) from gstest2 group by () having v.c)\n  from (values (false),(true)) v(c) order by v.c;\n",
+   "explain (costs off)\n  select v.c, (select count(*) from gstest2 group by () having v.c)\n    from (values (false),(true)) v(c) order by v.c;\n",
+   "\n-- test pushdown of non-degenerate HAVING clause that does not reference any\n-- columns that are nullable by grouping sets\nexplain (costs off)\nselect a, b, count(*) from gstest2 group by grouping sets ((a, b), (a)) having a > 1 and b > 1;\n",
+   "select a, b, count(*) from gstest2 group by grouping sets ((a, b), (a)) having a > 1 and b > 1;\n",
+   "\nexplain (costs off)\nselect a, b, count(*) from gstest2 group by rollup(a), b having b > 1;\n",
+   "select a, b, count(*) from gstest2 group by rollup(a), b having b > 1;\n",
+   "\n-- test pushdown of degenerate HAVING clause\nexplain (costs off)\nselect count(*) from gstest2 group by grouping sets (()) having false;\n",
+   "select count(*) from gstest2 group by grouping sets (()) having false;\n",
+   "\nexplain (costs off)\nselect a, count(*) from gstest2 group by grouping sets ((a), ()) having false;\n",
+   "select a, count(*) from gstest2 group by grouping sets ((a), ()) having false;\n",
+   "\nexplain (costs off)\nselect a, b, count(*) from gstest2 group by grouping sets ((a), (b)) having false;\n",
+   "select a, b, count(*) from gstest2 group by grouping sets ((a), (b)) having false;\n",
+   "\n-- HAVING with GROUPING queries\nselect ten, grouping(ten) from onek\ngroup by grouping sets(ten) having grouping(ten) >= 0\norder by 2,1;\n",
+   "select ten, grouping(ten) from onek\ngroup by grouping sets(ten, four) having grouping(ten) > 0\norder by 2,1;\n",
+   "select ten, grouping(ten) from onek\ngroup by rollup(ten) having grouping(ten) > 0\norder by 2,1;\n",
+   "select ten, grouping(ten) from onek\ngroup by cube(ten) having grouping(ten) > 0\norder by 2,1;\n",
+   "select ten, grouping(ten) from onek\ngroup by (ten) having grouping(ten) >= 0\norder by 2,1;\n",
+   "\n-- FILTER queries\nselect ten, sum(distinct four) filter (where four::text ~ '123') from onek a\ngroup by rollup(ten);\n",
+   "\n-- More rescan tests\nselect * from (values (1),(2)) v(a) left join lateral (select v.a, four, ten, count(*) from onek group by cube(four,ten)) s on true order by v.a,four,ten;\n",
+   "select array(select row(v.a,s1.*) from (select two,four, count(*) from onek group by cube(two,four) order by two,four) s1) from (values (1),(2)) v(a);\n",
+   "\n-- Grouping on text columns\nselect sum(ten) from onek group by two, rollup(four::text) order by 1;\n",
+   "select sum(ten) from onek group by rollup(four::text), two order by 1;\n",
+   "\n-- hashing support\n\nset enable_hashagg = true;\n",
+   "\n-- failure cases\n\nselect count(*) from gstest4 group by rollup(unhashable_col,unsortable_col);\n",
+   "select array_agg(v order by v) from gstest4 group by grouping sets ((id,unsortable_col),(id));\n",
+   "\n-- simple cases\n\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a),(b)) order by 3,1,2;\n",
+   "explain (costs off) select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a),(b)) order by 3,1,2;\n",
+   "\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by cube(a,b) order by 3,1,2;\n",
+   "explain (costs off) select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by cube(a,b) order by 3,1,2;\n",
+   "\n-- shouldn't try and hash\nexplain (costs off)\n  select a, b, grouping(a,b), array_agg(v order by v)\n    from gstest1 group by cube(a,b);\n",
+   "\n-- unsortable cases\nselect unsortable_col, count(*)\n  from gstest4 group by grouping sets ((unsortable_col),(unsortable_col))\n  order by unsortable_col::text;\n",
+   "\n-- mixed hashable/sortable cases\nselect unhashable_col, unsortable_col,\n       grouping(unhashable_col, unsortable_col),\n       count(*), sum(v)\n  from gstest4 group by grouping sets ((unhashable_col),(unsortable_col))\n order by 3, 5;\n",
+   "explain (costs off)\n  select unhashable_col, unsortable_col,\n         grouping(unhashable_col, unsortable_col),\n         count(*), sum(v)\n    from gstest4 group by grouping sets ((unhashable_col),(unsortable_col))\n   order by 3,5;\n",
+   "\nselect unhashable_col, unsortable_col,\n       grouping(unhashable_col, unsortable_col),\n       count(*), sum(v)\n  from gstest4 group by grouping sets ((v,unhashable_col),(v,unsortable_col))\n order by 3,5;\n",
+   "explain (costs off)\n  select unhashable_col, unsortable_col,\n         grouping(unhashable_col, unsortable_col),\n         count(*), sum(v)\n    from gstest4 group by grouping sets ((v,unhashable_col),(v,unsortable_col))\n   order by 3,5;\n",
+   "\n-- empty input: first is 0 rows, second 1, third 3 etc.\nselect a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);\n",
+   "explain (costs off)\n  select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);\n",
+   "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),());\n",
+   "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());\n",
+   "explain (costs off)\n  select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());\n",
+   "select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());\n",
+   "explain (costs off)\n  select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());\n",
+   "\n-- check that functionally dependent cols are not nulled\nselect a, d, grouping(a,b,c)\n  from gstest3\n group by grouping sets ((a,b), (a,c));\n",
+   "explain (costs off)\n  select a, d, grouping(a,b,c)\n    from gstest3\n   group by grouping sets ((a,b), (a,c));\n",
+   "\n-- simple rescan tests\n\nselect a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by grouping sets (a,b)\n order by 1, 2, 3;\n",
+   "explain (costs off)\n  select a, b, sum(v.x)\n    from (values (1),(2)) v(x), gstest_data(v.x)\n   group by grouping sets (a,b)\n   order by 3, 1, 2;\n",
+   "select *\n  from (values (1),(2)) v(x),\n       lateral (select a, b, sum(v.x) from gstest_data(v.x) group by grouping sets (a,b)) s;\n",
+   "explain (costs off)\n  select *\n    from (values (1),(2)) v(x),\n         lateral (select a, b, sum(v.x) from gstest_data(v.x) group by grouping sets (a,b)) s;\n",
+   "\n-- Tests for chained aggregates\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;\n",
+   "explain (costs off)\n  select a, b, grouping(a,b), sum(v), count(*), max(v)\n    from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;\n",
+   "select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n  from gstest2 group by cube (a,b) order by rsum, a, b;\n",
+   "explain (costs off)\n  select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n    from gstest2 group by cube (a,b) order by rsum, a, b;\n",
+   "select a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by cube (a,b) order by a,b;\n",
+   "explain (costs off)\n  select a, b, sum(v.x)\n    from (values (1),(2)) v(x), gstest_data(v.x)\n   group by cube (a,b) order by a,b;\n",
+   "\n-- Verify that we correctly handle the child node returning a\n-- non-minimal slot, which happens if the input is pre-sorted,\n-- e.g. due to an index scan.\nBEGIN;\n",
+   "SET LOCAL enable_hashagg = false;\n",
+   "EXPLAIN (COSTS OFF) SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n",
+   "SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n",
+   "SET LOCAL enable_seqscan = false;\n",
+   "EXPLAIN (COSTS OFF) SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n",
+   "SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n",
+   "COMMIT;\n",
+   "\n-- Verify handling of injecting NULL values for the rollup row works correctly\n-- when additional columns need to be deformed from the tuple after the NULL\n-- is added.\nbegin;\n",
+   "insert into gstest3 values(3,4,null,5);\n",
+   "set enable_hashagg = false;\n",
+   "select b, c, d, grouping(b, c) AS g from gstest3 where a = 3 group by grouping sets ((a, b), (a, c));\n",
+   "rollback;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "groupingsets"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- grouping sets\n--\n-- test data sources\ncreate temp view gstest1(a,b,v)\n  as values (1,1,10),(1,1,11),(1,2,12),(1,2,13),(1,3,14),\n            (2,3,15),\n            (3,3,16),(3,4,17),\n            (4,1,18),(4,1,19);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "create temp table gstest2 (a integer, b integer, c integer, d integer,\n                           e integer, f integer, g integer, h integer);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "copy gstest2 from stdin;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "create temp table gstest3 (a integer, b integer, c integer, d integer);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "copy gstest3 from stdin;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "alter table gstest3 add primary key (a);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "create temp table gstest4(id integer, v integer,\n                          unhashable_col bit(4), unsortable_col xid);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "insert into gstest4\nvalues (1,1,b'0000','1'), (2,2,b'0001','1'),\n       (3,4,b'0010','2'), (4,8,b'0011','2'),\n       (5,16,b'0000','2'), (6,32,b'0001','2'),\n       (7,64,b'0010','1'), (8,128,b'0011','1');\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "create temp table gstest_empty (a integer, b integer, v integer);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "create function gstest_data(v integer, out a integer, out b integer)\n  returns setof record\n  as $f$\n    begin\n      return query select v, i from generate_series(1,3) i;\n    end;\n  $f$ language plpgsql;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- basic functionality\nset enable_hashagg = false;  -- test hashing explicitly later\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- simple rollup with multiple plain aggregates, with and without ordering\n-- (and with ordering differing from grouping)\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b);\n a | b | grouping | sum | count | max \n---+---+----------+-----+-------+-----\n 1 | 1 |        0 |  21 |     2 |  11\n 1 | 2 |        0 |  25 |     2 |  13\n 1 | 3 |        0 |  14 |     1 |  14\n 1 |   |        1 |  60 |     5 |  14\n 2 | 3 |        0 |  15 |     1 |  15\n 2 |   |        1 |  15 |     1 |  15\n 3 | 3 |        0 |  16 |     1 |  16\n 3 | 4 |        0 |  17 |     1 |  17\n 3 |   |        1 |  33 |     2 |  17\n 4 | 1 |        0 |  37 |     2 |  19\n 4 |   |        1 |  37 |     2 |  19\n   |   |        3 | 145 |    10 |  19\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b) order by a,b;\n a | b | grouping | sum | count | max \n---+---+----------+-----+-------+-----\n 1 | 1 |        0 |  21 |     2 |  11\n 1 | 2 |        0 |  25 |     2 |  13\n 1 | 3 |        0 |  14 |     1 |  14\n 1 |   |        1 |  60 |     5 |  14\n 2 | 3 |        0 |  15 |     1 |  15\n 2 |   |        1 |  15 |     1 |  15\n 3 | 3 |        0 |  16 |     1 |  16\n 3 | 4 |        0 |  17 |     1 |  17\n 3 |   |        1 |  33 |     2 |  17\n 4 | 1 |        0 |  37 |     2 |  19\n 4 |   |        1 |  37 |     2 |  19\n   |   |        3 | 145 |    10 |  19\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b) order by b desc, a;\n a | b | grouping | sum | count | max \n---+---+----------+-----+-------+-----\n 1 |   |        1 |  60 |     5 |  14\n 2 |   |        1 |  15 |     1 |  15\n 3 |   |        1 |  33 |     2 |  17\n 4 |   |        1 |  37 |     2 |  19\n   |   |        3 | 145 |    10 |  19\n 3 | 4 |        0 |  17 |     1 |  17\n 1 | 3 |        0 |  14 |     1 |  14\n 2 | 3 |        0 |  15 |     1 |  15\n 3 | 3 |        0 |  16 |     1 |  16\n 1 | 2 |        0 |  25 |     2 |  13\n 1 | 1 |        0 |  21 |     2 |  11\n 4 | 1 |        0 |  37 |     2 |  19\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b) order by coalesce(a,0)+coalesce(b,0);\n a | b | grouping | sum | count | max \n---+---+----------+-----+-------+-----\n   |   |        3 | 145 |    10 |  19\n 1 |   |        1 |  60 |     5 |  14\n 1 | 1 |        0 |  21 |     2 |  11\n 2 |   |        1 |  15 |     1 |  15\n 3 |   |        1 |  33 |     2 |  17\n 1 | 2 |        0 |  25 |     2 |  13\n 1 | 3 |        0 |  14 |     1 |  14\n 4 |   |        1 |  37 |     2 |  19\n 4 | 1 |        0 |  37 |     2 |  19\n 2 | 3 |        0 |  15 |     1 |  15\n 3 | 3 |        0 |  16 |     1 |  16\n 3 | 4 |        0 |  17 |     1 |  17\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- various types of ordered aggs\nselect a, b, grouping(a,b),\n       array_agg(v order by v),\n       string_agg(v::text, ':' order by v desc),\n       percentile_disc(0.5) within group (order by v),\n       rank(1,2,12) within group (order by a,b,v)\n  from gstest1 group by rollup (a,b) order by a,b;\n a | b | grouping |            array_agg            |          string_agg           | percentile_disc | rank \n---+---+----------+---------------------------------+-------------------------------+-----------------+------\n 1 | 1 |        0 | {10,11}                         | 11:10                         |              10 |    3\n 1 | 2 |        0 | {12,13}                         | 13:12                         |              12 |    1\n 1 | 3 |        0 | {14}                            | 14                            |              14 |    1\n 1 |   |        1 | {10,11,12,13,14}                | 14:13:12:11:10                |              12 |    3\n 2 | 3 |        0 | {15}                            | 15                            |              15 |    1\n 2 |   |        1 | {15}                            | 15                            |              15 |    1\n 3 | 3 |        0 | {16}                            | 16                            |              16 |    1\n 3 | 4 |        0 | {17}                            | 17                            |              17 |    1\n 3 |   |        1 | {16,17}                         | 17:16                         |              16 |    1\n 4 | 1 |        0 | {18,19}                         | 19:18                         |              18 |    1\n 4 |   |        1 | {18,19}                         | 19:18                         |              18 |    1\n   |   |        3 | {10,11,12,13,14,15,16,17,18,19} | 19:18:17:16:15:14:13:12:11:10 |              14 |    3\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- test usage of grouped columns in direct args of aggs\nselect grouping(a), a, array_agg(b),\n       rank(a) within group (order by b nulls first),\n       rank(a) within group (order by b nulls last)\n  from (values (1,1),(1,4),(1,5),(3,1),(3,2)) v(a,b)\n group by rollup (a) order by a;\n grouping | a |  array_agg  | rank | rank \n----------+---+-------------+------+------\n        0 | 1 | {1,4,5}     |    1 |    1\n        0 | 3 | {1,2}       |    3 |    3\n        1 |   | {1,4,5,1,2} |    1 |    6\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- nesting with window functions\nselect a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n  from gstest2 group by rollup (a,b) order by rsum, a, b;\n a | b | sum | rsum \n---+---+-----+------\n 1 | 1 |   8 |    8\n 1 | 2 |   2 |   10\n 1 |   |  10 |   20\n 2 | 2 |   2 |   22\n 2 |   |   2 |   24\n   |   |  12 |   36\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- nesting with grouping sets\nselect sum(c) from gstest2\n  group by grouping sets((), grouping sets((), grouping sets(())))\n  order by 1 desc;\n sum \n-----\n  12\n  12\n  12\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "select sum(c) from gstest2\n  group by grouping sets((), grouping sets((), grouping sets(((a, b)))))\n  order by 1 desc;\n sum \n-----\n  12\n  12\n   8\n   2\n   2\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "select sum(c) from gstest2\n  group by grouping sets(grouping sets(rollup(c), grouping sets(cube(c))))\n  order by 1 desc;\n sum \n-----\n  12\n  12\n   6\n   6\n   6\n   6\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "select sum(c) from gstest2\n  group by grouping sets(a, grouping sets(a, cube(b)))\n  order by 1 desc;\n sum \n-----\n  12\n  10\n  10\n   8\n   4\n   2\n   2\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "select sum(c) from gstest2\n  group by grouping sets(grouping sets((a, (b))))\n  order by 1 desc;\n sum \n-----\n   8\n   2\n   2\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "select sum(c) from gstest2\n  group by grouping sets(grouping sets((a, b)))\n  order by 1 desc;\n sum \n-----\n   8\n   2\n   2\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "select sum(c) from gstest2\n  group by grouping sets(grouping sets(a, grouping sets(a), a))\n  order by 1 desc;\n sum \n-----\n  10\n  10\n  10\n   2\n   2\n   2\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "select sum(c) from gstest2\n  group by grouping sets(grouping sets(a, grouping sets(a, grouping sets(a), ((a)), a, grouping sets(a), (a)), a))\n  order by 1 desc;\n sum \n-----\n  10\n  10\n  10\n  10\n  10\n  10\n  10\n  10\n   2\n   2\n   2\n   2\n   2\n   2\n   2\n   2\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "select sum(c) from gstest2\n  group by grouping sets((a,(a,b)), grouping sets((a,(a,b)),a))\n  order by 1 desc;\n sum \n-----\n  10\n   8\n   8\n   2\n   2\n   2\n   2\n   2\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- empty input: first is 0 rows, second 1, third 3 etc.\nselect a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);\n a | b | sum | count \n---+---+-----+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),());\n a | b | sum | count \n---+---+-----+-------\n   |   |     |     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());\n a | b | sum | count \n---+---+-----+-------\n   |   |     |     0\n   |   |     |     0\n   |   |     |     0\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());\n sum | count \n-----+-------\n     |     0\n     |     0\n     |     0\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- empty input with joins tests some important code paths\nselect t1.a, t2.b, sum(t1.v), count(*) from gstest_empty t1, gstest_empty t2\n group by grouping sets ((t1.a,t2.b),());\n a | b | sum | count \n---+---+-----+-------\n   |   |     |     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- simple joins, var resolution, GROUPING on join vars\nselect t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a)\n  from gstest1 t1, gstest2 t2\n group by grouping sets ((t1.a, t2.b), ());\n a | b | grouping | sum  | max \n---+---+----------+------+-----\n 1 | 1 |        0 |  420 |   1\n 1 | 2 |        0 |  120 |   2\n 2 | 1 |        0 |  105 |   1\n 2 | 2 |        0 |   30 |   2\n 3 | 1 |        0 |  231 |   1\n 3 | 2 |        0 |   66 |   2\n 4 | 1 |        0 |  259 |   1\n 4 | 2 |        0 |   74 |   2\n   |   |        3 | 1305 |   2\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "select t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a)\n  from gstest1 t1 join gstest2 t2 on (t1.a=t2.a)\n group by grouping sets ((t1.a, t2.b), ());\n a | b | grouping | sum | max \n---+---+----------+-----+-----\n 1 | 1 |        0 | 420 |   1\n 1 | 2 |        0 |  60 |   1\n 2 | 2 |        0 |  15 |   2\n   |   |        3 | 495 |   2\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "select a, b, grouping(a, b), sum(t1.v), max(t2.c)\n  from gstest1 t1 join gstest2 t2 using (a,b)\n group by grouping sets ((a, b), ());\n a | b | grouping | sum | max \n---+---+----------+-----+-----\n 1 | 1 |        0 | 147 |   2\n 1 | 2 |        0 |  25 |   2\n   |   |        3 | 172 |   2\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "select a, b, grouping(a, b), sum(t1.v), max(t2.c)\n  from gstest1 t1 full join gstest2 t2 using (a,b)\n group by grouping sets ((a, b), ());\n a | b | grouping | sum | max \n---+---+----------+-----+-----\n 1 | 1 |        0 | 147 |   2\n 1 | 2 |        0 |  25 |   2\n 1 | 3 |        0 |  14 |    \n 2 | 2 |        0 |     |   2\n 2 | 3 |        0 |  15 |    \n 3 | 3 |        0 |  16 |    \n 3 | 4 |        0 |  17 |    \n 4 | 1 |        0 |  37 |    \n   |   |        3 | 271 |   2\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- references in subqueries should work too\nselect (select a),\n       (select b),\n       (select grouping(a, b)),\n       (select sum(t1.v)),\n       (select max(t2.c))\n  from gstest1 t1 full join gstest2 t2 using (a,b)\n group by grouping sets ((a, b), ());\n a | b | grouping | sum | max \n---+---+----------+-----+-----\n 1 | 1 |        0 | 147 |   2\n 1 | 2 |        0 |  25 |   2\n 1 | 3 |        0 |  14 |    \n 2 | 2 |        0 |     |   2\n 2 | 3 |        0 |  15 |    \n 3 | 3 |        0 |  16 |    \n 3 | 4 |        0 |  17 |    \n 4 | 1 |        0 |  37 |    \n   |   |        3 | 271 |   2\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- check that functionally dependent cols are not nulled\nselect a, d, grouping(a,b,c)\n  from gstest3\n group by grouping sets ((a,b), (a,c));\n a | d | grouping \n---+---+----------\n 1 | 1 |        1\n 2 | 2 |        1\n 1 | 1 |        2\n 2 | 2 |        2\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- check that distinct grouping columns are kept separate\n-- even if they are equal()\nexplain (costs off)\nselect g as alias1, g as alias2\n  from generate_series(1,3) g\n group by alias1, rollup(alias2);\n                   QUERY PLAN                   \n------------------------------------------------\n GroupAggregate\n   Group Key: g, g\n   Group Key: g\n   ->  Sort\n         Sort Key: g\n         ->  Function Scan on generate_series g\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "select g as alias1, g as alias2\n  from generate_series(1,3) g\n group by alias1, rollup(alias2);\n alias1 | alias2 \n--------+--------\n      1 |      1\n      1 |       \n      2 |      2\n      2 |       \n      3 |      3\n      3 |       \n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "-- check that pulled-up subquery outputs still go to null when appropriate\nselect four, x\n  from (select four, ten, 'foo'::text as x from tenk1) as t\n  group by grouping sets (four, x)\n  having x = 'foo';\n four |  x  \n------+-----\n      | foo\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "select four, x || 'x'\n  from (select four, ten, 'foo'::text as x from tenk1) as t\n  group by grouping sets (four, x)\n  order by four;\n four | ?column? \n------+----------\n    0 | \n    1 | \n    2 | \n    3 | \n      | foox\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "select (x+y)*1, sum(z)\n from (select 1 as x, 2 as y, 3 as z) s\n group by grouping sets (x+y, x);\n ?column? | sum \n----------+-----\n        3 |   3\n          |   3\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "select x, not x as not_x, q2 from\n  (select *, q1 = 1 as x from int8_tbl i1) as t\n  group by grouping sets(x, q2)\n  order by x, q2;\n x | not_x |        q2         \n---+-------+-------------------\n f | t     |                  \n   |       | -4567890123456789\n   |       |               123\n   |       |               456\n   |       |  4567890123456789\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "select x, y\n  from (select four as x, four as y from tenk1) as t\n  group by grouping sets (x, y)\n  having y is null\n  order by 1, 2;\n x | y \n---+---\n 0 |  \n 1 |  \n 2 |  \n 3 |  \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "select x, y || 'y'\n  from (select four as x, four as y from tenk1) as t\n  group by grouping sets (x, y)\n  order by 1, 2;\n x | ?column? \n---+----------\n 0 | \n 1 | \n 2 | \n 3 | \n   | 0y\n   | 1y\n   | 2y\n   | 3y\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "-- check that operands wrapped in PlaceHolderVars are capable of index matching\nbegin;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "set local enable_bitmapscan = off;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "explain (costs off)\nselect x, y\n  from (select unique1 as x, unique2 as y from tenk1) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n                     QUERY PLAN                      \n-----------------------------------------------------\n Sort\n   Sort Key: tenk1.unique1, tenk1.unique2\n   ->  GroupAggregate\n         Group Key: tenk1.unique1\n         Sort Key: tenk1.unique2\n           Group Key: tenk1.unique2\n         ->  Index Scan using tenk1_unique1 on tenk1\n               Index Cond: (unique1 = 1)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "select x, y\n  from (select unique1 as x, unique2 as y from tenk1) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n x |  y   \n---+------\n 1 |     \n   | 2838\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "explain (costs off)\nselect x, y\n  from (select unique1::oid as x, unique2 as y from tenk1) as t\n  where x::integer = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n                           QUERY PLAN                            \n-----------------------------------------------------------------\n Sort\n   Sort Key: ((tenk1.unique1)::oid), tenk1.unique2\n   ->  GroupAggregate\n         Group Key: ((tenk1.unique1)::oid)\n         Sort Key: tenk1.unique2\n           Group Key: tenk1.unique2\n         ->  Sort\n               Sort Key: ((tenk1.unique1)::oid)\n               ->  Index Scan using tenk1_unique1 on tenk1\n                     Index Cond: (((unique1)::oid)::integer = 1)\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "select x, y\n  from (select unique1::oid as x, unique2 as y from tenk1) as t\n  where x::integer = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n x |  y   \n---+------\n 1 |     \n   | 2838\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "explain (costs off)\nselect x, y\n  from (select t1.unique1 as x, t1.unique2 as y from tenk1 t1, tenk1 t2) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n                            QUERY PLAN                             \n-------------------------------------------------------------------\n Sort\n   Sort Key: t1.unique1, t1.unique2\n   ->  GroupAggregate\n         Group Key: t1.unique1\n         Sort Key: t1.unique2\n           Group Key: t1.unique2\n         ->  Nested Loop\n               ->  Index Scan using tenk1_unique1 on tenk1 t1\n                     Index Cond: (unique1 = 1)\n               ->  Index Only Scan using tenk1_hundred on tenk1 t2\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "select x, y\n  from (select t1.unique1 as x, t1.unique2 as y from tenk1 t1, tenk1 t2) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n x |  y   \n---+------\n 1 |     \n   | 2838\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "rollback;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- check qual push-down rules for a subquery with grouping sets\nexplain (verbose, costs off)\nselect * from (\n  select 1 as x, q1, sum(q2)\n  from int8_tbl i1\n  group by grouping sets(1, 2)\n) ss\nwhere x = 1 and q1 = 123;\n                    QUERY PLAN                    \n--------------------------------------------------\n Subquery Scan on ss\n   Output: ss.x, ss.q1, ss.sum\n   Filter: ((ss.x = 1) AND (ss.q1 = 123))\n   ->  GroupAggregate\n         Output: (1), i1.q1, sum(i1.q2)\n         Group Key: (1)\n         Sort Key: i1.q1\n           Group Key: i1.q1\n         ->  Sort\n               Output: (1), i1.q1, i1.q2\n               Sort Key: (1)\n               ->  Seq Scan on public.int8_tbl i1\n                     Output: 1, i1.q1, i1.q2\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "select * from (\n  select 1 as x, q1, sum(q2)\n  from int8_tbl i1\n  group by grouping sets(1, 2)\n) ss\nwhere x = 1 and q1 = 123;\n x | q1 | sum \n---+----+-----\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "-- check handling of pulled-up SubPlan in GROUPING() argument (bug #17479)\nexplain (verbose, costs off)\nselect grouping(ss.x)\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n                        QUERY PLAN                        \n----------------------------------------------------------\n GroupAggregate\n   Output: GROUPING((SubPlan expr_1)), ((SubPlan expr_2))\n   Group Key: ((SubPlan expr_2))\n   ->  Sort\n         Output: ((SubPlan expr_2)), i1.q1\n         Sort Key: ((SubPlan expr_2))\n         ->  Seq Scan on public.int8_tbl i1\n               Output: (SubPlan expr_2), i1.q1\n               SubPlan expr_2\n                 ->  Result\n                       Output: i1.q1\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "select grouping(ss.x)\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n grouping \n----------\n        0\n        0\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "explain (verbose, costs off)\nselect (select grouping(ss.x))\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n                   QUERY PLAN                   \n------------------------------------------------\n GroupAggregate\n   Output: (SubPlan expr_1), ((SubPlan expr_3))\n   Group Key: ((SubPlan expr_3))\n   ->  Sort\n         Output: ((SubPlan expr_3)), i1.q1\n         Sort Key: ((SubPlan expr_3))\n         ->  Seq Scan on public.int8_tbl i1\n               Output: (SubPlan expr_3), i1.q1\n               SubPlan expr_3\n                 ->  Result\n                       Output: i1.q1\n   SubPlan expr_1\n     ->  Result\n           Output: GROUPING((SubPlan expr_2))\n(14 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "select (select grouping(ss.x))\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n grouping \n----------\n        0\n        0\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- simple rescan tests\nselect a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by rollup (a,b);\n a | b | sum \n---+---+-----\n 1 | 1 |   1\n 1 | 2 |   1\n 1 | 3 |   1\n 1 |   |   3\n 2 | 1 |   2\n 2 | 2 |   2\n 2 | 3 |   2\n 2 |   |   6\n   |   |   9\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "select *\n  from (values (1),(2)) v(x),\n       lateral (select a, b, sum(v.x) from gstest_data(v.x) group by rollup (a,b)) s;\nERROR:  aggregate functions are not allowed in FROM clause of their own query level\nLINE 3:        lateral (select a, b, sum(v.x) from gstest_data(v.x) ...\n                                     ^\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "-- min max optimization should still work with GROUP BY ()\nexplain (costs off)\n  select min(unique1) from tenk1 GROUP BY ();\n                         QUERY PLAN                         \n------------------------------------------------------------\n Result\n   Replaces: MinMaxAggregate\n   InitPlan minmax_1\n     ->  Limit\n           ->  Index Only Scan using tenk1_unique1 on tenk1\n                 Index Cond: (unique1 IS NOT NULL)\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "-- Views with GROUPING SET queries\nCREATE VIEW gstest_view AS select a, b, grouping(a,b), sum(c), count(*), max(c)\n  from gstest2 group by rollup ((a,b,c),(c,d));\nNOTICE:  view \"gstest_view\" will be a temporary view\nDETAIL:  It depends on temporary table gstest2.\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "select pg_get_viewdef('gstest_view'::regclass, true);\n            pg_get_viewdef             \n---------------------------------------\n  SELECT a,                           +\n     b,                               +\n     GROUPING(a, b) AS \"grouping\",    +\n     sum(c) AS sum,                   +\n     count(*) AS count,               +\n     max(c) AS max                    +\n    FROM gstest2                      +\n   GROUP BY ROLLUP((a, b, c), (c, d));\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "-- Nested queries with 3 or more levels of nesting\nselect(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n grouping \n----------\n        0\n        0\n        0\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "select(select (select grouping(e,f) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n grouping \n----------\n        0\n        1\n        3\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "select(select (select grouping(c) from (values (1)) v2(c) GROUP BY c) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n grouping \n----------\n        0\n        0\n        0\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "-- Combinations of operations\nselect a, b, c, d from gstest2 group by rollup(a,b),grouping sets(c,d);\n a | b | c | d \n---+---+---+---\n 1 | 1 | 1 |  \n 1 |   | 1 |  \n   |   | 1 |  \n 1 | 1 | 2 |  \n 1 | 2 | 2 |  \n 1 |   | 2 |  \n 2 | 2 | 2 |  \n 2 |   | 2 |  \n   |   | 2 |  \n 1 | 1 |   | 1\n 1 |   |   | 1\n   |   |   | 1\n 1 | 1 |   | 2\n 1 | 2 |   | 2\n 1 |   |   | 2\n 2 | 2 |   | 2\n 2 |   |   | 2\n   |   |   | 2\n(18 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "select a, b from (values (1,2),(2,3)) v(a,b) group by a,b, grouping sets(a);\n a | b \n---+---\n 1 | 2\n 2 | 3\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "-- Tests for chained aggregates\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;\n a | b | grouping | sum | count | max \n---+---+----------+-----+-------+-----\n 1 | 1 |        0 |  21 |     2 |  11\n 1 | 2 |        0 |  25 |     2 |  13\n 1 | 3 |        0 |  14 |     1 |  14\n 2 | 3 |        0 |  15 |     1 |  15\n 3 | 3 |        0 |  16 |     1 |  16\n 3 | 4 |        0 |  17 |     1 |  17\n 4 | 1 |        0 |  37 |     2 |  19\n   |   |        3 |  21 |     2 |  11\n   |   |        3 |  21 |     2 |  11\n   |   |        3 |  25 |     2 |  13\n   |   |        3 |  25 |     2 |  13\n   |   |        3 |  14 |     1 |  14\n   |   |        3 |  14 |     1 |  14\n   |   |        3 |  15 |     1 |  15\n   |   |        3 |  15 |     1 |  15\n   |   |        3 |  16 |     1 |  16\n   |   |        3 |  16 |     1 |  16\n   |   |        3 |  17 |     1 |  17\n   |   |        3 |  17 |     1 |  17\n   |   |        3 |  37 |     2 |  19\n   |   |        3 |  37 |     2 |  19\n(21 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP((e+1),(f+1));\n grouping \n----------\n        0\n        0\n        0\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY CUBE((e+1),(f+1)) ORDER BY (e+1),(f+1);\n grouping \n----------\n        0\n        0\n        0\n        0\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n  from gstest2 group by cube (a,b) order by rsum, a, b;\n a | b | sum | rsum \n---+---+-----+------\n 1 | 1 |   8 |    8\n 1 | 2 |   2 |   10\n 1 |   |  10 |   20\n 2 | 2 |   2 |   22\n 2 |   |   2 |   24\n   | 1 |   8 |   32\n   | 2 |   4 |   36\n   |   |  12 |   48\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "select a, b, sum(c) from (values (1,1,10),(1,1,11),(1,2,12),(1,2,13),(1,3,14),(2,3,15),(3,3,16),(3,4,17),(4,1,18),(4,1,19)) v(a,b,c) group by rollup (a,b);\n a | b | sum \n---+---+-----\n 1 | 1 |  21\n 1 | 2 |  25\n 1 | 3 |  14\n 1 |   |  60\n 2 | 3 |  15\n 2 |   |  15\n 3 | 3 |  16\n 3 | 4 |  17\n 3 |   |  33\n 4 | 1 |  37\n 4 |   |  37\n   |   | 145\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "select a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by cube (a,b) order by a,b;\n a | b | sum \n---+---+-----\n 1 | 1 |   1\n 1 | 2 |   1\n 1 | 3 |   1\n 1 |   |   3\n 2 | 1 |   2\n 2 | 2 |   2\n 2 | 3 |   2\n 2 |   |   6\n   | 1 |   3\n   | 2 |   3\n   | 3 |   3\n   |   |   9\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "-- Test reordering of grouping sets\nexplain (costs off)\nselect * from gstest1 group by grouping sets((a,b,v),(v)) order by v,b,a;\n                                     QUERY PLAN                                     \n------------------------------------------------------------------------------------\n Incremental Sort\n   Sort Key: \"*VALUES*\".column3, \"*VALUES*\".column2, \"*VALUES*\".column1\n   Presorted Key: \"*VALUES*\".column3\n   ->  GroupAggregate\n         Group Key: \"*VALUES*\".column3, \"*VALUES*\".column2, \"*VALUES*\".column1\n         Group Key: \"*VALUES*\".column3\n         ->  Sort\n               Sort Key: \"*VALUES*\".column3, \"*VALUES*\".column2, \"*VALUES*\".column1\n               ->  Values Scan on \"*VALUES*\"\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "-- Agg level check. This query should error out.\nselect (select grouping(a,b) from gstest2) from gstest2 group by a,b;\nERROR:  arguments to GROUPING must be grouping expressions of the associated query level\nLINE 1: select (select grouping(a,b) from gstest2) from gstest2 grou...\n                                ^\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "--Nested queries\nselect a, b, sum(c), count(*) from gstest2 group by grouping sets (rollup(a,b),a);\n a | b | sum | count \n---+---+-----+-------\n 1 | 1 |   8 |     7\n 1 | 2 |   2 |     1\n 1 |   |  10 |     8\n 1 |   |  10 |     8\n 2 | 2 |   2 |     1\n 2 |   |   2 |     1\n 2 |   |   2 |     1\n   |   |  12 |     9\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "-- HAVING queries\nselect ten, sum(distinct four) from onek a\ngroup by grouping sets((ten,four),(ten))\nhaving exists (select 1 from onek b where sum(distinct a.four) = b.four);\n ten | sum \n-----+-----\n   0 |   0\n   0 |   2\n   0 |   2\n   1 |   1\n   1 |   3\n   2 |   0\n   2 |   2\n   2 |   2\n   3 |   1\n   3 |   3\n   4 |   0\n   4 |   2\n   4 |   2\n   5 |   1\n   5 |   3\n   6 |   0\n   6 |   2\n   6 |   2\n   7 |   1\n   7 |   3\n   8 |   0\n   8 |   2\n   8 |   2\n   9 |   1\n   9 |   3\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "-- Tests around pushdown of HAVING clauses, partially testing against previous bugs\nselect a,count(*) from gstest2 group by rollup(a) order by a;\n a | count \n---+-------\n 1 |     8\n 2 |     1\n   |     9\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "select a,count(*) from gstest2 group by rollup(a) having a is distinct from 1 order by a;\n a | count \n---+-------\n 2 |     1\n   |     9\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "explain (costs off)\n  select a,count(*) from gstest2 group by rollup(a) having a is distinct from 1 order by a;\n               QUERY PLAN               \n----------------------------------------\n Sort\n   Sort Key: a\n   ->  GroupAggregate\n         Group Key: a\n         Group Key: ()\n         Filter: (a IS DISTINCT FROM 1)\n         ->  Sort\n               Sort Key: a\n               ->  Seq Scan on gstest2\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "select v.c, (select count(*) from gstest2 group by () having v.c)\n  from (values (false),(true)) v(c) order by v.c;\n c | count \n---+-------\n f |      \n t |     9\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "explain (costs off)\n  select v.c, (select count(*) from gstest2 group by () having v.c)\n    from (values (false),(true)) v(c) order by v.c;\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Sort\n   Sort Key: \"*VALUES*\".column1\n   ->  Values Scan on \"*VALUES*\"\n         SubPlan expr_1\n           ->  Aggregate\n                 Group Key: ()\n                 Filter: \"*VALUES*\".column1\n                 ->  Result\n                       One-Time Filter: \"*VALUES*\".column1\n                       ->  Seq Scan on gstest2\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "-- test pushdown of non-degenerate HAVING clause that does not reference any\n-- columns that are nullable by grouping sets\nexplain (costs off)\nselect a, b, count(*) from gstest2 group by grouping sets ((a, b), (a)) having a > 1 and b > 1;\n           QUERY PLAN            \n---------------------------------\n GroupAggregate\n   Group Key: a, b\n   Group Key: a\n   Filter: (b > 1)\n   ->  Sort\n         Sort Key: a, b\n         ->  Seq Scan on gstest2\n               Filter: (a > 1)\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "select a, b, count(*) from gstest2 group by grouping sets ((a, b), (a)) having a > 1 and b > 1;\n a | b | count \n---+---+-------\n 2 | 2 |     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "explain (costs off)\nselect a, b, count(*) from gstest2 group by rollup(a), b having b > 1;\n           QUERY PLAN            \n---------------------------------\n GroupAggregate\n   Group Key: b, a\n   Group Key: b\n   ->  Sort\n         Sort Key: b, a\n         ->  Seq Scan on gstest2\n               Filter: (b > 1)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "select a, b, count(*) from gstest2 group by rollup(a), b having b > 1;\n a | b | count \n---+---+-------\n 1 | 2 |     1\n 2 | 2 |     1\n   | 2 |     2\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "-- test pushdown of degenerate HAVING clause\nexplain (costs off)\nselect count(*) from gstest2 group by grouping sets (()) having false;\n            QUERY PLAN             \n-----------------------------------\n Aggregate\n   Group Key: ()\n   Filter: false\n   ->  Result\n         Replaces: Scan on gstest2\n         One-Time Filter: false\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "select count(*) from gstest2 group by grouping sets (()) having false;\n count \n-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "explain (costs off)\nselect a, count(*) from gstest2 group by grouping sets ((a), ()) having false;\n               QUERY PLAN                \n-----------------------------------------\n GroupAggregate\n   Group Key: a\n   Group Key: ()\n   Filter: false\n   ->  Sort\n         Sort Key: a\n         ->  Result\n               Replaces: Scan on gstest2\n               One-Time Filter: false\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "select a, count(*) from gstest2 group by grouping sets ((a), ()) having false;\n a | count \n---+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "explain (costs off)\nselect a, b, count(*) from gstest2 group by grouping sets ((a), (b)) having false;\n               QUERY PLAN                \n-----------------------------------------\n GroupAggregate\n   Group Key: a\n   Sort Key: b\n     Group Key: b\n   ->  Sort\n         Sort Key: a\n         ->  Result\n               Replaces: Scan on gstest2\n               One-Time Filter: false\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "select a, b, count(*) from gstest2 group by grouping sets ((a), (b)) having false;\n a | b | count \n---+---+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "-- HAVING with GROUPING queries\nselect ten, grouping(ten) from onek\ngroup by grouping sets(ten) having grouping(ten) >= 0\norder by 2,1;\n ten | grouping \n-----+----------\n   0 |        0\n   1 |        0\n   2 |        0\n   3 |        0\n   4 |        0\n   5 |        0\n   6 |        0\n   7 |        0\n   8 |        0\n   9 |        0\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "select ten, grouping(ten) from onek\ngroup by grouping sets(ten, four) having grouping(ten) > 0\norder by 2,1;\n ten | grouping \n-----+----------\n     |        1\n     |        1\n     |        1\n     |        1\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "select ten, grouping(ten) from onek\ngroup by rollup(ten) having grouping(ten) > 0\norder by 2,1;\n ten | grouping \n-----+----------\n     |        1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "select ten, grouping(ten) from onek\ngroup by cube(ten) having grouping(ten) > 0\norder by 2,1;\n ten | grouping \n-----+----------\n     |        1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "select ten, grouping(ten) from onek\ngroup by (ten) having grouping(ten) >= 0\norder by 2,1;\n ten | grouping \n-----+----------\n   0 |        0\n   1 |        0\n   2 |        0\n   3 |        0\n   4 |        0\n   5 |        0\n   6 |        0\n   7 |        0\n   8 |        0\n   9 |        0\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "-- FILTER queries\nselect ten, sum(distinct four) filter (where four::text ~ '123') from onek a\ngroup by rollup(ten);\n ten | sum \n-----+-----\n   0 |    \n   1 |    \n   2 |    \n   3 |    \n   4 |    \n   5 |    \n   6 |    \n   7 |    \n   8 |    \n   9 |    \n     |    \n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "-- More rescan tests\nselect * from (values (1),(2)) v(a) left join lateral (select v.a, four, ten, count(*) from onek group by cube(four,ten)) s on true order by v.a,four,ten;\n a | a | four | ten | count \n---+---+------+-----+-------\n 1 | 1 |    0 |   0 |    50\n 1 | 1 |    0 |   2 |    50\n 1 | 1 |    0 |   4 |    50\n 1 | 1 |    0 |   6 |    50\n 1 | 1 |    0 |   8 |    50\n 1 | 1 |    0 |     |   250\n 1 | 1 |    1 |   1 |    50\n 1 | 1 |    1 |   3 |    50\n 1 | 1 |    1 |   5 |    50\n 1 | 1 |    1 |   7 |    50\n 1 | 1 |    1 |   9 |    50\n 1 | 1 |    1 |     |   250\n 1 | 1 |    2 |   0 |    50\n 1 | 1 |    2 |   2 |    50\n 1 | 1 |    2 |   4 |    50\n 1 | 1 |    2 |   6 |    50\n 1 | 1 |    2 |   8 |    50\n 1 | 1 |    2 |     |   250\n 1 | 1 |    3 |   1 |    50\n 1 | 1 |    3 |   3 |    50\n 1 | 1 |    3 |   5 |    50\n 1 | 1 |    3 |   7 |    50\n 1 | 1 |    3 |   9 |    50\n 1 | 1 |    3 |     |   250\n 1 | 1 |      |   0 |   100\n 1 | 1 |      |   1 |   100\n 1 | 1 |      |   2 |   100\n 1 | 1 |      |   3 |   100\n 1 | 1 |      |   4 |   100\n 1 | 1 |      |   5 |   100\n 1 | 1 |      |   6 |   100\n 1 | 1 |      |   7 |   100\n 1 | 1 |      |   8 |   100\n 1 | 1 |      |   9 |   100\n 1 | 1 |      |     |  1000\n 2 | 2 |    0 |   0 |    50\n 2 | 2 |    0 |   2 |    50\n 2 | 2 |    0 |   4 |    50\n 2 | 2 |    0 |   6 |    50\n 2 | 2 |    0 |   8 |    50\n 2 | 2 |    0 |     |   250\n 2 | 2 |    1 |   1 |    50\n 2 | 2 |    1 |   3 |    50\n 2 | 2 |    1 |   5 |    50\n 2 | 2 |    1 |   7 |    50\n 2 | 2 |    1 |   9 |    50\n 2 | 2 |    1 |     |   250\n 2 | 2 |    2 |   0 |    50\n 2 | 2 |    2 |   2 |    50\n 2 | 2 |    2 |   4 |    50\n 2 | 2 |    2 |   6 |    50\n 2 | 2 |    2 |   8 |    50\n 2 | 2 |    2 |     |   250\n 2 | 2 |    3 |   1 |    50\n 2 | 2 |    3 |   3 |    50\n 2 | 2 |    3 |   5 |    50\n 2 | 2 |    3 |   7 |    50\n 2 | 2 |    3 |   9 |    50\n 2 | 2 |    3 |     |   250\n 2 | 2 |      |   0 |   100\n 2 | 2 |      |   1 |   100\n 2 | 2 |      |   2 |   100\n 2 | 2 |      |   3 |   100\n 2 | 2 |      |   4 |   100\n 2 | 2 |      |   5 |   100\n 2 | 2 |      |   6 |   100\n 2 | 2 |      |   7 |   100\n 2 | 2 |      |   8 |   100\n 2 | 2 |      |   9 |   100\n 2 | 2 |      |     |  1000\n(70 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "select array(select row(v.a,s1.*) from (select two,four, count(*) from onek group by cube(two,four) order by two,four) s1) from (values (1),(2)) v(a);\n                                                                        array                                                                         \n------------------------------------------------------------------------------------------------------------------------------------------------------\n {\"(1,0,0,250)\",\"(1,0,2,250)\",\"(1,0,,500)\",\"(1,1,1,250)\",\"(1,1,3,250)\",\"(1,1,,500)\",\"(1,,0,250)\",\"(1,,1,250)\",\"(1,,2,250)\",\"(1,,3,250)\",\"(1,,,1000)\"}\n {\"(2,0,0,250)\",\"(2,0,2,250)\",\"(2,0,,500)\",\"(2,1,1,250)\",\"(2,1,3,250)\",\"(2,1,,500)\",\"(2,,0,250)\",\"(2,,1,250)\",\"(2,,2,250)\",\"(2,,3,250)\",\"(2,,,1000)\"}\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "-- Grouping on text columns\nselect sum(ten) from onek group by two, rollup(four::text) order by 1;\n sum  \n------\n 1000\n 1000\n 1250\n 1250\n 2000\n 2500\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "select sum(ten) from onek group by rollup(four::text), two order by 1;\n sum  \n------\n 1000\n 1000\n 1250\n 1250\n 2000\n 2500\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "-- hashing support\nset enable_hashagg = true;\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "-- failure cases\nselect count(*) from gstest4 group by rollup(unhashable_col,unsortable_col);\nERROR:  could not implement GROUP BY\nDETAIL:  Some of the datatypes only support hashing, while others only support sorting.\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "select array_agg(v order by v) from gstest4 group by grouping sets ((id,unsortable_col),(id));\nERROR:  could not implement GROUP BY\nDETAIL:  Some of the datatypes only support hashing, while others only support sorting.\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "-- simple cases\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a),(b)) order by 3,1,2;\n a | b | grouping | sum | count | max \n---+---+----------+-----+-------+-----\n 1 |   |        1 |  60 |     5 |  14\n 2 |   |        1 |  15 |     1 |  15\n 3 |   |        1 |  33 |     2 |  17\n 4 |   |        1 |  37 |     2 |  19\n   | 1 |        2 |  58 |     4 |  19\n   | 2 |        2 |  25 |     2 |  13\n   | 3 |        2 |  45 |     3 |  16\n   | 4 |        2 |  17 |     1 |  17\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "explain (costs off) select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a),(b)) order by 3,1,2;\n                                               QUERY PLAN                                               \n--------------------------------------------------------------------------------------------------------\n Sort\n   Sort Key: (GROUPING(\"*VALUES*\".column1, \"*VALUES*\".column2)), \"*VALUES*\".column1, \"*VALUES*\".column2\n   ->  HashAggregate\n         Hash Key: \"*VALUES*\".column1\n         Hash Key: \"*VALUES*\".column2\n         ->  Values Scan on \"*VALUES*\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by cube(a,b) order by 3,1,2;\n a | b | grouping | sum | count | max \n---+---+----------+-----+-------+-----\n 1 | 1 |        0 |  21 |     2 |  11\n 1 | 2 |        0 |  25 |     2 |  13\n 1 | 3 |        0 |  14 |     1 |  14\n 2 | 3 |        0 |  15 |     1 |  15\n 3 | 3 |        0 |  16 |     1 |  16\n 3 | 4 |        0 |  17 |     1 |  17\n 4 | 1 |        0 |  37 |     2 |  19\n 1 |   |        1 |  60 |     5 |  14\n 2 |   |        1 |  15 |     1 |  15\n 3 |   |        1 |  33 |     2 |  17\n 4 |   |        1 |  37 |     2 |  19\n   | 1 |        2 |  58 |     4 |  19\n   | 2 |        2 |  25 |     2 |  13\n   | 3 |        2 |  45 |     3 |  16\n   | 4 |        2 |  17 |     1 |  17\n   |   |        3 | 145 |    10 |  19\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "explain (costs off) select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by cube(a,b) order by 3,1,2;\n                                               QUERY PLAN                                               \n--------------------------------------------------------------------------------------------------------\n Sort\n   Sort Key: (GROUPING(\"*VALUES*\".column1, \"*VALUES*\".column2)), \"*VALUES*\".column1, \"*VALUES*\".column2\n   ->  MixedAggregate\n         Hash Key: \"*VALUES*\".column1, \"*VALUES*\".column2\n         Hash Key: \"*VALUES*\".column1\n         Hash Key: \"*VALUES*\".column2\n         Group Key: ()\n         ->  Values Scan on \"*VALUES*\"\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "-- shouldn't try and hash\nexplain (costs off)\n  select a, b, grouping(a,b), array_agg(v order by v)\n    from gstest1 group by cube(a,b);\n                        QUERY PLAN                        \n----------------------------------------------------------\n GroupAggregate\n   Group Key: \"*VALUES*\".column1, \"*VALUES*\".column2\n   Group Key: \"*VALUES*\".column1\n   Group Key: ()\n   Sort Key: \"*VALUES*\".column2\n     Group Key: \"*VALUES*\".column2\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1, \"*VALUES*\".column2\n         ->  Values Scan on \"*VALUES*\"\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "-- unsortable cases\nselect unsortable_col, count(*)\n  from gstest4 group by grouping sets ((unsortable_col),(unsortable_col))\n  order by unsortable_col::text;\n unsortable_col | count \n----------------+-------\n              1 |     4\n              1 |     4\n              2 |     4\n              2 |     4\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "-- mixed hashable/sortable cases\nselect unhashable_col, unsortable_col,\n       grouping(unhashable_col, unsortable_col),\n       count(*), sum(v)\n  from gstest4 group by grouping sets ((unhashable_col),(unsortable_col))\n order by 3, 5;\n unhashable_col | unsortable_col | grouping | count | sum \n----------------+----------------+----------+-------+-----\n 0000           |                |        1 |     2 |  17\n 0001           |                |        1 |     2 |  34\n 0010           |                |        1 |     2 |  68\n 0011           |                |        1 |     2 | 136\n                |              2 |        2 |     4 |  60\n                |              1 |        2 |     4 | 195\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "explain (costs off)\n  select unhashable_col, unsortable_col,\n         grouping(unhashable_col, unsortable_col),\n         count(*), sum(v)\n    from gstest4 group by grouping sets ((unhashable_col),(unsortable_col))\n   order by 3,5;\n                            QUERY PLAN                            \n------------------------------------------------------------------\n Sort\n   Sort Key: (GROUPING(unhashable_col, unsortable_col)), (sum(v))\n   ->  MixedAggregate\n         Hash Key: unsortable_col\n         Group Key: unhashable_col\n         ->  Sort\n               Sort Key: unhashable_col\n               ->  Seq Scan on gstest4\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "select unhashable_col, unsortable_col,\n       grouping(unhashable_col, unsortable_col),\n       count(*), sum(v)\n  from gstest4 group by grouping sets ((v,unhashable_col),(v,unsortable_col))\n order by 3,5;\n unhashable_col | unsortable_col | grouping | count | sum \n----------------+----------------+----------+-------+-----\n 0000           |                |        1 |     1 |   1\n 0001           |                |        1 |     1 |   2\n 0010           |                |        1 |     1 |   4\n 0011           |                |        1 |     1 |   8\n 0000           |                |        1 |     1 |  16\n 0001           |                |        1 |     1 |  32\n 0010           |                |        1 |     1 |  64\n 0011           |                |        1 |     1 | 128\n                |              1 |        2 |     1 |   1\n                |              1 |        2 |     1 |   2\n                |              2 |        2 |     1 |   4\n                |              2 |        2 |     1 |   8\n                |              2 |        2 |     1 |  16\n                |              2 |        2 |     1 |  32\n                |              1 |        2 |     1 |  64\n                |              1 |        2 |     1 | 128\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "explain (costs off)\n  select unhashable_col, unsortable_col,\n         grouping(unhashable_col, unsortable_col),\n         count(*), sum(v)\n    from gstest4 group by grouping sets ((v,unhashable_col),(v,unsortable_col))\n   order by 3,5;\n                            QUERY PLAN                            \n------------------------------------------------------------------\n Sort\n   Sort Key: (GROUPING(unhashable_col, unsortable_col)), (sum(v))\n   ->  MixedAggregate\n         Hash Key: v, unsortable_col\n         Group Key: v, unhashable_col\n         ->  Sort\n               Sort Key: v, unhashable_col\n               ->  Seq Scan on gstest4\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "-- empty input: first is 0 rows, second 1, third 3 etc.\nselect a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);\n a | b | sum | count \n---+---+-----+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "explain (costs off)\n  select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);\n           QUERY PLAN           \n--------------------------------\n HashAggregate\n   Hash Key: a, b\n   Hash Key: a\n   ->  Seq Scan on gstest_empty\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),());\n a | b | sum | count \n---+---+-----+-------\n   |   |     |     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());\n a | b | sum | count \n---+---+-----+-------\n   |   |     |     0\n   |   |     |     0\n   |   |     |     0\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "explain (costs off)\n  select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());\n           QUERY PLAN           \n--------------------------------\n MixedAggregate\n   Hash Key: a, b\n   Group Key: ()\n   Group Key: ()\n   Group Key: ()\n   ->  Seq Scan on gstest_empty\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());\n sum | count \n-----+-------\n     |     0\n     |     0\n     |     0\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "explain (costs off)\n  select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());\n           QUERY PLAN           \n--------------------------------\n Aggregate\n   Group Key: ()\n   Group Key: ()\n   Group Key: ()\n   ->  Seq Scan on gstest_empty\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "-- check that functionally dependent cols are not nulled\nselect a, d, grouping(a,b,c)\n  from gstest3\n group by grouping sets ((a,b), (a,c));\n a | d | grouping \n---+---+----------\n 1 | 1 |        1\n 2 | 2 |        1\n 1 | 1 |        2\n 2 | 2 |        2\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "explain (costs off)\n  select a, d, grouping(a,b,c)\n    from gstest3\n   group by grouping sets ((a,b), (a,c));\n        QUERY PLAN         \n---------------------------\n HashAggregate\n   Hash Key: a, b\n   Hash Key: a, c\n   ->  Seq Scan on gstest3\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "-- simple rescan tests\nselect a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by grouping sets (a,b)\n order by 1, 2, 3;\n a | b | sum \n---+---+-----\n 1 |   |   3\n 2 |   |   6\n   | 1 |   3\n   | 2 |   3\n   | 3 |   3\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "explain (costs off)\n  select a, b, sum(v.x)\n    from (values (1),(2)) v(x), gstest_data(v.x)\n   group by grouping sets (a,b)\n   order by 3, 1, 2;\n                             QUERY PLAN                              \n---------------------------------------------------------------------\n Sort\n   Sort Key: (sum(\"*VALUES*\".column1)), gstest_data.a, gstest_data.b\n   ->  HashAggregate\n         Hash Key: gstest_data.a\n         Hash Key: gstest_data.b\n         ->  Nested Loop\n               ->  Values Scan on \"*VALUES*\"\n               ->  Function Scan on gstest_data\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "select *\n  from (values (1),(2)) v(x),\n       lateral (select a, b, sum(v.x) from gstest_data(v.x) group by grouping sets (a,b)) s;\nERROR:  aggregate functions are not allowed in FROM clause of their own query level\nLINE 3:        lateral (select a, b, sum(v.x) from gstest_data(v.x) ...\n                                     ^\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "explain (costs off)\n  select *\n    from (values (1),(2)) v(x),\n         lateral (select a, b, sum(v.x) from gstest_data(v.x) group by grouping sets (a,b)) s;\nERROR:  aggregate functions are not allowed in FROM clause of their own query level\nLINE 4:          lateral (select a, b, sum(v.x) from gstest_data(v.x...\n                                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "-- Tests for chained aggregates\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;\n a | b | grouping | sum | count | max \n---+---+----------+-----+-------+-----\n 1 | 1 |        0 |  21 |     2 |  11\n 1 | 2 |        0 |  25 |     2 |  13\n 1 | 3 |        0 |  14 |     1 |  14\n 2 | 3 |        0 |  15 |     1 |  15\n 3 | 3 |        0 |  16 |     1 |  16\n 3 | 4 |        0 |  17 |     1 |  17\n 4 | 1 |        0 |  37 |     2 |  19\n   |   |        3 |  21 |     2 |  11\n   |   |        3 |  21 |     2 |  11\n   |   |        3 |  25 |     2 |  13\n   |   |        3 |  25 |     2 |  13\n   |   |        3 |  14 |     1 |  14\n   |   |        3 |  14 |     1 |  14\n   |   |        3 |  15 |     1 |  15\n   |   |        3 |  15 |     1 |  15\n   |   |        3 |  16 |     1 |  16\n   |   |        3 |  16 |     1 |  16\n   |   |        3 |  17 |     1 |  17\n   |   |        3 |  17 |     1 |  17\n   |   |        3 |  37 |     2 |  19\n   |   |        3 |  37 |     2 |  19\n(21 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "explain (costs off)\n  select a, b, grouping(a,b), sum(v), count(*), max(v)\n    from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;\n                                        QUERY PLAN                                         \n-------------------------------------------------------------------------------------------\n Sort\n   Sort Key: (GROUPING(\"*VALUES*\".column1, \"*VALUES*\".column2)), (max(\"*VALUES*\".column3))\n   ->  HashAggregate\n         Hash Key: \"*VALUES*\".column1, \"*VALUES*\".column2\n         Hash Key: (\"*VALUES*\".column1 + 1), (\"*VALUES*\".column2 + 1)\n         Hash Key: (\"*VALUES*\".column1 + 2), (\"*VALUES*\".column2 + 2)\n         ->  Values Scan on \"*VALUES*\"\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n  from gstest2 group by cube (a,b) order by rsum, a, b;\n a | b | sum | rsum \n---+---+-----+------\n 1 | 1 |   8 |    8\n 1 | 2 |   2 |   10\n 1 |   |  10 |   20\n 2 | 2 |   2 |   22\n 2 |   |   2 |   24\n   | 1 |   8 |   32\n   | 2 |   4 |   36\n   |   |  12 |   48\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "explain (costs off)\n  select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n    from gstest2 group by cube (a,b) order by rsum, a, b;\n                 QUERY PLAN                  \n---------------------------------------------\n Sort\n   Sort Key: (sum((sum(c))) OVER w1), a, b\n   ->  WindowAgg\n         Window: w1 AS (ORDER BY a, b)\n         ->  Sort\n               Sort Key: a, b\n               ->  MixedAggregate\n                     Hash Key: a, b\n                     Hash Key: a\n                     Hash Key: b\n                     Group Key: ()\n                     ->  Seq Scan on gstest2\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "select a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by cube (a,b) order by a,b;\n a | b | sum \n---+---+-----\n 1 | 1 |   1\n 1 | 2 |   1\n 1 | 3 |   1\n 1 |   |   3\n 2 | 1 |   2\n 2 | 2 |   2\n 2 | 3 |   2\n 2 |   |   6\n   | 1 |   3\n   | 2 |   3\n   | 3 |   3\n   |   |   9\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "explain (costs off)\n  select a, b, sum(v.x)\n    from (values (1),(2)) v(x), gstest_data(v.x)\n   group by cube (a,b) order by a,b;\n                   QUERY PLAN                   \n------------------------------------------------\n Sort\n   Sort Key: gstest_data.a, gstest_data.b\n   ->  MixedAggregate\n         Hash Key: gstest_data.a, gstest_data.b\n         Hash Key: gstest_data.a\n         Hash Key: gstest_data.b\n         Group Key: ()\n         ->  Nested Loop\n               ->  Values Scan on \"*VALUES*\"\n               ->  Function Scan on gstest_data\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "-- Verify that we correctly handle the child node returning a\n-- non-minimal slot, which happens if the input is pre-sorted,\n-- e.g. due to an index scan.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "SET LOCAL enable_hashagg = false;\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "EXPLAIN (COSTS OFF) SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n              QUERY PLAN               \n---------------------------------------\n Sort\n   Sort Key: a, b\n   ->  GroupAggregate\n         Group Key: a\n         Group Key: ()\n         Sort Key: b\n           Group Key: b\n         ->  Sort\n               Sort Key: a\n               ->  Seq Scan on gstest3\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n a | b | count | max | max \n---+---+-------+-----+-----\n 1 |   |     1 |   1 |   1\n 2 |   |     1 |   2 |   2\n   | 1 |     1 |   1 |   1\n   | 2 |     1 |   2 |   2\n   |   |     2 |   2 |   2\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "SET LOCAL enable_seqscan = false;\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "EXPLAIN (COSTS OFF) SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n                      QUERY PLAN                      \n------------------------------------------------------\n Sort\n   Sort Key: a, b\n   ->  GroupAggregate\n         Group Key: a\n         Group Key: ()\n         Sort Key: b\n           Group Key: b\n         ->  Index Scan using gstest3_pkey on gstest3\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n a | b | count | max | max \n---+---+-------+-----+-----\n 1 |   |     1 |   1 |   1\n 2 |   |     1 |   2 |   2\n   | 1 |     1 |   1 |   1\n   | 2 |     1 |   2 |   2\n   |   |     2 |   2 |   2\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "-- Verify handling of injecting NULL values for the rollup row works correctly\n-- when additional columns need to be deformed from the tuple after the NULL\n-- is added.\nbegin;\n",
+    "judged": true
+   },
+   {
+    "step": 147,
+    "expected": "insert into gstest3 values(3,4,null,5);\n",
+    "judged": true
+   },
+   {
+    "step": 148,
+    "expected": "set enable_hashagg = false;\n",
+    "judged": true
+   },
+   {
+    "step": 149,
+    "expected": "select b, c, d, grouping(b, c) AS g from gstest3 where a = 3 group by grouping sets ((a, b), (a, c));\n b | c | d | g \n---+---+---+---\n 4 |   | 5 | 1\n   |   | 5 | 2\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 150,
+    "expected": "rollback;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "93ec486803b703fbc7fe7ea332da92e30cefc381",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- grouping sets\n--\n\n-- test data sources\n\ncreate temp view gstest1(a,b,v)\n  as values (1,1,10),(1,1,11),(1,2,12),(1,2,13),(1,3,14),\n            (2,3,15),\n            (3,3,16),(3,4,17),\n            (4,1,18),(4,1,19);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\ncreate temp table gstest2 (a integer, b integer, c integer, d integer,\n                           e integer, f integer, g integer, h integer);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "copy gstest2 from stdin;\n1\t1\t1\t1\t1\t1\t1\t1\n1\t1\t1\t1\t1\t1\t1\t2\n1\t1\t1\t1\t1\t1\t2\t2\n1\t1\t1\t1\t1\t2\t2\t2\n1\t1\t1\t1\t2\t2\t2\t2\n1\t1\t1\t2\t2\t2\t2\t2\n1\t1\t2\t2\t2\t2\t2\t2\n1\t2\t2\t2\t2\t2\t2\t2\n2\t2\t2\t2\t2\t2\t2\t2\n\\.\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\ncreate temp table gstest3 (a integer, b integer, c integer, d integer);\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "copy gstest3 from stdin;\n1\t1\t1\t1\n2\t2\t2\t2\n\\.\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "alter table gstest3 add primary key (a);\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\ncreate temp table gstest4(id integer, v integer,\n                          unhashable_col bit(4), unsortable_col xid);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "insert into gstest4\nvalues (1,1,b'0000','1'), (2,2,b'0001','1'),\n       (3,4,b'0010','2'), (4,8,b'0011','2'),\n       (5,16,b'0000','2'), (6,32,b'0001','2'),\n       (7,64,b'0010','1'), (8,128,b'0011','1');\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\ncreate temp table gstest_empty (a integer, b integer, v integer);\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\ncreate function gstest_data(v integer, out a integer, out b integer)\n  returns setof record\n  as $f$\n    begin\n      return query select v, i from generate_series(1,3) i;\n    end;\n  $f$ language plpgsql;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- basic functionality\n\nset enable_hashagg = false;  -- test hashing explicitly later\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- simple rollup with multiple plain aggregates, with and without ordering\n-- (and with ordering differing from grouping)\n\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b) order by a,b;\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b) order by b desc, a;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by rollup (a,b) order by coalesce(a,0)+coalesce(b,0);\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- various types of ordered aggs\nselect a, b, grouping(a,b),\n       array_agg(v order by v),\n       string_agg(v::text, ':' order by v desc),\n       percentile_disc(0.5) within group (order by v),\n       rank(1,2,12) within group (order by a,b,v)\n  from gstest1 group by rollup (a,b) order by a,b;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\n-- test usage of grouped columns in direct args of aggs\nselect grouping(a), a, array_agg(b),\n       rank(a) within group (order by b nulls first),\n       rank(a) within group (order by b nulls last)\n  from (values (1,1),(1,4),(1,5),(3,1),(3,2)) v(a,b)\n group by rollup (a) order by a;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- nesting with window functions\nselect a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n  from gstest2 group by rollup (a,b) order by rsum, a, b;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- nesting with grouping sets\nselect sum(c) from gstest2\n  group by grouping sets((), grouping sets((), grouping sets(())))\n  order by 1 desc;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "select sum(c) from gstest2\n  group by grouping sets((), grouping sets((), grouping sets(((a, b)))))\n  order by 1 desc;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "select sum(c) from gstest2\n  group by grouping sets(grouping sets(rollup(c), grouping sets(cube(c))))\n  order by 1 desc;\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "select sum(c) from gstest2\n  group by grouping sets(a, grouping sets(a, cube(b)))\n  order by 1 desc;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "select sum(c) from gstest2\n  group by grouping sets(grouping sets((a, (b))))\n  order by 1 desc;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "select sum(c) from gstest2\n  group by grouping sets(grouping sets((a, b)))\n  order by 1 desc;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "select sum(c) from gstest2\n  group by grouping sets(grouping sets(a, grouping sets(a), a))\n  order by 1 desc;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "select sum(c) from gstest2\n  group by grouping sets(grouping sets(a, grouping sets(a, grouping sets(a), ((a)), a, grouping sets(a), (a)), a))\n  order by 1 desc;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "select sum(c) from gstest2\n  group by grouping sets((a,(a,b)), grouping sets((a,(a,b)),a))\n  order by 1 desc;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- empty input: first is 0 rows, second 1, third 3 etc.\nselect a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),());\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- empty input with joins tests some important code paths\nselect t1.a, t2.b, sum(t1.v), count(*) from gstest_empty t1, gstest_empty t2\n group by grouping sets ((t1.a,t2.b),());\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- simple joins, var resolution, GROUPING on join vars\nselect t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a)\n  from gstest1 t1, gstest2 t2\n group by grouping sets ((t1.a, t2.b), ());\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nselect t1.a, t2.b, grouping(t1.a, t2.b), sum(t1.v), max(t2.a)\n  from gstest1 t1 join gstest2 t2 on (t1.a=t2.a)\n group by grouping sets ((t1.a, t2.b), ());\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nselect a, b, grouping(a, b), sum(t1.v), max(t2.c)\n  from gstest1 t1 join gstest2 t2 using (a,b)\n group by grouping sets ((a, b), ());\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nselect a, b, grouping(a, b), sum(t1.v), max(t2.c)\n  from gstest1 t1 full join gstest2 t2 using (a,b)\n group by grouping sets ((a, b), ());\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n-- references in subqueries should work too\nselect (select a),\n       (select b),\n       (select grouping(a, b)),\n       (select sum(t1.v)),\n       (select max(t2.c))\n  from gstest1 t1 full join gstest2 t2 using (a,b)\n group by grouping sets ((a, b), ());\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- check that functionally dependent cols are not nulled\nselect a, d, grouping(a,b,c)\n  from gstest3\n group by grouping sets ((a,b), (a,c));\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- check that distinct grouping columns are kept separate\n-- even if they are equal()\nexplain (costs off)\nselect g as alias1, g as alias2\n  from generate_series(1,3) g\n group by alias1, rollup(alias2);\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nselect g as alias1, g as alias2\n  from generate_series(1,3) g\n group by alias1, rollup(alias2);\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n-- check that pulled-up subquery outputs still go to null when appropriate\nselect four, x\n  from (select four, ten, 'foo'::text as x from tenk1) as t\n  group by grouping sets (four, x)\n  having x = 'foo';\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nselect four, x || 'x'\n  from (select four, ten, 'foo'::text as x from tenk1) as t\n  group by grouping sets (four, x)\n  order by four;\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nselect (x+y)*1, sum(z)\n from (select 1 as x, 2 as y, 3 as z) s\n group by grouping sets (x+y, x);\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nselect x, not x as not_x, q2 from\n  (select *, q1 = 1 as x from int8_tbl i1) as t\n  group by grouping sets(x, q2)\n  order by x, q2;\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nselect x, y\n  from (select four as x, four as y from tenk1) as t\n  group by grouping sets (x, y)\n  having y is null\n  order by 1, 2;\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\nselect x, y || 'y'\n  from (select four as x, four as y from tenk1) as t\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- check that operands wrapped in PlaceHolderVars are capable of index matching\nbegin;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nset local enable_bitmapscan = off;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nexplain (costs off)\nselect x, y\n  from (select unique1 as x, unique2 as y from tenk1) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nselect x, y\n  from (select unique1 as x, unique2 as y from tenk1) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nexplain (costs off)\nselect x, y\n  from (select unique1::oid as x, unique2 as y from tenk1) as t\n  where x::integer = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\nselect x, y\n  from (select unique1::oid as x, unique2 as y from tenk1) as t\n  where x::integer = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nexplain (costs off)\nselect x, y\n  from (select t1.unique1 as x, t1.unique2 as y from tenk1 t1, tenk1 t2) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nselect x, y\n  from (select t1.unique1 as x, t1.unique2 as y from tenk1 t1, tenk1 t2) as t\n  where x = 1\n  group by grouping sets (x, y)\n  order by 1, 2;\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nrollback;\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- check qual push-down rules for a subquery with grouping sets\nexplain (verbose, costs off)\nselect * from (\n  select 1 as x, q1, sum(q2)\n  from int8_tbl i1\n  group by grouping sets(1, 2)\n) ss\nwhere x = 1 and q1 = 123;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nselect * from (\n  select 1 as x, q1, sum(q2)\n  from int8_tbl i1\n  group by grouping sets(1, 2)\n) ss\nwhere x = 1 and q1 = 123;\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\n-- check handling of pulled-up SubPlan in GROUPING() argument (bug #17479)\nexplain (verbose, costs off)\nselect grouping(ss.x)\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nselect grouping(ss.x)\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\nexplain (verbose, costs off)\nselect (select grouping(ss.x))\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nselect (select grouping(ss.x))\nfrom int8_tbl i1\ncross join lateral (select (select i1.q1) as x) ss\ngroup by ss.x;\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- simple rescan tests\n\nselect a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by rollup (a,b);\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nselect *\n  from (values (1),(2)) v(x),\n       lateral (select a, b, sum(v.x) from gstest_data(v.x) group by rollup (a,b)) s;\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\n-- min max optimization should still work with GROUP BY ()\nexplain (costs off)\n  select min(unique1) from tenk1 GROUP BY ();\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\n-- Views with GROUPING SET queries\nCREATE VIEW gstest_view AS select a, b, grouping(a,b), sum(c), count(*), max(c)\n  from gstest2 group by rollup ((a,b,c),(c,d));\n",
+   "offset": 297
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\nselect pg_get_viewdef('gstest_view'::regclass, true);\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\n-- Nested queries with 3 or more levels of nesting\nselect(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "select(select (select grouping(e,f) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n",
+   "offset": 306
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "select(select (select grouping(c) from (values (1)) v2(c) GROUP BY c) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\n-- Combinations of operations\nselect a, b, c, d from gstest2 group by rollup(a,b),grouping sets(c,d);\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "select a, b from (values (1,2),(2,3)) v(a,b) group by a,b, grouping sets(a);\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- Tests for chained aggregates\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP((e+1),(f+1));\n",
+   "offset": 316
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY CUBE((e+1),(f+1)) ORDER BY (e+1),(f+1);\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n  from gstest2 group by cube (a,b) order by rsum, a, b;\n",
+   "offset": 318
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "select a, b, sum(c) from (values (1,1,10),(1,1,11),(1,2,12),(1,2,13),(1,3,14),(2,3,15),(3,3,16),(3,4,17),(4,1,18),(4,1,19)) v(a,b,c) group by rollup (a,b);\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "select a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by cube (a,b) order by a,b;\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n-- Test reordering of grouping sets\nexplain (costs off)\nselect * from gstest1 group by grouping sets((a,b,v),(v)) order by v,b,a;\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- Agg level check. This query should error out.\nselect (select grouping(a,b) from gstest2) from gstest2 group by a,b;\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\n--Nested queries\nselect a, b, sum(c), count(*) from gstest2 group by grouping sets (rollup(a,b),a);\n",
+   "offset": 331
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n-- HAVING queries\nselect ten, sum(distinct four) from onek a\ngroup by grouping sets((ten,four),(ten))\nhaving exists (select 1 from onek b where sum(distinct a.four) = b.four);\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\n-- Tests around pushdown of HAVING clauses, partially testing against previous bugs\nselect a,count(*) from gstest2 group by rollup(a) order by a;\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "select a,count(*) from gstest2 group by rollup(a) having a is distinct from 1 order by a;\n",
+   "offset": 342
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "explain (costs off)\n  select a,count(*) from gstest2 group by rollup(a) having a is distinct from 1 order by a;\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\nselect v.c, (select count(*) from gstest2 group by () having v.c)\n  from (values (false),(true)) v(c) order by v.c;\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "explain (costs off)\n  select v.c, (select count(*) from gstest2 group by () having v.c)\n    from (values (false),(true)) v(c) order by v.c;\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\n-- test pushdown of non-degenerate HAVING clause that does not reference any\n-- columns that are nullable by grouping sets\nexplain (costs off)\nselect a, b, count(*) from gstest2 group by grouping sets ((a, b), (a)) having a > 1 and b > 1;\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "select a, b, count(*) from gstest2 group by grouping sets ((a, b), (a)) having a > 1 and b > 1;\n",
+   "offset": 356
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\nexplain (costs off)\nselect a, b, count(*) from gstest2 group by rollup(a), b having b > 1;\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "select a, b, count(*) from gstest2 group by rollup(a), b having b > 1;\n",
+   "offset": 360
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\n-- test pushdown of degenerate HAVING clause\nexplain (costs off)\nselect count(*) from gstest2 group by grouping sets (()) having false;\n",
+   "offset": 361
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "select count(*) from gstest2 group by grouping sets (()) having false;\n",
+   "offset": 365
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\nexplain (costs off)\nselect a, count(*) from gstest2 group by grouping sets ((a), ()) having false;\n",
+   "offset": 366
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "select a, count(*) from gstest2 group by grouping sets ((a), ()) having false;\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\nexplain (costs off)\nselect a, b, count(*) from gstest2 group by grouping sets ((a), (b)) having false;\n",
+   "offset": 370
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "select a, b, count(*) from gstest2 group by grouping sets ((a), (b)) having false;\n",
+   "offset": 373
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\n-- HAVING with GROUPING queries\nselect ten, grouping(ten) from onek\ngroup by grouping sets(ten) having grouping(ten) >= 0\norder by 2,1;\n",
+   "offset": 374
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "select ten, grouping(ten) from onek\ngroup by grouping sets(ten, four) having grouping(ten) > 0\norder by 2,1;\n",
+   "offset": 379
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "select ten, grouping(ten) from onek\ngroup by rollup(ten) having grouping(ten) > 0\norder by 2,1;\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "select ten, grouping(ten) from onek\ngroup by cube(ten) having grouping(ten) > 0\norder by 2,1;\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "select ten, grouping(ten) from onek\ngroup by (ten) having grouping(ten) >= 0\norder by 2,1;\n",
+   "offset": 388
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\n-- FILTER queries\nselect ten, sum(distinct four) filter (where four::text ~ '123') from onek a\ngroup by rollup(ten);\n",
+   "offset": 391
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\n-- More rescan tests\nselect * from (values (1),(2)) v(a) left join lateral (select v.a, four, ten, count(*) from onek group by cube(four,ten)) s on true order by v.a,four,ten;\n",
+   "offset": 395
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "select array(select row(v.a,s1.*) from (select two,four, count(*) from onek group by cube(two,four) order by two,four) s1) from (values (1),(2)) v(a);\n",
+   "offset": 398
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\n-- Grouping on text columns\nselect sum(ten) from onek group by two, rollup(four::text) order by 1;\n",
+   "offset": 399
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "select sum(ten) from onek group by rollup(four::text), two order by 1;\n",
+   "offset": 402
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "\n-- hashing support\n\nset enable_hashagg = true;\n",
+   "offset": 403
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "\n-- failure cases\n\nselect count(*) from gstest4 group by rollup(unhashable_col,unsortable_col);\n",
+   "offset": 407
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "select array_agg(v order by v) from gstest4 group by grouping sets ((id,unsortable_col),(id));\n",
+   "offset": 411
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\n-- simple cases\n\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a),(b)) order by 3,1,2;\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "explain (costs off) select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a),(b)) order by 3,1,2;\n",
+   "offset": 417
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by cube(a,b) order by 3,1,2;\n",
+   "offset": 419
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "explain (costs off) select a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by cube(a,b) order by 3,1,2;\n",
+   "offset": 422
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\n-- shouldn't try and hash\nexplain (costs off)\n  select a, b, grouping(a,b), array_agg(v order by v)\n    from gstest1 group by cube(a,b);\n",
+   "offset": 424
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "\n-- unsortable cases\nselect unsortable_col, count(*)\n  from gstest4 group by grouping sets ((unsortable_col),(unsortable_col))\n  order by unsortable_col::text;\n",
+   "offset": 429
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "\n-- mixed hashable/sortable cases\nselect unhashable_col, unsortable_col,\n       grouping(unhashable_col, unsortable_col),\n       count(*), sum(v)\n  from gstest4 group by grouping sets ((unhashable_col),(unsortable_col))\n order by 3, 5;\n",
+   "offset": 434
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "explain (costs off)\n  select unhashable_col, unsortable_col,\n         grouping(unhashable_col, unsortable_col),\n         count(*), sum(v)\n    from gstest4 group by grouping sets ((unhashable_col),(unsortable_col))\n   order by 3,5;\n",
+   "offset": 441
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "\nselect unhashable_col, unsortable_col,\n       grouping(unhashable_col, unsortable_col),\n       count(*), sum(v)\n  from gstest4 group by grouping sets ((v,unhashable_col),(v,unsortable_col))\n order by 3,5;\n",
+   "offset": 447
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "explain (costs off)\n  select unhashable_col, unsortable_col,\n         grouping(unhashable_col, unsortable_col),\n         count(*), sum(v)\n    from gstest4 group by grouping sets ((v,unhashable_col),(v,unsortable_col))\n   order by 3,5;\n",
+   "offset": 453
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\n-- empty input: first is 0 rows, second 1, third 3 etc.\nselect a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "explain (costs off)\n  select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),a);\n",
+   "offset": 462
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),());\n",
+   "offset": 464
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());\n",
+   "offset": 465
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "explain (costs off)\n  select a, b, sum(v), count(*) from gstest_empty group by grouping sets ((a,b),(),(),());\n",
+   "offset": 466
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());\n",
+   "offset": 468
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "explain (costs off)\n  select sum(v), count(*) from gstest_empty group by grouping sets ((),(),());\n",
+   "offset": 469
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\n-- check that functionally dependent cols are not nulled\nselect a, d, grouping(a,b,c)\n  from gstest3\n group by grouping sets ((a,b), (a,c));\n",
+   "offset": 471
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "explain (costs off)\n  select a, d, grouping(a,b,c)\n    from gstest3\n   group by grouping sets ((a,b), (a,c));\n",
+   "offset": 476
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\n-- simple rescan tests\n\nselect a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by grouping sets (a,b)\n order by 1, 2, 3;\n",
+   "offset": 480
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "explain (costs off)\n  select a, b, sum(v.x)\n    from (values (1),(2)) v(x), gstest_data(v.x)\n   group by grouping sets (a,b)\n   order by 3, 1, 2;\n",
+   "offset": 487
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "select *\n  from (values (1),(2)) v(x),\n       lateral (select a, b, sum(v.x) from gstest_data(v.x) group by grouping sets (a,b)) s;\n",
+   "offset": 492
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "explain (costs off)\n  select *\n    from (values (1),(2)) v(x),\n         lateral (select a, b, sum(v.x) from gstest_data(v.x) group by grouping sets (a,b)) s;\n",
+   "offset": 495
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "\n-- Tests for chained aggregates\nselect a, b, grouping(a,b), sum(v), count(*), max(v)\n  from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;\n",
+   "offset": 499
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "explain (costs off)\n  select a, b, grouping(a,b), sum(v), count(*), max(v)\n    from gstest1 group by grouping sets ((a,b),(a+1,b+1),(a+2,b+2)) order by 3,6;\n",
+   "offset": 503
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n  from gstest2 group by cube (a,b) order by rsum, a, b;\n",
+   "offset": 506
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "explain (costs off)\n  select a, b, sum(c), sum(sum(c)) over (order by a,b) as rsum\n    from gstest2 group by cube (a,b) order by rsum, a, b;\n",
+   "offset": 508
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "select a, b, sum(v.x)\n  from (values (1),(2)) v(x), gstest_data(v.x)\n group by cube (a,b) order by a,b;\n",
+   "offset": 511
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "explain (costs off)\n  select a, b, sum(v.x)\n    from (values (1),(2)) v(x), gstest_data(v.x)\n   group by cube (a,b) order by a,b;\n",
+   "offset": 514
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\n-- Verify that we correctly handle the child node returning a\n-- non-minimal slot, which happens if the input is pre-sorted,\n-- e.g. due to an index scan.\nBEGIN;\n",
+   "offset": 518
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "SET LOCAL enable_hashagg = false;\n",
+   "offset": 523
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "EXPLAIN (COSTS OFF) SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n",
+   "offset": 524
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n",
+   "offset": 525
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "SET LOCAL enable_seqscan = false;\n",
+   "offset": 526
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "EXPLAIN (COSTS OFF) SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n",
+   "offset": 527
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "SELECT a, b, count(*), max(a), max(b) FROM gstest3 GROUP BY GROUPING SETS(a, b,()) ORDER BY a, b;\n",
+   "offset": 528
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "COMMIT;\n",
+   "offset": 529
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\n-- Verify handling of injecting NULL values for the rollup row works correctly\n-- when additional columns need to be deformed from the tuple after the NULL\n-- is added.\nbegin;\n",
+   "offset": 530
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "insert into gstest3 values(3,4,null,5);\n",
+   "offset": 535
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "set enable_hashagg = false;\n",
+   "offset": 536
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "select b, c, d, grouping(b, c) AS g from gstest3 where a = 3 group by grouping sets ((a, b), (a, c));\n",
+   "offset": 537
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "rollback;\n",
+   "offset": 538
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/groupingsets.out\", \"first_judged_line\": 530, \"judged_steps\": [146, 147, 148, 149, 150], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"set\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 538], \"test_file\": \"src/test/regress/sql/groupingsets.sql\", \"unechoed_steps\": []}"
+}

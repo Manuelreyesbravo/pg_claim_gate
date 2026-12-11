@@ -1,0 +1,1201 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-4a2f5533f3ce",
+ "source": {
+  "kind": "git",
+  "commit": "4a2f5533f3ceb20727686ed5ef38107d6b295e33",
+  "date": "2026-09-23T16:37:23-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Correct on-access VM setting heuristic",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "CREATE EXTENSION pg_visibility;\n",
+   "CREATE EXTENSION pageinspect;\n",
+   "\n--\n-- recently-dropped table\n--\n\\set VERBOSITY sqlstate\n",
+   "BEGIN;\n",
+   "CREATE TABLE droppedtest (c int);\n",
+   "SELECT 'droppedtest'::regclass::oid AS oid \\gset\n",
+   "SAVEPOINT q; DROP TABLE droppedtest; RELEASE q;\n",
+   "SAVEPOINT q; SELECT * FROM pg_visibility_map(:oid); ROLLBACK TO q;\n",
+   "-- ERROR:  could not open relation with OID 16xxx\nSAVEPOINT q; SELECT 1; ROLLBACK TO q;\n",
+   "SAVEPOINT q; SELECT 1; ROLLBACK TO q;\n",
+   "SELECT pg_relation_size(:oid), pg_relation_filepath(:oid),\n  has_table_privilege(:oid, 'SELECT');\n",
+   "SELECT * FROM pg_visibility_map(:oid);\n",
+   "-- ERROR:  could not open relation with OID 16xxx\nROLLBACK;\n",
+   "\\set VERBOSITY default\n",
+   "\n--\n-- check that using the module's functions with unsupported relations will fail\n--\n\n-- partitioned tables (the parent ones) don't have visibility maps\ncreate table test_partitioned (a int) partition by list (a);\n",
+   "-- these should all fail\nselect pg_visibility('test_partitioned', 0);\n",
+   "select pg_visibility_map('test_partitioned');\n",
+   "select pg_visibility_map_summary('test_partitioned');\n",
+   "select pg_check_frozen('test_partitioned');\n",
+   "select pg_truncate_visibility_map('test_partitioned');\n",
+   "\ncreate table test_partition partition of test_partitioned for values in (1);\n",
+   "create index test_index on test_partition (a);\n",
+   "-- indexes do not, so these all fail\nselect pg_visibility('test_index', 0);\n",
+   "select pg_visibility_map('test_index');\n",
+   "select pg_visibility_map_summary('test_index');\n",
+   "select pg_check_frozen('test_index');\n",
+   "select pg_truncate_visibility_map('test_index');\n",
+   "\ncreate view test_view as select 1;\n",
+   "-- views do not have VMs, so these all fail\nselect pg_visibility('test_view', 0);\n",
+   "select pg_visibility_map('test_view');\n",
+   "select pg_visibility_map_summary('test_view');\n",
+   "select pg_check_frozen('test_view');\n",
+   "select pg_truncate_visibility_map('test_view');\n",
+   "\ncreate sequence test_sequence;\n",
+   "-- sequences do not have VMs, so these all fail\nselect pg_visibility('test_sequence', 0);\n",
+   "select pg_visibility_map('test_sequence');\n",
+   "select pg_visibility_map_summary('test_sequence');\n",
+   "select pg_check_frozen('test_sequence');\n",
+   "select pg_truncate_visibility_map('test_sequence');\n",
+   "\ncreate foreign data wrapper dummy;\n",
+   "create server dummy_server foreign data wrapper dummy;\n",
+   "create foreign table test_foreign_table () server dummy_server;\n",
+   "-- foreign tables do not have VMs, so these all fail\nselect pg_visibility('test_foreign_table', 0);\n",
+   "select pg_visibility_map('test_foreign_table');\n",
+   "select pg_visibility_map_summary('test_foreign_table');\n",
+   "select pg_check_frozen('test_foreign_table');\n",
+   "select pg_truncate_visibility_map('test_foreign_table');\n",
+   "\n-- check some of the allowed relkinds\ncreate table regular_table (a int, b text);\n",
+   "alter table regular_table alter column b set storage external;\n",
+   "insert into regular_table values (1, repeat('one', 1000)), (2, repeat('two', 1000));\n",
+   "vacuum (disable_page_skipping) regular_table;\n",
+   "select count(*) > 0 from pg_visibility('regular_table');\n",
+   "select count(*) > 0 from pg_visibility((select reltoastrelid from pg_class where relname = 'regular_table'));\n",
+   "truncate regular_table;\n",
+   "select count(*) > 0 from pg_visibility('regular_table');\n",
+   "select count(*) > 0 from pg_visibility((select reltoastrelid from pg_class where relname = 'regular_table'));\n",
+   "\ncreate materialized view matview_visibility_test as select * from regular_table;\n",
+   "vacuum (disable_page_skipping) matview_visibility_test;\n",
+   "select count(*) > 0 from pg_visibility('matview_visibility_test');\n",
+   "insert into regular_table values (1), (2);\n",
+   "refresh materialized view matview_visibility_test;\n",
+   "select count(*) > 0 from pg_visibility('matview_visibility_test');\n",
+   "\n-- regular tables which are part of a partition *do* have visibility maps\ninsert into test_partition values (1);\n",
+   "vacuum (disable_page_skipping) test_partition;\n",
+   "select count(*) > 0 from pg_visibility('test_partition', 0);\n",
+   "select count(*) > 0 from pg_visibility_map('test_partition');\n",
+   "select count(*) > 0 from pg_visibility_map_summary('test_partition');\n",
+   "select * from pg_check_frozen('test_partition'); -- hopefully none\n",
+   "select pg_truncate_visibility_map('test_partition');\n",
+   "\n-- test the case where vacuum phase I does not need to modify the heap buffer\n-- and only needs to set the VM\ncreate temp table test_vac_unmodified_heap(a int);\n",
+   "insert into test_vac_unmodified_heap values (1);\n",
+   "vacuum (freeze) test_vac_unmodified_heap;\n",
+   "select pg_visibility_map_summary('test_vac_unmodified_heap');\n",
+   "-- the checkpoint cleans the buffer dirtied by freezing the sole tuple\ncheckpoint;\n",
+   "-- truncating the VM ensures that the next vacuum will need to set it\nselect pg_truncate_visibility_map('test_vac_unmodified_heap');\n",
+   "select pg_visibility_map_summary('test_vac_unmodified_heap');\n",
+   "-- though the VM is truncated, the heap page-level visibility hint,\n-- PD_ALL_VISIBLE should still be set\nSELECT (flags & x'0004'::int) <> 0\n        FROM page_header(get_raw_page('test_vac_unmodified_heap', 0));\n",
+   "-- vacuum sets the VM\nvacuum test_vac_unmodified_heap;\n",
+   "select pg_visibility_map_summary('test_vac_unmodified_heap');\n",
+   "\n-- Test that on-access pruning during a read-only scan sets the VM. Temp\n-- tables are used because their visibility horizon depends only on this\n-- backend and no other process can pin their buffers, so the conditional\n-- cleanup lock needed for pruning is always available.\ncreate temp table test_on_access_vm(a int, b text) with (fillfactor = 90);\n",
+   "insert into test_on_access_vm select g, repeat('x', 99)\n  from generate_series(1, 500) g;\n",
+   "-- HOT-update a few rows on every page. The new versions fit in the space\n-- reserved by the fillfactor, and afterwards each page has too little free\n-- space to escape on-access pruning.\nupdate test_on_access_vm set b = b where a % 20 = 0;\n",
+   "select pg_visibility_map_summary('test_on_access_vm');\n",
+   "-- A read-only scan that prunes tuples sets the VM\nselect count(*) from test_on_access_vm;\n",
+   "select pg_visibility_map_summary('test_on_access_vm');\n",
+   "select * from pg_check_visible('test_on_access_vm');\n",
+   "-- Test that a read-only scan of newly inserted data sets the VM\ncreate temp table test_on_access_vm_insert_only(a int, b text);\n",
+   "insert into test_on_access_vm_insert_only select g, repeat('x', 99)\n  from generate_series(1, 500) g;\n",
+   "select pg_visibility_map_summary('test_on_access_vm_insert_only');\n",
+   "select count(*) from test_on_access_vm_insert_only;\n",
+   "select pg_visibility_map_summary('test_on_access_vm_insert_only');\n",
+   "select * from pg_check_visible('test_on_access_vm_insert_only');\n",
+   "-- Test that a scan of an UPDATE's target relation does not set the VM, even\n-- when no rows match.\ncreate temp table test_on_access_vm_modify(a int, b text) with (fillfactor = 90);\n",
+   "insert into test_on_access_vm_modify select g, repeat('x', 99)\n  from generate_series(1, 500) g;\n",
+   "-- Create some dead rows for the next update's on-access pruning to clean up.\n-- We need to actually do pruning to exercise the right code path.\nupdate test_on_access_vm_modify set b = b where a % 20 = 0;\n",
+   "-- This matches no rows, but scans every page as the query's result relation.\nupdate test_on_access_vm_modify set b = b where a = -1;\n",
+   "select pg_visibility_map_summary('test_on_access_vm_modify');\n"
+  ],
+  "extensions": [
+   "pg_visibility",
+   "pageinspect"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "CREATE EXTENSION pg_visibility;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE EXTENSION pageinspect;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "--\n-- recently-dropped table\n--\n\\set VERBOSITY sqlstate\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE droppedtest (c int);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT 'droppedtest'::regclass::oid AS oid \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SAVEPOINT q; DROP TABLE droppedtest; RELEASE q;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SAVEPOINT q; SELECT * FROM pg_visibility_map(:oid); ROLLBACK TO q;\nERROR:  XX000\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- ERROR:  could not open relation with OID 16xxx\nSAVEPOINT q; SELECT 1; ROLLBACK TO q;\n ?column? \n----------\n        1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SAVEPOINT q; SELECT 1; ROLLBACK TO q;\n ?column? \n----------\n        1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT pg_relation_size(:oid), pg_relation_filepath(:oid),\n  has_table_privilege(:oid, 'SELECT');\n pg_relation_size | pg_relation_filepath | has_table_privilege \n------------------+----------------------+---------------------\n                  |                      | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT * FROM pg_visibility_map(:oid);\nERROR:  XX000\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- ERROR:  could not open relation with OID 16xxx\nROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "\\set VERBOSITY default\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "--\n-- check that using the module's functions with unsupported relations will fail\n--\n-- partitioned tables (the parent ones) don't have visibility maps\ncreate table test_partitioned (a int) partition by list (a);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- these should all fail\nselect pg_visibility('test_partitioned', 0);\nERROR:  relation \"test_partitioned\" is of wrong relation kind\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "select pg_visibility_map('test_partitioned');\nERROR:  relation \"test_partitioned\" is of wrong relation kind\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "select pg_visibility_map_summary('test_partitioned');\nERROR:  relation \"test_partitioned\" is of wrong relation kind\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "select pg_check_frozen('test_partitioned');\nERROR:  relation \"test_partitioned\" is of wrong relation kind\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "select pg_truncate_visibility_map('test_partitioned');\nERROR:  relation \"test_partitioned\" is of wrong relation kind\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "create table test_partition partition of test_partitioned for values in (1);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "create index test_index on test_partition (a);\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- indexes do not, so these all fail\nselect pg_visibility('test_index', 0);\nERROR:  relation \"test_index\" is of wrong relation kind\nDETAIL:  This operation is not supported for indexes.\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "select pg_visibility_map('test_index');\nERROR:  relation \"test_index\" is of wrong relation kind\nDETAIL:  This operation is not supported for indexes.\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "select pg_visibility_map_summary('test_index');\nERROR:  relation \"test_index\" is of wrong relation kind\nDETAIL:  This operation is not supported for indexes.\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "select pg_check_frozen('test_index');\nERROR:  relation \"test_index\" is of wrong relation kind\nDETAIL:  This operation is not supported for indexes.\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "select pg_truncate_visibility_map('test_index');\nERROR:  relation \"test_index\" is of wrong relation kind\nDETAIL:  This operation is not supported for indexes.\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "create view test_view as select 1;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "-- views do not have VMs, so these all fail\nselect pg_visibility('test_view', 0);\nERROR:  relation \"test_view\" is of wrong relation kind\nDETAIL:  This operation is not supported for views.\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "select pg_visibility_map('test_view');\nERROR:  relation \"test_view\" is of wrong relation kind\nDETAIL:  This operation is not supported for views.\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "select pg_visibility_map_summary('test_view');\nERROR:  relation \"test_view\" is of wrong relation kind\nDETAIL:  This operation is not supported for views.\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "select pg_check_frozen('test_view');\nERROR:  relation \"test_view\" is of wrong relation kind\nDETAIL:  This operation is not supported for views.\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "select pg_truncate_visibility_map('test_view');\nERROR:  relation \"test_view\" is of wrong relation kind\nDETAIL:  This operation is not supported for views.\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "create sequence test_sequence;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- sequences do not have VMs, so these all fail\nselect pg_visibility('test_sequence', 0);\nERROR:  relation \"test_sequence\" is of wrong relation kind\nDETAIL:  This operation is not supported for sequences.\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "select pg_visibility_map('test_sequence');\nERROR:  relation \"test_sequence\" is of wrong relation kind\nDETAIL:  This operation is not supported for sequences.\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "select pg_visibility_map_summary('test_sequence');\nERROR:  relation \"test_sequence\" is of wrong relation kind\nDETAIL:  This operation is not supported for sequences.\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "select pg_check_frozen('test_sequence');\nERROR:  relation \"test_sequence\" is of wrong relation kind\nDETAIL:  This operation is not supported for sequences.\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "select pg_truncate_visibility_map('test_sequence');\nERROR:  relation \"test_sequence\" is of wrong relation kind\nDETAIL:  This operation is not supported for sequences.\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "create foreign data wrapper dummy;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "create server dummy_server foreign data wrapper dummy;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "create foreign table test_foreign_table () server dummy_server;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "-- foreign tables do not have VMs, so these all fail\nselect pg_visibility('test_foreign_table', 0);\nERROR:  relation \"test_foreign_table\" is of wrong relation kind\nDETAIL:  This operation is not supported for foreign tables.\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "select pg_visibility_map('test_foreign_table');\nERROR:  relation \"test_foreign_table\" is of wrong relation kind\nDETAIL:  This operation is not supported for foreign tables.\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "select pg_visibility_map_summary('test_foreign_table');\nERROR:  relation \"test_foreign_table\" is of wrong relation kind\nDETAIL:  This operation is not supported for foreign tables.\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "select pg_check_frozen('test_foreign_table');\nERROR:  relation \"test_foreign_table\" is of wrong relation kind\nDETAIL:  This operation is not supported for foreign tables.\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "select pg_truncate_visibility_map('test_foreign_table');\nERROR:  relation \"test_foreign_table\" is of wrong relation kind\nDETAIL:  This operation is not supported for foreign tables.\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "-- check some of the allowed relkinds\ncreate table regular_table (a int, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "alter table regular_table alter column b set storage external;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "insert into regular_table values (1, repeat('one', 1000)), (2, repeat('two', 1000));\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "vacuum (disable_page_skipping) regular_table;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "select count(*) > 0 from pg_visibility('regular_table');\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "select count(*) > 0 from pg_visibility((select reltoastrelid from pg_class where relname = 'regular_table'));\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "truncate regular_table;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "select count(*) > 0 from pg_visibility('regular_table');\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "select count(*) > 0 from pg_visibility((select reltoastrelid from pg_class where relname = 'regular_table'));\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "create materialized view matview_visibility_test as select * from regular_table;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "vacuum (disable_page_skipping) matview_visibility_test;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "select count(*) > 0 from pg_visibility('matview_visibility_test');\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "insert into regular_table values (1), (2);\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "refresh materialized view matview_visibility_test;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "select count(*) > 0 from pg_visibility('matview_visibility_test');\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "-- regular tables which are part of a partition *do* have visibility maps\ninsert into test_partition values (1);\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "vacuum (disable_page_skipping) test_partition;\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "select count(*) > 0 from pg_visibility('test_partition', 0);\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "select count(*) > 0 from pg_visibility_map('test_partition');\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "select count(*) > 0 from pg_visibility_map_summary('test_partition');\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "select * from pg_check_frozen('test_partition'); -- hopefully none\n t_ctid \n--------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "select pg_truncate_visibility_map('test_partition');\n pg_truncate_visibility_map \n----------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "-- test the case where vacuum phase I does not need to modify the heap buffer\n-- and only needs to set the VM\ncreate temp table test_vac_unmodified_heap(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "insert into test_vac_unmodified_heap values (1);\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "vacuum (freeze) test_vac_unmodified_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "select pg_visibility_map_summary('test_vac_unmodified_heap');\n pg_visibility_map_summary \n---------------------------\n (1,1)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "-- the checkpoint cleans the buffer dirtied by freezing the sole tuple\ncheckpoint;\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "-- truncating the VM ensures that the next vacuum will need to set it\nselect pg_truncate_visibility_map('test_vac_unmodified_heap');\n pg_truncate_visibility_map \n----------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "select pg_visibility_map_summary('test_vac_unmodified_heap');\n pg_visibility_map_summary \n---------------------------\n (0,0)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "-- though the VM is truncated, the heap page-level visibility hint,\n-- PD_ALL_VISIBLE should still be set\nSELECT (flags & x'0004'::int) <> 0\n        FROM page_header(get_raw_page('test_vac_unmodified_heap', 0));\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "-- vacuum sets the VM\nvacuum test_vac_unmodified_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "select pg_visibility_map_summary('test_vac_unmodified_heap');\n pg_visibility_map_summary \n---------------------------\n (1,1)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "-- Test that on-access pruning during a read-only scan sets the VM. Temp\n-- tables are used because their visibility horizon depends only on this\n-- backend and no other process can pin their buffers, so the conditional\n-- cleanup lock needed for pruning is always available.\ncreate temp table test_on_access_vm(a int, b text) with (fillfactor = 90);\n",
+    "judged": true
+   },
+   {
+    "step": 80,
+    "expected": "insert into test_on_access_vm select g, repeat('x', 99)\n  from generate_series(1, 500) g;\n",
+    "judged": true
+   },
+   {
+    "step": 81,
+    "expected": "-- HOT-update a few rows on every page. The new versions fit in the space\n-- reserved by the fillfactor, and afterwards each page has too little free\n-- space to escape on-access pruning.\nupdate test_on_access_vm set b = b where a % 20 = 0;\n",
+    "judged": true
+   },
+   {
+    "step": 82,
+    "expected": "select pg_visibility_map_summary('test_on_access_vm');\n pg_visibility_map_summary \n---------------------------\n (0,0)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 83,
+    "expected": "-- A read-only scan that prunes tuples sets the VM\nselect count(*) from test_on_access_vm;\n count \n-------\n   500\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 84,
+    "expected": "select pg_visibility_map_summary('test_on_access_vm');\n pg_visibility_map_summary \n---------------------------\n (9,0)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 85,
+    "expected": "select * from pg_check_visible('test_on_access_vm');\n t_ctid \n--------\n(0 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 86,
+    "expected": "-- Test that a read-only scan of newly inserted data sets the VM\ncreate temp table test_on_access_vm_insert_only(a int, b text);\n",
+    "judged": true
+   },
+   {
+    "step": 87,
+    "expected": "insert into test_on_access_vm_insert_only select g, repeat('x', 99)\n  from generate_series(1, 500) g;\n",
+    "judged": true
+   },
+   {
+    "step": 88,
+    "expected": "select pg_visibility_map_summary('test_on_access_vm_insert_only');\n pg_visibility_map_summary \n---------------------------\n (0,0)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 89,
+    "expected": "select count(*) from test_on_access_vm_insert_only;\n count \n-------\n   500\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 90,
+    "expected": "select pg_visibility_map_summary('test_on_access_vm_insert_only');\n pg_visibility_map_summary \n---------------------------\n (8,0)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 91,
+    "expected": "select * from pg_check_visible('test_on_access_vm_insert_only');\n t_ctid \n--------\n(0 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 92,
+    "expected": "-- Test that a scan of an UPDATE's target relation does not set the VM, even\n-- when no rows match.\ncreate temp table test_on_access_vm_modify(a int, b text) with (fillfactor = 90);\n",
+    "judged": true
+   },
+   {
+    "step": 93,
+    "expected": "insert into test_on_access_vm_modify select g, repeat('x', 99)\n  from generate_series(1, 500) g;\n",
+    "judged": true
+   },
+   {
+    "step": 94,
+    "expected": "-- Create some dead rows for the next update's on-access pruning to clean up.\n-- We need to actually do pruning to exercise the right code path.\nupdate test_on_access_vm_modify set b = b where a % 20 = 0;\n",
+    "judged": true
+   },
+   {
+    "step": 95,
+    "expected": "-- This matches no rows, but scans every page as the query's result relation.\nupdate test_on_access_vm_modify set b = b where a = -1;\n",
+    "judged": true
+   },
+   {
+    "step": 96,
+    "expected": "select pg_visibility_map_summary('test_on_access_vm_modify');\n pg_visibility_map_summary \n---------------------------\n (0,0)\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "4a2f5533f3ceb20727686ed5ef38107d6b295e33",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "CREATE EXTENSION pg_visibility;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "CREATE EXTENSION pageinspect;\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n--\n-- recently-dropped table\n--\n\\set VERBOSITY sqlstate\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "BEGIN;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE TABLE droppedtest (c int);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT 'droppedtest'::regclass::oid AS oid \\gset\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "SAVEPOINT q; DROP TABLE droppedtest; RELEASE q;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SAVEPOINT q; SELECT * FROM pg_visibility_map(:oid); ROLLBACK TO q;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "-- ERROR:  could not open relation with OID 16xxx\nSAVEPOINT q; SELECT 1; ROLLBACK TO q;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SAVEPOINT q; SELECT 1; ROLLBACK TO q;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT pg_relation_size(:oid), pg_relation_filepath(:oid),\n  has_table_privilege(:oid, 'SELECT');\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "SELECT * FROM pg_visibility_map(:oid);\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "-- ERROR:  could not open relation with OID 16xxx\nROLLBACK;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\\set VERBOSITY default\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n--\n-- check that using the module's functions with unsupported relations will fail\n--\n\n-- partitioned tables (the parent ones) don't have visibility maps\ncreate table test_partitioned (a int) partition by list (a);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "-- these should all fail\nselect pg_visibility('test_partitioned', 0);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "select pg_visibility_map('test_partitioned');\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "select pg_visibility_map_summary('test_partitioned');\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "select pg_check_frozen('test_partitioned');\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "select pg_truncate_visibility_map('test_partitioned');\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\ncreate table test_partition partition of test_partitioned for values in (1);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "create index test_index on test_partition (a);\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "-- indexes do not, so these all fail\nselect pg_visibility('test_index', 0);\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "select pg_visibility_map('test_index');\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "select pg_visibility_map_summary('test_index');\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "select pg_check_frozen('test_index');\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "select pg_truncate_visibility_map('test_index');\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\ncreate view test_view as select 1;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "-- views do not have VMs, so these all fail\nselect pg_visibility('test_view', 0);\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "select pg_visibility_map('test_view');\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "select pg_visibility_map_summary('test_view');\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "select pg_check_frozen('test_view');\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "select pg_truncate_visibility_map('test_view');\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\ncreate sequence test_sequence;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "-- sequences do not have VMs, so these all fail\nselect pg_visibility('test_sequence', 0);\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "select pg_visibility_map('test_sequence');\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "select pg_visibility_map_summary('test_sequence');\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "select pg_check_frozen('test_sequence');\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "select pg_truncate_visibility_map('test_sequence');\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\ncreate foreign data wrapper dummy;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "create server dummy_server foreign data wrapper dummy;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "create foreign table test_foreign_table () server dummy_server;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "-- foreign tables do not have VMs, so these all fail\nselect pg_visibility('test_foreign_table', 0);\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "select pg_visibility_map('test_foreign_table');\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "select pg_visibility_map_summary('test_foreign_table');\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "select pg_check_frozen('test_foreign_table');\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "select pg_truncate_visibility_map('test_foreign_table');\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\n-- check some of the allowed relkinds\ncreate table regular_table (a int, b text);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "alter table regular_table alter column b set storage external;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "insert into regular_table values (1, repeat('one', 1000)), (2, repeat('two', 1000));\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "vacuum (disable_page_skipping) regular_table;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "select count(*) > 0 from pg_visibility('regular_table');\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "select count(*) > 0 from pg_visibility((select reltoastrelid from pg_class where relname = 'regular_table'));\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "truncate regular_table;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "select count(*) > 0 from pg_visibility('regular_table');\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "select count(*) > 0 from pg_visibility((select reltoastrelid from pg_class where relname = 'regular_table'));\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\ncreate materialized view matview_visibility_test as select * from regular_table;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "vacuum (disable_page_skipping) matview_visibility_test;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "select count(*) > 0 from pg_visibility('matview_visibility_test');\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "insert into regular_table values (1), (2);\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "refresh materialized view matview_visibility_test;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "select count(*) > 0 from pg_visibility('matview_visibility_test');\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\n-- regular tables which are part of a partition *do* have visibility maps\ninsert into test_partition values (1);\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "vacuum (disable_page_skipping) test_partition;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "select count(*) > 0 from pg_visibility('test_partition', 0);\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "select count(*) > 0 from pg_visibility_map('test_partition');\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "select count(*) > 0 from pg_visibility_map_summary('test_partition');\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "select * from pg_check_frozen('test_partition'); -- hopefully none\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "select pg_truncate_visibility_map('test_partition');\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\n-- test the case where vacuum phase I does not need to modify the heap buffer\n-- and only needs to set the VM\ncreate temp table test_vac_unmodified_heap(a int);\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "insert into test_vac_unmodified_heap values (1);\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "vacuum (freeze) test_vac_unmodified_heap;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "select pg_visibility_map_summary('test_vac_unmodified_heap');\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "-- the checkpoint cleans the buffer dirtied by freezing the sole tuple\ncheckpoint;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "-- truncating the VM ensures that the next vacuum will need to set it\nselect pg_truncate_visibility_map('test_vac_unmodified_heap');\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "select pg_visibility_map_summary('test_vac_unmodified_heap');\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "-- though the VM is truncated, the heap page-level visibility hint,\n-- PD_ALL_VISIBLE should still be set\nSELECT (flags & x'0004'::int) <> 0\n        FROM page_header(get_raw_page('test_vac_unmodified_heap', 0));\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "-- vacuum sets the VM\nvacuum test_vac_unmodified_heap;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "select pg_visibility_map_summary('test_vac_unmodified_heap');\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\n-- Test that on-access pruning during a read-only scan sets the VM. Temp\n-- tables are used because their visibility horizon depends only on this\n-- backend and no other process can pin their buffers, so the conditional\n-- cleanup lock needed for pruning is always available.\ncreate temp table test_on_access_vm(a int, b text) with (fillfactor = 90);\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "insert into test_on_access_vm select g, repeat('x', 99)\n  from generate_series(1, 500) g;\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "-- HOT-update a few rows on every page. The new versions fit in the space\n-- reserved by the fillfactor, and afterwards each page has too little free\n-- space to escape on-access pruning.\nupdate test_on_access_vm set b = b where a % 20 = 0;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "select pg_visibility_map_summary('test_on_access_vm');\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "-- A read-only scan that prunes tuples sets the VM\nselect count(*) from test_on_access_vm;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "select pg_visibility_map_summary('test_on_access_vm');\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "select * from pg_check_visible('test_on_access_vm');\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "-- Test that a read-only scan of newly inserted data sets the VM\ncreate temp table test_on_access_vm_insert_only(a int, b text);\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "insert into test_on_access_vm_insert_only select g, repeat('x', 99)\n  from generate_series(1, 500) g;\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "select pg_visibility_map_summary('test_on_access_vm_insert_only');\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "select count(*) from test_on_access_vm_insert_only;\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "select pg_visibility_map_summary('test_on_access_vm_insert_only');\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "select * from pg_check_visible('test_on_access_vm_insert_only');\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "-- Test that a scan of an UPDATE's target relation does not set the VM, even\n-- when no rows match.\ncreate temp table test_on_access_vm_modify(a int, b text) with (fillfactor = 90);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "insert into test_on_access_vm_modify select g, repeat('x', 99)\n  from generate_series(1, 500) g;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "-- Create some dead rows for the next update's on-access pruning to clean up.\n-- We need to actually do pruning to exercise the right code path.\nupdate test_on_access_vm_modify set b = b where a % 20 = 0;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "-- This matches no rows, but scans every page as the query's result relation.\nupdate test_on_access_vm_modify set b = b where a = -1;\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "select pg_visibility_map_summary('test_on_access_vm_modify');\n",
+   "offset": 151
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v2\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pg_visibility/expected/pg_visibility.out\", \"first_judged_line\": 116, \"judged_steps\": [79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96], \"other_test_files\": [\"src/test/regress/sql/temp.sql\"], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"psql_variable\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 151], \"test_file\": \"contrib/pg_visibility/sql/pg_visibility.sql\", \"unechoed_steps\": []}"
+}

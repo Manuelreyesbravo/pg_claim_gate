@@ -1,0 +1,260 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-957ba9ff1406",
+ "source": {
+  "kind": "git",
+  "commit": "957ba9ff14066782a42ebb974913b2fc616c99e1",
+  "date": "2024-12-17T17:48:55+01:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Detect version mismatch in brin_page_items",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "CREATE EXTENSION pageinspect;\n\n-- Use a temp table so that effects of VACUUM are predictable\nCREATE TEMP TABLE test1 (a int, b int);\nINSERT INTO test1 VALUES (16777217, 131584);\n\nVACUUM (DISABLE_PAGE_SKIPPING) test1;  -- set up FSM\n\n-- The page contents can vary, so just test that it can be read\n-- successfully, but don't keep the output.\n\nSELECT octet_length(get_raw_page('test1', 'main', 0)) AS main_0;\nSELECT octet_length(get_raw_page('test1', 'main', 1)) AS main_1;\n\nSELECT octet_length(get_raw_page('test1', 'fsm', 0)) AS fsm_0;\nSELECT octet_length(get_raw_page('test1', 'fsm', 1)) AS fsm_1;\n\nSELECT octet_length(get_raw_page('test1', 'vm', 0)) AS vm_0;\nSELECT octet_length(get_raw_page('test1', 'vm', 1)) AS vm_1;\n\nSELECT octet_length(get_raw_page('test1', 'main', -1));\nSELECT octet_length(get_raw_page('xxx', 'main', 0));\nSELECT octet_length(get_raw_page('test1', 'xxx', 0));\n\nSELECT get_raw_page('test1', 0) = get_raw_page('test1', 'main', 0);\n\nSELECT pagesize, version FROM page_header(get_raw_page('test1', 0));\n\nSELECT page_checksum(get_raw_page('test1', 0), 0) IS NOT NULL AS silly_checksum_test;\nSELECT page_checksum(get_raw_page('test1', 0), -1);\n\nSELECT tuple_data_split('test1'::regclass, t_data, t_infomask, t_infomask2, t_bits)\n    FROM heap_page_items(get_raw_page('test1', 0));\n\nSELECT * FROM fsm_page_contents(get_raw_page('test1', 'fsm', 0));\n\n-- If we freeze the only tuple on test1, the infomask should\n-- always be the same in all test runs.\nVACUUM (FREEZE, DISABLE_PAGE_SKIPPING) test1;\n\nSELECT t_infomask, t_infomask2, raw_flags, combined_flags\nFROM heap_page_items(get_raw_page('test1', 0)),\n     LATERAL heap_tuple_infomask_flags(t_infomask, t_infomask2);\n\n-- tests for decoding of combined flags\n-- HEAP_XMAX_SHR_LOCK = (HEAP_XMAX_EXCL_LOCK | HEAP_XMAX_KEYSHR_LOCK)\nSELECT * FROM heap_tuple_infomask_flags(x'0050'::int, 0);\n-- HEAP_XMIN_FROZEN = (HEAP_XMIN_COMMITTED | HEAP_XMIN_INVALID)\nSELECT * FROM heap_tuple_infomask_flags(x'0300'::int, 0);\n-- HEAP_MOVED = (HEAP_MOVED_IN | HEAP_MOVED_OFF)\nSELECT * FROM heap_tuple_infomask_flags(x'C000'::int, 0);\nSELECT * FROM heap_tuple_infomask_flags(x'C000'::int, 0);\n\n-- test all flags of t_infomask and t_infomask2\nSELECT unnest(raw_flags)\n  FROM heap_tuple_infomask_flags(x'FFFF'::int, x'FFFF'::int) ORDER BY 1;\nSELECT unnest(combined_flags)\n  FROM heap_tuple_infomask_flags(x'FFFF'::int, x'FFFF'::int) ORDER BY 1;\n\n-- no flags at all\nSELECT * FROM heap_tuple_infomask_flags(0, 0);\n-- no combined flags\nSELECT * FROM heap_tuple_infomask_flags(x'0010'::int, 0);\n\nDROP TABLE test1;\n\n-- check that using any of these functions with a partitioned table or index\n-- would fail\ncreate table test_partitioned (a int) partition by range (a);\ncreate index test_partitioned_index on test_partitioned (a);\nselect get_raw_page('test_partitioned', 0); -- error about partitioned table\nselect get_raw_page('test_partitioned_index', 0); -- error about partitioned index\n\n-- a regular table which is a member of a partition set should work though\ncreate table test_part1 partition of test_partitioned for values from ( 1 ) to (100);\nselect get_raw_page('test_part1', 0); -- get farther and error about empty table\ndrop table test_partitioned;\n\n-- check null bitmap alignment for table whose number of attributes is multiple of 8\ncreate table test8 (f1 int, f2 int, f3 int, f4 int, f5 int, f6 int, f7 int, f8 int);\ninsert into test8(f1, f8) values (x'7f00007f'::int, 0);\nselect t_bits, t_data from heap_page_items(get_raw_page('test8', 0));\nselect tuple_data_split('test8'::regclass, t_data, t_infomask, t_infomask2, t_bits)\n    from heap_page_items(get_raw_page('test8', 0));\ndrop table test8;\n\n-- Failure with incorrect page size\n-- Suppress the DETAIL message, to allow the tests to work across various\n-- page sizes.\n\\set VERBOSITY terse\nSELECT fsm_page_contents('aaa'::bytea);\nSELECT page_checksum('bbb'::bytea, 0);\nSELECT page_header('ccc'::bytea);\n\\set VERBOSITY default\n\n-- Tests with all-zero pages.\nSHOW block_size \\gset\nSELECT fsm_page_contents(decode(repeat('00', :block_size), 'hex'));\nSELECT page_header(decode(repeat('00', :block_size), 'hex'));\nSELECT page_checksum(decode(repeat('00', :block_size), 'hex'), 1);\n\n-- tests for sequences\ncreate sequence test_sequence start 72057594037927937;\nselect tuple_data_split('test_sequence'::regclass, t_data, t_infomask, t_infomask2, t_bits)\n  from heap_page_items(get_raw_page('test_sequence', 0));\ndrop sequence test_sequence;\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "-- test old extension version entry points\n\nDROP EXTENSION pageinspect;\n",
+   "CREATE EXTENSION pageinspect VERSION '1.8';\n",
+   "\nCREATE TABLE test1 (a int8, b text);\n",
+   "INSERT INTO test1 VALUES (72057594037927937, 'text');\n",
+   "CREATE INDEX test1_a_idx ON test1 USING btree (a);\n",
+   "\n-- from page.sql\nSELECT octet_length(get_raw_page('test1', 0)) AS main_0;\n",
+   "SELECT octet_length(get_raw_page('test1', 'main', 0)) AS main_0;\n",
+   "SELECT page_checksum(get_raw_page('test1', 0), 0) IS NOT NULL AS silly_checksum_test;\n",
+   "\n-- from btree.sql\nSELECT * FROM bt_page_stats('test1_a_idx', 1);\n",
+   "SELECT * FROM bt_page_items('test1_a_idx', 1);\n",
+   "\n-- page_header() uses int instead of smallint for lower, upper, special and\n-- pagesize in pageinspect >= 1.10.\nALTER EXTENSION pageinspect UPDATE TO '1.9';\n",
+   "\\df page_header\n",
+   "SELECT pagesize, version FROM page_header(get_raw_page('test1', 0));\n",
+   "\n-- brin_page_items() added a new \"empty\" flag in 1.12, make sure we detect\n-- an old function definition\nALTER EXTENSION pageinspect UPDATE TO '1.11';\n",
+   "CREATE INDEX test_1_a_brin_idx ON test1 USING BRIN (a);\n",
+   "SELECT * FROM brin_page_items(get_raw_page('test_1_a_brin_idx', 2), 'test_1_a_brin_idx');\n",
+   "\nALTER EXTENSION pageinspect UPDATE TO '1.12';\n",
+   "SELECT * FROM brin_page_items(get_raw_page('test_1_a_brin_idx', 2), 'test_1_a_brin_idx');\n"
+  ],
+  "extensions": [
+   "pageinspect"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- test old extension version entry points\nDROP EXTENSION pageinspect;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE EXTENSION pageinspect VERSION '1.8';\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE test1 (a int8, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "INSERT INTO test1 VALUES (72057594037927937, 'text');\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE INDEX test1_a_idx ON test1 USING btree (a);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- from page.sql\nSELECT octet_length(get_raw_page('test1', 0)) AS main_0;\n main_0 \n--------\n   8192\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT octet_length(get_raw_page('test1', 'main', 0)) AS main_0;\n main_0 \n--------\n   8192\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT page_checksum(get_raw_page('test1', 0), 0) IS NOT NULL AS silly_checksum_test;\n silly_checksum_test \n---------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- from btree.sql\nSELECT * FROM bt_page_stats('test1_a_idx', 1);\n blkno | type | live_items | dead_items | avg_item_size | page_size | free_size | btpo_prev | btpo_next | btpo | btpo_flags \n-------+------+------------+------------+---------------+-----------+-----------+-----------+-----------+------+------------\n     1 | l    |          1 |          0 |            16 |      8192 |      8128 |         0 |         0 |    0 |          3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SELECT * FROM bt_page_items('test1_a_idx', 1);\n itemoffset | ctid  | itemlen | nulls | vars |          data           | dead | htid  | tids \n------------+-------+---------+-------+------+-------------------------+------+-------+------\n          1 | (0,1) |      16 | f     | f    | 01 00 00 00 00 00 00 01 | f    | (0,1) | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- page_header() uses int instead of smallint for lower, upper, special and\n-- pagesize in pageinspect >= 1.10.\nALTER EXTENSION pageinspect UPDATE TO '1.9';\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "\\df page_header\n                                                                                                                  List of functions\n Schema |    Name     | Result data type |                                                                                         Argument data types                                                                                         | Type \n--------+-------------+------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------\n public | page_header | record           | page bytea, OUT lsn pg_lsn, OUT checksum smallint, OUT flags smallint, OUT lower smallint, OUT upper smallint, OUT special smallint, OUT pagesize smallint, OUT version smallint, OUT prune_xid xid | func\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT pagesize, version FROM page_header(get_raw_page('test1', 0));\n pagesize | version \n----------+---------\n     8192 |       4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- brin_page_items() added a new \"empty\" flag in 1.12, make sure we detect\n-- an old function definition\nALTER EXTENSION pageinspect UPDATE TO '1.11';\n",
+    "judged": true
+   },
+   {
+    "step": 14,
+    "expected": "CREATE INDEX test_1_a_brin_idx ON test1 USING BRIN (a);\n",
+    "judged": true
+   },
+   {
+    "step": 15,
+    "expected": "SELECT * FROM brin_page_items(get_raw_page('test_1_a_brin_idx', 2), 'test_1_a_brin_idx');\nERROR:  function has wrong number of declared columns\nHINT:  To resolve the problem, update the \"pageinspect\" extension to the latest version.\n",
+    "judged": true
+   },
+   {
+    "step": 16,
+    "expected": "ALTER EXTENSION pageinspect UPDATE TO '1.12';\n",
+    "judged": true
+   },
+   {
+    "step": 17,
+    "expected": "SELECT * FROM brin_page_items(get_raw_page('test_1_a_brin_idx', 2), 'test_1_a_brin_idx');\n itemoffset | blknum | attnum | allnulls | hasnulls | placeholder | empty |                  value                   \n------------+--------+--------+----------+----------+-------------+-------+------------------------------------------\n          1 |      0 |      1 | f        | f        | f           | f     | {72057594037927937 .. 72057594037927937}\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "957ba9ff14066782a42ebb974913b2fc616c99e1",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v3): contrib/pageinspect/sql/page.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- test old extension version entry points\n\nDROP EXTENSION pageinspect;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "CREATE EXTENSION pageinspect VERSION '1.8';\n",
+   "offset": 4
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE TABLE test1 (a int8, b text);\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "INSERT INTO test1 VALUES (72057594037927937, 'text');\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE INDEX test1_a_idx ON test1 USING btree (a);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- from page.sql\nSELECT octet_length(get_raw_page('test1', 0)) AS main_0;\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "SELECT octet_length(get_raw_page('test1', 'main', 0)) AS main_0;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SELECT page_checksum(get_raw_page('test1', 0), 0) IS NOT NULL AS silly_checksum_test;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- from btree.sql\nSELECT * FROM bt_page_stats('test1_a_idx', 1);\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SELECT * FROM bt_page_items('test1_a_idx', 1);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- page_header() uses int instead of smallint for lower, upper, special and\n-- pagesize in pageinspect >= 1.10.\nALTER EXTENSION pageinspect UPDATE TO '1.9';\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\\df page_header\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT pagesize, version FROM page_header(get_raw_page('test1', 0));\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- brin_page_items() added a new \"empty\" flag in 1.12, make sure we detect\n-- an old function definition\nALTER EXTENSION pageinspect UPDATE TO '1.11';\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "CREATE INDEX test_1_a_brin_idx ON test1 USING BRIN (a);\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT * FROM brin_page_items(get_raw_page('test_1_a_brin_idx', 2), 'test_1_a_brin_idx');\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nALTER EXTENSION pageinspect UPDATE TO '1.12';\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT * FROM brin_page_items(get_raw_page('test_1_a_brin_idx', 2), 'test_1_a_brin_idx');\n",
+   "offset": 32
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pageinspect/expected/oldextversions.out\", \"first_judged_line\": 24, \"judged_steps\": [13, 14, 15, 16, 17], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [], \"setup_files\": [\"contrib/pageinspect/sql/page.sql\"], \"steps_lines\": [1, 32], \"test_file\": \"contrib/pageinspect/sql/oldextversions.sql\", \"unechoed_steps\": []}"
+}

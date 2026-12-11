@@ -1,0 +1,758 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-2a55a15d6b7c",
+ "source": {
+  "kind": "git",
+  "commit": "2a55a15d6b7c1374716df427e701c46c009fbe2d",
+  "date": "2026-10-29T11:35:49-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "pg_plan_advice: Mark PARTITIONWISE inapplicable on plain rels.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "LOAD 'pg_plan_advice';\n",
+   "SET max_parallel_workers_per_gather = 0;\n",
+   "SET enable_partitionwise_join = true;\n",
+   "\nCREATE TABLE pt1 (id integer primary key, dim1 text, val1 int)\n\tPARTITION BY RANGE (id);\n",
+   "CREATE TABLE pt1a PARTITION OF pt1 FOR VALUES FROM (1) to (1001)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE pt1b PARTITION OF pt1 FOR VALUES FROM (1001) to (2001)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE pt1c PARTITION OF pt1 FOR VALUES FROM (2001) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+   "INSERT INTO pt1 (id, dim1, val1)\n\tSELECT g, 'some filler text ' || g, (g % 3) + 1\n\t  FROM generate_series(1,3000) g;\n",
+   "VACUUM ANALYZE pt1;\n",
+   "\nCREATE TABLE pt2 (id integer primary key, dim2 text, val2 int)\n\tPARTITION BY RANGE (id);\n",
+   "CREATE TABLE pt2a PARTITION OF pt2 FOR VALUES FROM (1) to (1001)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE pt2b PARTITION OF pt2 FOR VALUES FROM (1001) to (2001)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE pt2c PARTITION OF pt2 FOR VALUES FROM (2001) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+   "INSERT INTO pt2 (id, dim2, val2)\n\tSELECT g, 'some other text ' || g, (g % 5) + 1\n\t  FROM generate_series(1,3000,2) g;\n",
+   "VACUUM ANALYZE pt2;\n",
+   "\nCREATE TABLE pt3 (id integer primary key, dim3 text, val3 int)\n\tPARTITION BY RANGE (id);\n",
+   "CREATE TABLE pt3a PARTITION OF pt3 FOR VALUES FROM (1) to (1001)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE pt3b PARTITION OF pt3 FOR VALUES FROM (1001) to (2001)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE pt3c PARTITION OF pt3 FOR VALUES FROM (2001) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+   "INSERT INTO pt3 (id, dim3, val3)\n\tSELECT g, 'a third random text ' || g, (g % 7) + 1\n\t  FROM generate_series(1,3000,3) g;\n",
+   "VACUUM ANALYZE pt3;\n",
+   "\nCREATE TABLE ptmismatch (id integer primary key, dimm text, valm int)\n\tPARTITION BY RANGE (id);\n",
+   "CREATE TABLE ptmismatcha PARTITION OF ptmismatch\n    FOR VALUES FROM (1) to (1501)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE ptmismatchb PARTITION OF ptmismatch\n    FOR VALUES FROM (1501) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+   "INSERT INTO ptmismatch (id, dimm, valm)\n\tSELECT g, 'yet another text ' || g, (g % 2) + 1\n\t  FROM generate_series(1,3000) g;\n",
+   "VACUUM ANALYZE ptmismatch;\n",
+   "\nCREATE TABLE mllpt (a int not null, b int not null)\n\tPARTITION BY LIST (a);\n",
+   "CREATE TABLE mllpt_a1 PARTITION OF mllpt FOR VALUES IN (1)\n\tPARTITION BY LIST (b);\n",
+   "CREATE TABLE mllpt_a1_b1 PARTITION OF mllpt_a1 FOR VALUES IN (1)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE mllpt_a1_b2 PARTITION OF mllpt_a1 FOR VALUES IN (2)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE mllpt_a1_b3 PARTITION OF mllpt_a1 FOR VALUES IN (3)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE mllpt_a2 PARTITION OF mllpt FOR VALUES IN (2)\n\tPARTITION BY LIST (b);\n",
+   "CREATE TABLE mllpt_a2_b1 PARTITION OF mllpt_a2 FOR VALUES IN (1)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE mllpt_a2_b2 PARTITION OF mllpt_a2 FOR VALUES IN (2)\n\tWITH (autovacuum_enabled = false);\n",
+   "CREATE TABLE mllpt_a2_b3 PARTITION OF mllpt_a2 FOR VALUES IN (3)\n\tWITH (autovacuum_enabled = false);\n",
+   "\nEXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "\n-- Suppress partitionwise join, or do it just partially.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE(pt1 pt2 pt3)';\n",
+   "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt2) pt3)';\n",
+   "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "COMMIT;\n",
+   "\n-- Test conflicting advice.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt2) (pt1 pt3))';\n",
+   "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "COMMIT;\n",
+   "\n-- Test use of join order for the partitionwise join case.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt2)) JOIN_ORDER({pt1 pt2} pt3)';\n",
+   "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "COMMIT;\n",
+   "\n-- Can't force a partitionwise join with a mismatched table.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 ptmismatch))';\n",
+   "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, ptmismatch WHERE pt1.id = ptmismatch.id;\n",
+   "COMMIT;\n",
+   "\n-- PARTITIONWISE is only applicable to inheritance parents.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE(pt3a)';\n",
+   "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt3a WHERE pt1.id = pt3a.id;\n",
+   "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt3a))';\n",
+   "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt3a WHERE pt1.id = pt3a.id;\n",
+   "COMMIT;\n"
+  ],
+  "extensions": [
+   "pg_plan_advice",
+   "tsm_system_time",
+   "postgres_fdw"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "LOAD 'pg_plan_advice';\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "SET max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SET enable_partitionwise_join = true;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE TABLE pt1 (id integer primary key, dim1 text, val1 int)\n\tPARTITION BY RANGE (id);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE pt1a PARTITION OF pt1 FOR VALUES FROM (1) to (1001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE TABLE pt1b PARTITION OF pt1 FOR VALUES FROM (1001) to (2001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE TABLE pt1c PARTITION OF pt1 FOR VALUES FROM (2001) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "INSERT INTO pt1 (id, dim1, val1)\n\tSELECT g, 'some filler text ' || g, (g % 3) + 1\n\t  FROM generate_series(1,3000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "VACUUM ANALYZE pt1;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "CREATE TABLE pt2 (id integer primary key, dim2 text, val2 int)\n\tPARTITION BY RANGE (id);\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE TABLE pt2a PARTITION OF pt2 FOR VALUES FROM (1) to (1001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "CREATE TABLE pt2b PARTITION OF pt2 FOR VALUES FROM (1001) to (2001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "CREATE TABLE pt2c PARTITION OF pt2 FOR VALUES FROM (2001) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "INSERT INTO pt2 (id, dim2, val2)\n\tSELECT g, 'some other text ' || g, (g % 5) + 1\n\t  FROM generate_series(1,3000,2) g;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "VACUUM ANALYZE pt2;\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "CREATE TABLE pt3 (id integer primary key, dim3 text, val3 int)\n\tPARTITION BY RANGE (id);\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "CREATE TABLE pt3a PARTITION OF pt3 FOR VALUES FROM (1) to (1001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "CREATE TABLE pt3b PARTITION OF pt3 FOR VALUES FROM (1001) to (2001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "CREATE TABLE pt3c PARTITION OF pt3 FOR VALUES FROM (2001) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "INSERT INTO pt3 (id, dim3, val3)\n\tSELECT g, 'a third random text ' || g, (g % 7) + 1\n\t  FROM generate_series(1,3000,3) g;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "VACUUM ANALYZE pt3;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "CREATE TABLE ptmismatch (id integer primary key, dimm text, valm int)\n\tPARTITION BY RANGE (id);\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "CREATE TABLE ptmismatcha PARTITION OF ptmismatch\n    FOR VALUES FROM (1) to (1501)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "CREATE TABLE ptmismatchb PARTITION OF ptmismatch\n    FOR VALUES FROM (1501) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "INSERT INTO ptmismatch (id, dimm, valm)\n\tSELECT g, 'yet another text ' || g, (g % 2) + 1\n\t  FROM generate_series(1,3000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "VACUUM ANALYZE ptmismatch;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "CREATE TABLE mllpt (a int not null, b int not null)\n\tPARTITION BY LIST (a);\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "CREATE TABLE mllpt_a1 PARTITION OF mllpt FOR VALUES IN (1)\n\tPARTITION BY LIST (b);\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "CREATE TABLE mllpt_a1_b1 PARTITION OF mllpt_a1 FOR VALUES IN (1)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "CREATE TABLE mllpt_a1_b2 PARTITION OF mllpt_a1 FOR VALUES IN (2)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "CREATE TABLE mllpt_a1_b3 PARTITION OF mllpt_a1 FOR VALUES IN (3)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "CREATE TABLE mllpt_a2 PARTITION OF mllpt FOR VALUES IN (2)\n\tPARTITION BY LIST (b);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "CREATE TABLE mllpt_a2_b1 PARTITION OF mllpt_a2 FOR VALUES IN (1)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "CREATE TABLE mllpt_a2_b2 PARTITION OF mllpt_a2 FOR VALUES IN (2)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "CREATE TABLE mllpt_a2_b3 PARTITION OF mllpt_a2 FOR VALUES IN (3)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n Append\n   ->  Nested Loop\n         ->  Hash Join\n               Hash Cond: (pt2_1.id = pt3_1.id)\n               ->  Seq Scan on pt2a pt2_1\n                     Filter: (val2 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt3a pt3_1\n                           Filter: (val3 = 1)\n         ->  Index Scan using pt1a_pkey on pt1a pt1_1\n               Index Cond: (id = pt2_1.id)\n               Filter: (val1 = 1)\n   ->  Nested Loop\n         ->  Hash Join\n               Hash Cond: (pt2_2.id = pt3_2.id)\n               ->  Seq Scan on pt2b pt2_2\n                     Filter: (val2 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt3b pt3_2\n                           Filter: (val3 = 1)\n         ->  Index Scan using pt1b_pkey on pt1b pt1_2\n               Index Cond: (id = pt2_2.id)\n               Filter: (val1 = 1)\n   ->  Nested Loop\n         ->  Hash Join\n               Hash Cond: (pt2_3.id = pt3_3.id)\n               ->  Seq Scan on pt2c pt2_3\n                     Filter: (val2 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt3c pt3_3\n                           Filter: (val3 = 1)\n         ->  Index Scan using pt1c_pkey on pt1c pt1_3\n               Index Cond: (id = pt2_3.id)\n               Filter: (val1 = 1)\n Generated Plan Advice:\n   JOIN_ORDER(pt2/public.pt2a pt3/public.pt3a pt1/public.pt1a)\n   JOIN_ORDER(pt2/public.pt2b pt3/public.pt3b pt1/public.pt1b)\n   JOIN_ORDER(pt2/public.pt2c pt3/public.pt3c pt1/public.pt1c)\n   NESTED_LOOP_PLAIN(pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c)\n   HASH_JOIN(pt3/public.pt3a pt3/public.pt3b pt3/public.pt3c)\n   SEQ_SCAN(pt2/public.pt2a pt3/public.pt3a pt2/public.pt2b pt3/public.pt3b\n    pt2/public.pt2c pt3/public.pt3c)\n   INDEX_SCAN(pt1/public.pt1a public.pt1a_pkey pt1/public.pt1b public.pt1b_pkey\n    pt1/public.pt1c public.pt1c_pkey)\n   PARTITIONWISE((pt1 pt2 pt3))\n   NO_GATHER(pt1 pt2 pt3 pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c\n    pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3/public.pt3a\n    pt3/public.pt3b pt3/public.pt3c)\n(48 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- Suppress partitionwise join, or do it just partially.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE(pt1 pt2 pt3)';\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n Nested Loop\n   ->  Hash Join\n         Hash Cond: (pt2.id = pt3.id)\n         ->  Append\n               ->  Seq Scan on pt2a pt2_1\n                     Filter: (val2 = 1)\n               ->  Seq Scan on pt2b pt2_2\n                     Filter: (val2 = 1)\n               ->  Seq Scan on pt2c pt2_3\n                     Filter: (val2 = 1)\n         ->  Hash\n               ->  Append\n                     ->  Seq Scan on pt3a pt3_1\n                           Filter: (val3 = 1)\n                     ->  Seq Scan on pt3b pt3_2\n                           Filter: (val3 = 1)\n                     ->  Seq Scan on pt3c pt3_3\n                           Filter: (val3 = 1)\n   ->  Append\n         ->  Index Scan using pt1a_pkey on pt1a pt1_1\n               Index Cond: (id = pt2.id)\n               Filter: (val1 = 1)\n         ->  Index Scan using pt1b_pkey on pt1b pt1_2\n               Index Cond: (id = pt2.id)\n               Filter: (val1 = 1)\n         ->  Index Scan using pt1c_pkey on pt1c pt1_3\n               Index Cond: (id = pt2.id)\n               Filter: (val1 = 1)\n Supplied Plan Advice:\n   PARTITIONWISE(pt1) /* matched */\n   PARTITIONWISE(pt2) /* matched */\n   PARTITIONWISE(pt3) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(pt2 pt3 pt1)\n   NESTED_LOOP_PLAIN(pt1)\n   HASH_JOIN(pt3)\n   SEQ_SCAN(pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3/public.pt3a\n    pt3/public.pt3b pt3/public.pt3c)\n   INDEX_SCAN(pt1/public.pt1a public.pt1a_pkey pt1/public.pt1b public.pt1b_pkey\n    pt1/public.pt1c public.pt1c_pkey)\n   PARTITIONWISE(pt2 pt3 pt1)\n   NO_GATHER(pt1 pt2 pt3 pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c\n    pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3/public.pt3a\n    pt3/public.pt3b pt3/public.pt3c)\n(44 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt2) pt3)';\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n                                 QUERY PLAN                                 \n----------------------------------------------------------------------------\n Hash Join\n   Hash Cond: (pt1.id = pt3.id)\n   ->  Append\n         ->  Hash Join\n               Hash Cond: (pt1_1.id = pt2_1.id)\n               ->  Seq Scan on pt1a pt1_1\n                     Filter: (val1 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt2a pt2_1\n                           Filter: (val2 = 1)\n         ->  Hash Join\n               Hash Cond: (pt1_2.id = pt2_2.id)\n               ->  Seq Scan on pt1b pt1_2\n                     Filter: (val1 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt2b pt2_2\n                           Filter: (val2 = 1)\n         ->  Hash Join\n               Hash Cond: (pt1_3.id = pt2_3.id)\n               ->  Seq Scan on pt1c pt1_3\n                     Filter: (val1 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt2c pt2_3\n                           Filter: (val2 = 1)\n   ->  Hash\n         ->  Append\n               ->  Seq Scan on pt3a pt3_1\n                     Filter: (val3 = 1)\n               ->  Seq Scan on pt3b pt3_2\n                     Filter: (val3 = 1)\n               ->  Seq Scan on pt3c pt3_3\n                     Filter: (val3 = 1)\n Supplied Plan Advice:\n   PARTITIONWISE((pt1 pt2)) /* matched */\n   PARTITIONWISE(pt3) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(pt1/public.pt1a pt2/public.pt2a)\n   JOIN_ORDER(pt1/public.pt1b pt2/public.pt2b)\n   JOIN_ORDER(pt1/public.pt1c pt2/public.pt2c)\n   JOIN_ORDER({pt1 pt2} pt3)\n   HASH_JOIN(pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3)\n   SEQ_SCAN(pt1/public.pt1a pt2/public.pt2a pt1/public.pt1b pt2/public.pt2b\n    pt1/public.pt1c pt2/public.pt2c pt3/public.pt3a pt3/public.pt3b\n    pt3/public.pt3c)\n   PARTITIONWISE((pt1 pt2) pt3)\n   NO_GATHER(pt1 pt2 pt3 pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c\n    pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3/public.pt3a\n    pt3/public.pt3b pt3/public.pt3c)\n(48 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "-- Test conflicting advice.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt2) (pt1 pt3))';\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n Append\n   Disabled: true\n   ->  Nested Loop\n         ->  Hash Join\n               Hash Cond: (pt2_1.id = pt3_1.id)\n               ->  Seq Scan on pt2a pt2_1\n                     Filter: (val2 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt3a pt3_1\n                           Filter: (val3 = 1)\n         ->  Index Scan using pt1a_pkey on pt1a pt1_1\n               Index Cond: (id = pt2_1.id)\n               Filter: (val1 = 1)\n   ->  Nested Loop\n         ->  Hash Join\n               Hash Cond: (pt2_2.id = pt3_2.id)\n               ->  Seq Scan on pt2b pt2_2\n                     Filter: (val2 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt3b pt3_2\n                           Filter: (val3 = 1)\n         ->  Index Scan using pt1b_pkey on pt1b pt1_2\n               Index Cond: (id = pt2_2.id)\n               Filter: (val1 = 1)\n   ->  Nested Loop\n         ->  Hash Join\n               Hash Cond: (pt2_3.id = pt3_3.id)\n               ->  Seq Scan on pt2c pt2_3\n                     Filter: (val2 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt3c pt3_3\n                           Filter: (val3 = 1)\n         ->  Index Scan using pt1c_pkey on pt1c pt1_3\n               Index Cond: (id = pt2_3.id)\n               Filter: (val1 = 1)\n Supplied Plan Advice:\n   PARTITIONWISE((pt1 pt2)) /* matched, conflicting, failed */\n   PARTITIONWISE((pt1 pt3)) /* matched, conflicting, failed */\n Generated Plan Advice:\n   JOIN_ORDER(pt2/public.pt2a pt3/public.pt3a pt1/public.pt1a)\n   JOIN_ORDER(pt2/public.pt2b pt3/public.pt3b pt1/public.pt1b)\n   JOIN_ORDER(pt2/public.pt2c pt3/public.pt3c pt1/public.pt1c)\n   NESTED_LOOP_PLAIN(pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c)\n   HASH_JOIN(pt3/public.pt3a pt3/public.pt3b pt3/public.pt3c)\n   SEQ_SCAN(pt2/public.pt2a pt3/public.pt3a pt2/public.pt2b pt3/public.pt3b\n    pt2/public.pt2c pt3/public.pt3c)\n   INDEX_SCAN(pt1/public.pt1a public.pt1a_pkey pt1/public.pt1b public.pt1b_pkey\n    pt1/public.pt1c public.pt1c_pkey)\n   PARTITIONWISE((pt1 pt2 pt3))\n   NO_GATHER(pt1 pt2 pt3 pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c\n    pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3/public.pt3a\n    pt3/public.pt3b pt3/public.pt3c)\n(52 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "-- Test use of join order for the partitionwise join case.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt2)) JOIN_ORDER({pt1 pt2} pt3)';\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n                                 QUERY PLAN                                 \n----------------------------------------------------------------------------\n Hash Join\n   Hash Cond: (pt1.id = pt3.id)\n   ->  Append\n         ->  Hash Join\n               Hash Cond: (pt1_1.id = pt2_1.id)\n               ->  Seq Scan on pt1a pt1_1\n                     Filter: (val1 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt2a pt2_1\n                           Filter: (val2 = 1)\n         ->  Hash Join\n               Hash Cond: (pt1_2.id = pt2_2.id)\n               ->  Seq Scan on pt1b pt1_2\n                     Filter: (val1 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt2b pt2_2\n                           Filter: (val2 = 1)\n         ->  Hash Join\n               Hash Cond: (pt1_3.id = pt2_3.id)\n               ->  Seq Scan on pt1c pt1_3\n                     Filter: (val1 = 1)\n               ->  Hash\n                     ->  Seq Scan on pt2c pt2_3\n                           Filter: (val2 = 1)\n   ->  Hash\n         ->  Append\n               ->  Seq Scan on pt3a pt3_1\n                     Filter: (val3 = 1)\n               ->  Seq Scan on pt3b pt3_2\n                     Filter: (val3 = 1)\n               ->  Seq Scan on pt3c pt3_3\n                     Filter: (val3 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER({pt1 pt2} pt3) /* matched */\n   PARTITIONWISE((pt1 pt2)) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(pt1/public.pt1a pt2/public.pt2a)\n   JOIN_ORDER(pt1/public.pt1b pt2/public.pt2b)\n   JOIN_ORDER(pt1/public.pt1c pt2/public.pt2c)\n   JOIN_ORDER({pt1 pt2} pt3)\n   HASH_JOIN(pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3)\n   SEQ_SCAN(pt1/public.pt1a pt2/public.pt2a pt1/public.pt1b pt2/public.pt2b\n    pt1/public.pt1c pt2/public.pt2c pt3/public.pt3a pt3/public.pt3b\n    pt3/public.pt3c)\n   PARTITIONWISE((pt1 pt2) pt3)\n   NO_GATHER(pt1 pt2 pt3 pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c\n    pt2/public.pt2a pt2/public.pt2b pt2/public.pt2c pt3/public.pt3a\n    pt3/public.pt3b pt3/public.pt3c)\n(48 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- Can't force a partitionwise join with a mismatched table.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 ptmismatch))';\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, ptmismatch WHERE pt1.id = ptmismatch.id;\n                                 QUERY PLAN                                 \n----------------------------------------------------------------------------\n Nested Loop\n   Disabled: true\n   ->  Append\n         ->  Seq Scan on pt1a pt1_1\n         ->  Seq Scan on pt1b pt1_2\n         ->  Seq Scan on pt1c pt1_3\n   ->  Append\n         ->  Index Scan using ptmismatcha_pkey on ptmismatcha ptmismatch_1\n               Index Cond: (id = pt1.id)\n         ->  Index Scan using ptmismatchb_pkey on ptmismatchb ptmismatch_2\n               Index Cond: (id = pt1.id)\n Supplied Plan Advice:\n   PARTITIONWISE((pt1 ptmismatch)) /* matched, failed */\n Generated Plan Advice:\n   JOIN_ORDER(pt1 ptmismatch)\n   NESTED_LOOP_PLAIN(ptmismatch)\n   SEQ_SCAN(pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c)\n   INDEX_SCAN(ptmismatch/public.ptmismatcha public.ptmismatcha_pkey\n    ptmismatch/public.ptmismatchb public.ptmismatchb_pkey)\n   PARTITIONWISE(pt1 ptmismatch)\n   NO_GATHER(pt1 ptmismatch pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c\n    ptmismatch/public.ptmismatcha ptmismatch/public.ptmismatchb)\n(22 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- PARTITIONWISE is only applicable to inheritance parents.\nBEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 55,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE(pt3a)';\n",
+    "judged": true
+   },
+   {
+    "step": 56,
+    "expected": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt3a WHERE pt1.id = pt3a.id;\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n Merge Join\n   Merge Cond: (pt1.id = pt3a.id)\n   ->  Append\n         ->  Index Scan using pt1a_pkey on pt1a pt1_1\n         ->  Index Scan using pt1b_pkey on pt1b pt1_2\n         ->  Index Scan using pt1c_pkey on pt1c pt1_3\n   ->  Index Scan using pt3a_pkey on pt3a\n Supplied Plan Advice:\n   PARTITIONWISE(pt3a) /* matched, inapplicable, failed */\n Generated Plan Advice:\n   JOIN_ORDER(pt1 pt3a)\n   MERGE_JOIN_PLAIN(pt3a)\n   INDEX_SCAN(pt1/public.pt1a public.pt1a_pkey pt1/public.pt1b public.pt1b_pkey\n    pt1/public.pt1c public.pt1c_pkey pt3a public.pt3a_pkey)\n   PARTITIONWISE(pt1)\n   NO_GATHER(pt1 pt3a pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c)\n(16 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 57,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt3a))';\n",
+    "judged": true
+   },
+   {
+    "step": 58,
+    "expected": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt3a WHERE pt1.id = pt3a.id;\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n Merge Join\n   Merge Cond: (pt1.id = pt3a.id)\n   ->  Append\n         ->  Index Scan using pt1a_pkey on pt1a pt1_1\n         ->  Index Scan using pt1b_pkey on pt1b pt1_2\n         ->  Index Scan using pt1c_pkey on pt1c pt1_3\n   ->  Index Scan using pt3a_pkey on pt3a\n Supplied Plan Advice:\n   PARTITIONWISE((pt1 pt3a)) /* matched, inapplicable, failed */\n Generated Plan Advice:\n   JOIN_ORDER(pt1 pt3a)\n   MERGE_JOIN_PLAIN(pt3a)\n   INDEX_SCAN(pt1/public.pt1a public.pt1a_pkey pt1/public.pt1b public.pt1b_pkey\n    pt1/public.pt1c public.pt1c_pkey pt3a public.pt3a_pkey)\n   PARTITIONWISE(pt1)\n   NO_GATHER(pt1 pt3a pt1/public.pt1a pt1/public.pt1b pt1/public.pt1c)\n(16 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 59,
+    "expected": "COMMIT;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "2a55a15d6b7c1374716df427e701c46c009fbe2d",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "LOAD 'pg_plan_advice';\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "SET max_parallel_workers_per_gather = 0;\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SET enable_partitionwise_join = true;\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE TABLE pt1 (id integer primary key, dim1 text, val1 int)\n\tPARTITION BY RANGE (id);\n",
+   "offset": 4
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE TABLE pt1a PARTITION OF pt1 FOR VALUES FROM (1) to (1001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE TABLE pt1b PARTITION OF pt1 FOR VALUES FROM (1001) to (2001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE TABLE pt1c PARTITION OF pt1 FOR VALUES FROM (2001) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO pt1 (id, dim1, val1)\n\tSELECT g, 'some filler text ' || g, (g % 3) + 1\n\t  FROM generate_series(1,3000) g;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "VACUUM ANALYZE pt1;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nCREATE TABLE pt2 (id integer primary key, dim2 text, val2 int)\n\tPARTITION BY RANGE (id);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "CREATE TABLE pt2a PARTITION OF pt2 FOR VALUES FROM (1) to (1001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "CREATE TABLE pt2b PARTITION OF pt2 FOR VALUES FROM (1001) to (2001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE TABLE pt2c PARTITION OF pt2 FOR VALUES FROM (2001) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "INSERT INTO pt2 (id, dim2, val2)\n\tSELECT g, 'some other text ' || g, (g % 5) + 1\n\t  FROM generate_series(1,3000,2) g;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "VACUUM ANALYZE pt2;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nCREATE TABLE pt3 (id integer primary key, dim3 text, val3 int)\n\tPARTITION BY RANGE (id);\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "CREATE TABLE pt3a PARTITION OF pt3 FOR VALUES FROM (1) to (1001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "CREATE TABLE pt3b PARTITION OF pt3 FOR VALUES FROM (1001) to (2001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "CREATE TABLE pt3c PARTITION OF pt3 FOR VALUES FROM (2001) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "INSERT INTO pt3 (id, dim3, val3)\n\tSELECT g, 'a third random text ' || g, (g % 7) + 1\n\t  FROM generate_series(1,3000,3) g;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "VACUUM ANALYZE pt3;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\nCREATE TABLE ptmismatch (id integer primary key, dimm text, valm int)\n\tPARTITION BY RANGE (id);\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "CREATE TABLE ptmismatcha PARTITION OF ptmismatch\n    FOR VALUES FROM (1) to (1501)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "CREATE TABLE ptmismatchb PARTITION OF ptmismatch\n    FOR VALUES FROM (1501) to (3001)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "INSERT INTO ptmismatch (id, dimm, valm)\n\tSELECT g, 'yet another text ' || g, (g % 2) + 1\n\t  FROM generate_series(1,3000) g;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "VACUUM ANALYZE ptmismatch;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nCREATE TABLE mllpt (a int not null, b int not null)\n\tPARTITION BY LIST (a);\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "CREATE TABLE mllpt_a1 PARTITION OF mllpt FOR VALUES IN (1)\n\tPARTITION BY LIST (b);\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "CREATE TABLE mllpt_a1_b1 PARTITION OF mllpt_a1 FOR VALUES IN (1)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "CREATE TABLE mllpt_a1_b2 PARTITION OF mllpt_a1 FOR VALUES IN (2)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "CREATE TABLE mllpt_a1_b3 PARTITION OF mllpt_a1 FOR VALUES IN (3)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "CREATE TABLE mllpt_a2 PARTITION OF mllpt FOR VALUES IN (2)\n\tPARTITION BY LIST (b);\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "CREATE TABLE mllpt_a2_b1 PARTITION OF mllpt_a2 FOR VALUES IN (1)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "CREATE TABLE mllpt_a2_b2 PARTITION OF mllpt_a2 FOR VALUES IN (2)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "CREATE TABLE mllpt_a2_b3 PARTITION OF mllpt_a2 FOR VALUES IN (3)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nEXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n-- Suppress partitionwise join, or do it just partially.\nBEGIN;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE(pt1 pt2 pt3)';\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt2) pt3)';\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "COMMIT;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n-- Test conflicting advice.\nBEGIN;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt2) (pt1 pt3))';\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "COMMIT;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- Test use of join order for the partitionwise join case.\nBEGIN;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt2)) JOIN_ORDER({pt1 pt2} pt3)';\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt2, pt3 WHERE pt1.id = pt2.id AND pt2.id = pt3.id\n   AND val1 = 1 AND val2 = 1 AND val3 = 1;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "COMMIT;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- Can't force a partitionwise join with a mismatched table.\nBEGIN;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 ptmismatch))';\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, ptmismatch WHERE pt1.id = ptmismatch.id;\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "COMMIT;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- PARTITIONWISE is only applicable to inheritance parents.\nBEGIN;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE(pt3a)';\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt3a WHERE pt1.id = pt3a.id;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SET LOCAL pg_plan_advice.advice = 'PARTITIONWISE((pt1 pt3a))';\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "EXPLAIN (PLAN_ADVICE, COSTS OFF)\nSELECT * FROM pt1, pt3a WHERE pt1.id = pt3a.id;\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "COMMIT;\n",
+   "offset": 123
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v2\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pg_plan_advice/expected/partitionwise.out\", \"first_judged_line\": 114, \"judged_steps\": [54, 55, 56, 57, 58, 59], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"load\", \"set\"], \"setup_files\": [], \"steps_lines\": [1, 123], \"test_file\": \"contrib/pg_plan_advice/sql/partitionwise.sql\", \"unechoed_steps\": []}"
+}

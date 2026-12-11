@@ -1,0 +1,636 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-44890442398c",
+ "source": {
+  "kind": "git",
+  "commit": "44890442398cf3a65230d53167e61905d2b0d348",
+  "date": "2025-03-16T13:45:48-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "contrib/isn: Make weak mode a GUC setting, and fix related functions.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Test ISN extension\n--\n\nCREATE EXTENSION isn;\n",
+   "\n-- Check whether any of our opclasses fail amvalidate\n-- ... they will, because of missing cross-type operators\nSELECT amname, opcname\nFROM (SELECT amname, opcname, opc.oid\n      FROM pg_opclass opc LEFT JOIN pg_am am ON am.oid = opcmethod\n      WHERE opc.oid >= 16384\n      ORDER BY 1, 2 OFFSET 0) ss\nWHERE NOT amvalidate(oid);\n",
+   "\n--\n-- test valid conversions\n--\nSELECT '9780123456786'::EAN13, -- old book\n       '9790123456785'::EAN13, -- music\n       '9791234567896'::EAN13, -- new book\n       '9771234567898'::EAN13, -- serial\n       '0123456789012'::EAN13, -- upc\n       '1234567890128'::EAN13;\n",
+   "\nSELECT '9780123456786'::ISBN,\n       '123456789X'::ISBN,\n       '9780123456786'::ISBN13::ISBN,\n       '9780123456786'::EAN13::ISBN;\n",
+   "\nSELECT -- new books, shown as ISBN13 even for ISBN...\n       '9791234567896'::ISBN,\n       '9791234567896'::ISBN13::ISBN,\n       '9791234567896'::EAN13::ISBN;\n",
+   "\nSELECT '9780123456786'::ISBN13,\n       '123456789X'::ISBN13,\n       '9791234567896'::ISBN13,\n       '9791234567896'::EAN13::ISBN13;\n",
+   "\nSELECT '9790123456785'::ISMN,\n       '9790123456785'::EAN13::ISMN,\n       'M123456785'::ISMN,\n       'M-1234-5678-5'::ISMN;\n",
+   "\nSELECT '9790123456785'::ISMN13,\n       'M123456785'::ISMN13,\n       'M-1234-5678-5'::ISMN13;\n",
+   "\nSELECT '9771234567003'::ISSN,\n       '12345679'::ISSN;\n",
+   "\nSELECT '9771234567003'::ISSN13,\n       '12345679'::ISSN13,\n       '9771234567898'::ISSN13,\n       '9771234567898'::EAN13::ISSN13;\n",
+   "\nSELECT '0123456789012'::UPC,\n       '0123456789012'::EAN13::UPC;\n",
+   "\n--\n-- test invalid checksums\n--\nSELECT '1234567890'::ISBN;\n",
+   "SELECT 'M123456780'::ISMN;\n",
+   "SELECT '12345670'::ISSN;\n",
+   "SELECT '9780123456780'::ISBN;\n",
+   "SELECT '9791234567890'::ISBN13;\n",
+   "SELECT '0123456789010'::UPC;\n",
+   "SELECT '1234567890120'::EAN13;\n",
+   "\n--\n-- test invalid conversions\n--\nSELECT '9790123456785'::ISBN; -- not a book\n",
+   "SELECT '9771234567898'::ISBN; -- not a book\n",
+   "SELECT '0123456789012'::ISBN; -- not a book\n",
+   "\nSELECT '9790123456785'::ISBN13; -- not a book\n",
+   "SELECT '9771234567898'::ISBN13; -- not a book\n",
+   "SELECT '0123456789012'::ISBN13; -- not a book\n",
+   "\nSELECT '9780123456786'::ISMN; -- not music\n",
+   "SELECT '9771234567898'::ISMN; -- not music\n",
+   "SELECT '9791234567896'::ISMN; -- not music\n",
+   "SELECT '0123456789012'::ISMN; -- not music\n",
+   "\nSELECT '9780123456786'::ISSN; -- not serial\n",
+   "SELECT '9790123456785'::ISSN; -- not serial\n",
+   "SELECT '9791234567896'::ISSN; -- not serial\n",
+   "SELECT '0123456789012'::ISSN; -- not serial\n",
+   "\nSELECT '9780123456786'::UPC; -- not a product\n",
+   "SELECT '9771234567898'::UPC; -- not a product\n",
+   "SELECT '9790123456785'::UPC; -- not a product\n",
+   "SELECT '9791234567896'::UPC; -- not a product\n",
+   "\nSELECT 'postgresql...'::EAN13;\n",
+   "SELECT 'postgresql...'::ISBN;\n",
+   "SELECT 9780123456786::EAN13;\n",
+   "SELECT 9780123456786::ISBN;\n",
+   "\n--\n-- test some comparisons, must yield true\n--\nSELECT '12345679'::ISSN = '9771234567003'::EAN13 AS \"ok\",\n       'M-1234-5678-5'::ISMN = '9790123456785'::EAN13 AS \"ok\",\n       '9791234567896'::EAN13 != '123456789X'::ISBN AS \"nope\";\n",
+   "\n-- test non-error-throwing input API\nSELECT str as isn, typ as \"type\",\n       pg_input_is_valid(str,typ) as ok,\n       errinfo.sql_error_code,\n       errinfo.message,\n       errinfo.detail,\n       errinfo.hint\nFROM (VALUES ('9780123456786', 'UPC'),\n             ('postgresql...','EAN13'),\n             ('9771234567003','ISSN'))\n      AS a(str,typ),\n     LATERAL pg_input_error_info(a.str, a.typ) as errinfo;\n",
+   "\n--\n-- test weak mode\n--\nSELECT '2222222222221'::ean13;  -- fail\n",
+   "SET isn.weak TO TRUE;\n",
+   "SELECT '2222222222221'::ean13;\n",
+   "SELECT is_valid('2222222222221'::ean13);\n",
+   "SELECT make_valid('2222222222221'::ean13);\n",
+   "\nSELECT isn_weak();  -- backwards-compatibility wrappers for accessing the GUC\n",
+   "SELECT isn_weak(false);\n",
+   "SHOW isn.weak;\n"
+  ],
+  "extensions": [
+   "isn"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Test ISN extension\n--\nCREATE EXTENSION isn;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- Check whether any of our opclasses fail amvalidate\n-- ... they will, because of missing cross-type operators\nSELECT amname, opcname\nFROM (SELECT amname, opcname, opc.oid\n      FROM pg_opclass opc LEFT JOIN pg_am am ON am.oid = opcmethod\n      WHERE opc.oid >= 16384\n      ORDER BY 1, 2 OFFSET 0) ss\nWHERE NOT amvalidate(oid);\nINFO:  operator family \"isn_ops\" of access method btree is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method btree is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method btree is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method btree is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method btree is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method btree is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method btree is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method btree is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method hash is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method hash is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method hash is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method hash is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method hash is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method hash is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method hash is missing cross-type operator(s)\nINFO:  operator family \"isn_ops\" of access method hash is missing cross-type operator(s)\n amname |  opcname   \n--------+------------\n btree  | ean13_ops\n btree  | isbn13_ops\n btree  | isbn_ops\n btree  | ismn13_ops\n btree  | ismn_ops\n btree  | issn13_ops\n btree  | issn_ops\n btree  | upc_ops\n hash   | ean13_ops\n hash   | isbn13_ops\n hash   | isbn_ops\n hash   | ismn13_ops\n hash   | ismn_ops\n hash   | issn13_ops\n hash   | issn_ops\n hash   | upc_ops\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "--\n-- test valid conversions\n--\nSELECT '9780123456786'::EAN13, -- old book\n       '9790123456785'::EAN13, -- music\n       '9791234567896'::EAN13, -- new book\n       '9771234567898'::EAN13, -- serial\n       '0123456789012'::EAN13, -- upc\n       '1234567890128'::EAN13;\n       ean13       |       ean13       |      ean13      |       ean13       |      ean13      |      ean13      \n-------------------+-------------------+-----------------+-------------------+-----------------+-----------------\n 978-0-12-345678-6 | 979-0-1234-5678-5 | 979-123456789-6 | 977-1234-567-89-8 | 012-345678901-2 | 123-456789012-8\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT '9780123456786'::ISBN,\n       '123456789X'::ISBN,\n       '9780123456786'::ISBN13::ISBN,\n       '9780123456786'::EAN13::ISBN;\n     isbn      |     isbn      |     isbn      |     isbn      \n---------------+---------------+---------------+---------------\n 0-12-345678-9 | 1-234-56789-X | 0-12-345678-9 | 0-12-345678-9\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SELECT -- new books, shown as ISBN13 even for ISBN...\n       '9791234567896'::ISBN,\n       '9791234567896'::ISBN13::ISBN,\n       '9791234567896'::EAN13::ISBN;\n      isbn       |      isbn       |      isbn       \n-----------------+-----------------+-----------------\n 979-123456789-6 | 979-123456789-6 | 979-123456789-6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT '9780123456786'::ISBN13,\n       '123456789X'::ISBN13,\n       '9791234567896'::ISBN13,\n       '9791234567896'::EAN13::ISBN13;\n      isbn13       |      isbn13       |     isbn13      |     isbn13      \n-------------------+-------------------+-----------------+-----------------\n 978-0-12-345678-6 | 978-1-234-56789-7 | 979-123456789-6 | 979-123456789-6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT '9790123456785'::ISMN,\n       '9790123456785'::EAN13::ISMN,\n       'M123456785'::ISMN,\n       'M-1234-5678-5'::ISMN;\n     ismn      |     ismn      |     ismn      |     ismn      \n---------------+---------------+---------------+---------------\n M-1234-5678-5 | M-1234-5678-5 | M-1234-5678-5 | M-1234-5678-5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT '9790123456785'::ISMN13,\n       'M123456785'::ISMN13,\n       'M-1234-5678-5'::ISMN13;\n      ismn13       |      ismn13       |      ismn13       \n-------------------+-------------------+-------------------\n 979-0-1234-5678-5 | 979-0-1234-5678-5 | 979-0-1234-5678-5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT '9771234567003'::ISSN,\n       '12345679'::ISSN;\n   issn    |   issn    \n-----------+-----------\n 1234-5679 | 1234-5679\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SELECT '9771234567003'::ISSN13,\n       '12345679'::ISSN13,\n       '9771234567898'::ISSN13,\n       '9771234567898'::EAN13::ISSN13;\n      issn13       |      issn13       |      issn13       |      issn13       \n-------------------+-------------------+-------------------+-------------------\n 977-1234-567-00-3 | 977-1234-567-00-3 | 977-1234-567-89-8 | 977-1234-567-89-8\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT '0123456789012'::UPC,\n       '0123456789012'::EAN13::UPC;\n     upc      |     upc      \n--------------+--------------\n 123456789012 | 123456789012\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "--\n-- test invalid checksums\n--\nSELECT '1234567890'::ISBN;\nERROR:  invalid check digit for ISBN number: \"1234567890\", should be X\nLINE 1: SELECT '1234567890'::ISBN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT 'M123456780'::ISMN;\nERROR:  invalid check digit for ISMN number: \"M123456780\", should be 5\nLINE 1: SELECT 'M123456780'::ISMN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT '12345670'::ISSN;\nERROR:  invalid check digit for ISSN number: \"12345670\", should be 9\nLINE 1: SELECT '12345670'::ISSN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT '9780123456780'::ISBN;\nERROR:  invalid check digit for ISBN number: \"9780123456780\", should be 6\nLINE 1: SELECT '9780123456780'::ISBN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT '9791234567890'::ISBN13;\nERROR:  invalid check digit for ISBN number: \"9791234567890\", should be 6\nLINE 1: SELECT '9791234567890'::ISBN13;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT '0123456789010'::UPC;\nERROR:  invalid check digit for UPC number: \"0123456789010\", should be 2\nLINE 1: SELECT '0123456789010'::UPC;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT '1234567890120'::EAN13;\nERROR:  invalid check digit for EAN13 number: \"1234567890120\", should be 8\nLINE 1: SELECT '1234567890120'::EAN13;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "--\n-- test invalid conversions\n--\nSELECT '9790123456785'::ISBN; -- not a book\nERROR:  cannot cast ISMN to ISBN for number: \"9790123456785\"\nLINE 1: SELECT '9790123456785'::ISBN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT '9771234567898'::ISBN; -- not a book\nERROR:  cannot cast ISSN to ISBN for number: \"9771234567898\"\nLINE 1: SELECT '9771234567898'::ISBN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT '0123456789012'::ISBN; -- not a book\nERROR:  cannot cast UPC to ISBN for number: \"0123456789012\"\nLINE 1: SELECT '0123456789012'::ISBN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT '9790123456785'::ISBN13; -- not a book\nERROR:  cannot cast ISMN to ISBN for number: \"9790123456785\"\nLINE 1: SELECT '9790123456785'::ISBN13;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT '9771234567898'::ISBN13; -- not a book\nERROR:  cannot cast ISSN to ISBN for number: \"9771234567898\"\nLINE 1: SELECT '9771234567898'::ISBN13;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT '0123456789012'::ISBN13; -- not a book\nERROR:  cannot cast UPC to ISBN for number: \"0123456789012\"\nLINE 1: SELECT '0123456789012'::ISBN13;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT '9780123456786'::ISMN; -- not music\nERROR:  cannot cast ISBN to ISMN for number: \"9780123456786\"\nLINE 1: SELECT '9780123456786'::ISMN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "SELECT '9771234567898'::ISMN; -- not music\nERROR:  cannot cast ISSN to ISMN for number: \"9771234567898\"\nLINE 1: SELECT '9771234567898'::ISMN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT '9791234567896'::ISMN; -- not music\nERROR:  cannot cast ISBN to ISMN for number: \"9791234567896\"\nLINE 1: SELECT '9791234567896'::ISMN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT '0123456789012'::ISMN; -- not music\nERROR:  cannot cast UPC to ISMN for number: \"0123456789012\"\nLINE 1: SELECT '0123456789012'::ISMN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT '9780123456786'::ISSN; -- not serial\nERROR:  cannot cast ISBN to ISSN for number: \"9780123456786\"\nLINE 1: SELECT '9780123456786'::ISSN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT '9790123456785'::ISSN; -- not serial\nERROR:  cannot cast ISMN to ISSN for number: \"9790123456785\"\nLINE 1: SELECT '9790123456785'::ISSN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT '9791234567896'::ISSN; -- not serial\nERROR:  cannot cast ISBN to ISSN for number: \"9791234567896\"\nLINE 1: SELECT '9791234567896'::ISSN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT '0123456789012'::ISSN; -- not serial\nERROR:  cannot cast UPC to ISSN for number: \"0123456789012\"\nLINE 1: SELECT '0123456789012'::ISSN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT '9780123456786'::UPC; -- not a product\nERROR:  cannot cast ISBN to UPC for number: \"9780123456786\"\nLINE 1: SELECT '9780123456786'::UPC;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT '9771234567898'::UPC; -- not a product\nERROR:  cannot cast ISSN to UPC for number: \"9771234567898\"\nLINE 1: SELECT '9771234567898'::UPC;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT '9790123456785'::UPC; -- not a product\nERROR:  cannot cast ISMN to UPC for number: \"9790123456785\"\nLINE 1: SELECT '9790123456785'::UPC;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "SELECT '9791234567896'::UPC; -- not a product\nERROR:  cannot cast ISBN to UPC for number: \"9791234567896\"\nLINE 1: SELECT '9791234567896'::UPC;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SELECT 'postgresql...'::EAN13;\nERROR:  invalid input syntax for EAN13 number: \"postgresql...\"\nLINE 1: SELECT 'postgresql...'::EAN13;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT 'postgresql...'::ISBN;\nERROR:  invalid input syntax for ISBN number: \"postgresql...\"\nLINE 1: SELECT 'postgresql...'::ISBN;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT 9780123456786::EAN13;\nERROR:  cannot cast type bigint to ean13\nLINE 1: SELECT 9780123456786::EAN13;\n                            ^\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT 9780123456786::ISBN;\nERROR:  cannot cast type bigint to isbn\nLINE 1: SELECT 9780123456786::ISBN;\n                            ^\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "--\n-- test some comparisons, must yield true\n--\nSELECT '12345679'::ISSN = '9771234567003'::EAN13 AS \"ok\",\n       'M-1234-5678-5'::ISMN = '9790123456785'::EAN13 AS \"ok\",\n       '9791234567896'::EAN13 != '123456789X'::ISBN AS \"nope\";\n ok | ok | nope \n----+----+------\n t  | t  | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- test non-error-throwing input API\nSELECT str as isn, typ as \"type\",\n       pg_input_is_valid(str,typ) as ok,\n       errinfo.sql_error_code,\n       errinfo.message,\n       errinfo.detail,\n       errinfo.hint\nFROM (VALUES ('9780123456786', 'UPC'),\n             ('postgresql...','EAN13'),\n             ('9771234567003','ISSN'))\n      AS a(str,typ),\n     LATERAL pg_input_error_info(a.str, a.typ) as errinfo;\n      isn      | type  | ok | sql_error_code |                        message                         | detail | hint \n---------------+-------+----+----------------+--------------------------------------------------------+--------+------\n 9780123456786 | UPC   | f  | 22P02          | cannot cast ISBN to UPC for number: \"9780123456786\"    |        | \n postgresql... | EAN13 | f  | 22P02          | invalid input syntax for EAN13 number: \"postgresql...\" |        | \n 9771234567003 | ISSN  | t  |                |                                                        |        | \n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "--\n-- test weak mode\n--\nSELECT '2222222222221'::ean13;  -- fail\nERROR:  invalid check digit for EAN13 number: \"2222222222221\", should be 2\nLINE 1: SELECT '2222222222221'::ean13;\n               ^\n",
+    "judged": true
+   },
+   {
+    "step": 43,
+    "expected": "SET isn.weak TO TRUE;\n",
+    "judged": true
+   },
+   {
+    "step": 44,
+    "expected": "SELECT '2222222222221'::ean13;\n      ean13       \n------------------\n 222-222222222-2!\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 45,
+    "expected": "SELECT is_valid('2222222222221'::ean13);\n is_valid \n----------\n f\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 46,
+    "expected": "SELECT make_valid('2222222222221'::ean13);\n   make_valid    \n-----------------\n 222-222222222-2\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 47,
+    "expected": "SELECT isn_weak();  -- backwards-compatibility wrappers for accessing the GUC\n isn_weak \n----------\n t\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 48,
+    "expected": "SELECT isn_weak(false);\n isn_weak \n----------\n f\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 49,
+    "expected": "SHOW isn.weak;\n isn.weak \n----------\n off\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "44890442398cf3a65230d53167e61905d2b0d348",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Test ISN extension\n--\n\nCREATE EXTENSION isn;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- Check whether any of our opclasses fail amvalidate\n-- ... they will, because of missing cross-type operators\nSELECT amname, opcname\nFROM (SELECT amname, opcname, opc.oid\n      FROM pg_opclass opc LEFT JOIN pg_am am ON am.oid = opcmethod\n      WHERE opc.oid >= 16384\n      ORDER BY 1, 2 OFFSET 0) ss\nWHERE NOT amvalidate(oid);\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n--\n-- test valid conversions\n--\nSELECT '9780123456786'::EAN13, -- old book\n       '9790123456785'::EAN13, -- music\n       '9791234567896'::EAN13, -- new book\n       '9771234567898'::EAN13, -- serial\n       '0123456789012'::EAN13, -- upc\n       '1234567890128'::EAN13;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSELECT '9780123456786'::ISBN,\n       '123456789X'::ISBN,\n       '9780123456786'::ISBN13::ISBN,\n       '9780123456786'::EAN13::ISBN;\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nSELECT -- new books, shown as ISBN13 even for ISBN...\n       '9791234567896'::ISBN,\n       '9791234567896'::ISBN13::ISBN,\n       '9791234567896'::EAN13::ISBN;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nSELECT '9780123456786'::ISBN13,\n       '123456789X'::ISBN13,\n       '9791234567896'::ISBN13,\n       '9791234567896'::EAN13::ISBN13;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nSELECT '9790123456785'::ISMN,\n       '9790123456785'::EAN13::ISMN,\n       'M123456785'::ISMN,\n       'M-1234-5678-5'::ISMN;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nSELECT '9790123456785'::ISMN13,\n       'M123456785'::ISMN13,\n       'M-1234-5678-5'::ISMN13;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nSELECT '9771234567003'::ISSN,\n       '12345679'::ISSN;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nSELECT '9771234567003'::ISSN13,\n       '12345679'::ISSN13,\n       '9771234567898'::ISSN13,\n       '9771234567898'::EAN13::ISSN13;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nSELECT '0123456789012'::UPC,\n       '0123456789012'::EAN13::UPC;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n--\n-- test invalid checksums\n--\nSELECT '1234567890'::ISBN;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT 'M123456780'::ISMN;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT '12345670'::ISSN;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT '9780123456780'::ISBN;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT '9791234567890'::ISBN13;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT '0123456789010'::UPC;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT '1234567890120'::EAN13;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n--\n-- test invalid conversions\n--\nSELECT '9790123456785'::ISBN; -- not a book\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT '9771234567898'::ISBN; -- not a book\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT '0123456789012'::ISBN; -- not a book\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\nSELECT '9790123456785'::ISBN13; -- not a book\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT '9771234567898'::ISBN13; -- not a book\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "SELECT '0123456789012'::ISBN13; -- not a book\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nSELECT '9780123456786'::ISMN; -- not music\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT '9771234567898'::ISMN; -- not music\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT '9791234567896'::ISMN; -- not music\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT '0123456789012'::ISMN; -- not music\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT '9780123456786'::ISSN; -- not serial\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT '9790123456785'::ISSN; -- not serial\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT '9791234567896'::ISSN; -- not serial\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT '0123456789012'::ISSN; -- not serial\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nSELECT '9780123456786'::UPC; -- not a product\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT '9771234567898'::UPC; -- not a product\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT '9790123456785'::UPC; -- not a product\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT '9791234567896'::UPC; -- not a product\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nSELECT 'postgresql...'::EAN13;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SELECT 'postgresql...'::ISBN;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SELECT 9780123456786::EAN13;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT 9780123456786::ISBN;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n--\n-- test some comparisons, must yield true\n--\nSELECT '12345679'::ISSN = '9771234567003'::EAN13 AS \"ok\",\n       'M-1234-5678-5'::ISMN = '9790123456785'::EAN13 AS \"ok\",\n       '9791234567896'::EAN13 != '123456789X'::ISBN AS \"nope\";\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- test non-error-throwing input API\nSELECT str as isn, typ as \"type\",\n       pg_input_is_valid(str,typ) as ok,\n       errinfo.sql_error_code,\n       errinfo.message,\n       errinfo.detail,\n       errinfo.hint\nFROM (VALUES ('9780123456786', 'UPC'),\n             ('postgresql...','EAN13'),\n             ('9771234567003','ISSN'))\n      AS a(str,typ),\n     LATERAL pg_input_error_info(a.str, a.typ) as errinfo;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n--\n-- test weak mode\n--\nSELECT '2222222222221'::ean13;  -- fail\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SET isn.weak TO TRUE;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT '2222222222221'::ean13;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT is_valid('2222222222221'::ean13);\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SELECT make_valid('2222222222221'::ean13);\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nSELECT isn_weak();  -- backwards-compatibility wrappers for accessing the GUC\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT isn_weak(false);\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SHOW isn.weak;\n",
+   "offset": 134
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v2\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/isn/expected/isn.out\", \"first_judged_line\": 122, \"judged_steps\": [42, 43, 44, 45, 46, 47, 48, 49], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [], \"setup_files\": [], \"steps_lines\": [1, 134], \"test_file\": \"contrib/isn/sql/isn.sql\", \"unechoed_steps\": []}"
+}

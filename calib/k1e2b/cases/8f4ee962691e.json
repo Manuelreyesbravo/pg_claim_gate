@@ -1,0 +1,637 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-8f4ee962691e",
+ "source": {
+  "kind": "git",
+  "commit": "8f4ee962691ed36302be3333c65422ed9e082743",
+  "date": "2024-12-19T13:11:39+13:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix Assert failure in WITH RECURSIVE UNION queries",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Tests for common table expressions (WITH query, ... SELECT ...)\n--\n\n-- Basic WITH\nWITH q1(x,y) AS (SELECT 1,2)\nSELECT * FROM q1, q1 AS q2;\n",
+   "\n-- Multiple uses are evaluated only once\nSELECT count(*) FROM (\n  WITH q1(x) AS (SELECT random() FROM generate_series(1, 5))\n    SELECT * FROM q1\n  UNION\n    SELECT * FROM q1\n) ss;\n",
+   "\n-- WITH RECURSIVE\n\n-- sum of 1..100\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+   "\nWITH RECURSIVE t(n) AS (\n    SELECT (VALUES(1))\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 5\n)\nSELECT * FROM t;\n",
+   "\n-- UNION DISTINCT requires hashable type\nWITH RECURSIVE t(n) AS (\n    VALUES ('01'::varbit)\nUNION\n    SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit\n)\nSELECT n FROM t;\n",
+   "\n-- recursive view\nCREATE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 5;\n",
+   "\nSELECT * FROM nums;\n",
+   "\nCREATE OR REPLACE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 6;\n",
+   "\nSELECT * FROM nums;\n",
+   "\n-- This is an infinite loop with UNION ALL, but not with UNION\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT 10-n FROM t)\nSELECT * FROM t;\n",
+   "\n-- This'd be an infinite loop, but outside query reads only as much as needed\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n",
+   "\n-- UNION case should have same property\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n",
+   "\n-- Test behavior with an unknown-type literal in the WITH\nWITH q AS (SELECT 'foo' AS x)\nSELECT x, pg_typeof(x) FROM q;\n",
+   "\nWITH RECURSIVE t(n) AS (\n    SELECT 'foo'\nUNION ALL\n    SELECT n || ' bar' FROM t WHERE length(n) < 20\n)\nSELECT n, pg_typeof(n) FROM t;\n",
+   "\n-- In a perfect world, this would work and resolve the literal as int ...\n-- but for now, we have to be content with resolving to text too soon.\nWITH RECURSIVE t(n) AS (\n    SELECT '7'\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 10\n)\nSELECT n, pg_typeof(n) FROM t;\n",
+   "\n-- Deeply nested WITH caused a list-munging problem in v13\n-- Detection of cross-references and self-references\nWITH RECURSIVE w1(c1) AS\n (WITH w2(c2) AS\n  (WITH w3(c3) AS\n   (WITH w4(c4) AS\n    (WITH w5(c5) AS\n     (WITH RECURSIVE w6(c6) AS\n      (WITH w6(c6) AS\n       (WITH w8(c8) AS\n        (SELECT 1)\n        SELECT * FROM w8)\n       SELECT * FROM w6)\n      SELECT * FROM w6)\n     SELECT * FROM w5)\n    SELECT * FROM w4)\n   SELECT * FROM w3)\n  SELECT * FROM w2)\nSELECT * FROM w1;\n",
+   "-- Detection of invalid self-references\nWITH RECURSIVE outermost(x) AS (\n SELECT 1\n UNION (WITH innermost1 AS (\n  SELECT 2\n  UNION (WITH innermost2 AS (\n   SELECT 3\n   UNION (WITH innermost3 AS (\n    SELECT 4\n    UNION (WITH innermost4 AS (\n     SELECT 5\n     UNION (WITH innermost5 AS (\n      SELECT 6\n      UNION (WITH innermost6 AS\n       (SELECT 7)\n       SELECT * FROM innermost6))\n      SELECT * FROM innermost5))\n     SELECT * FROM innermost4))\n    SELECT * FROM innermost3))\n   SELECT * FROM innermost2))\n  SELECT * FROM outermost\n  UNION SELECT * FROM innermost1)\n )\n SELECT * FROM outermost ORDER BY 1;\n",
+   "\n--\n-- Some examples with a tree\n--\n-- department structure represented here is as follows:\n--\n-- ROOT-+->A-+->B-+->C\n--      |         |\n--      |         +->D-+->F\n--      +->E-+->G\n\nCREATE TEMP TABLE department (\n\tid INTEGER PRIMARY KEY,  -- department ID\n\tparent_department INTEGER REFERENCES department, -- upper department ID\n\tname TEXT -- department name\n);\n",
+   "\nINSERT INTO department VALUES (0, NULL, 'ROOT');\n",
+   "INSERT INTO department VALUES (1, 0, 'A');\n",
+   "INSERT INTO department VALUES (2, 1, 'B');\n",
+   "INSERT INTO department VALUES (3, 2, 'C');\n",
+   "INSERT INTO department VALUES (4, 2, 'D');\n",
+   "INSERT INTO department VALUES (5, 0, 'E');\n",
+   "INSERT INTO department VALUES (6, 4, 'F');\n",
+   "INSERT INTO department VALUES (7, 5, 'G');\n",
+   "\n\n-- extract all departments under 'A'. Result should be A, B, C, D and F\nWITH RECURSIVE subdepartment AS\n(\n\t-- non recursive term\n\tSELECT name as root_name, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.root_name, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "\n-- extract all departments under 'A' with \"level\" number\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "\n-- extract all departments under 'A' with \"level\" number.\n-- Only shows level 2 or more\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment WHERE level >= 2 ORDER BY name;\n",
+   "\n-- \"RECURSIVE\" is ignored if the query has no self-reference\nWITH RECURSIVE subdepartment AS\n(\n\t-- note lack of recursive UNION structure\n\tSELECT * FROM department WHERE name = 'A'\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "\n-- exercise the deduplication code of a UNION with mixed input slot types\nWITH RECURSIVE subdepartment AS\n(\n\t-- select all columns to prevent projection\n\tSELECT id, parent_department, name FROM department WHERE name = 'A'\n\n\tUNION\n\n\t-- joins do projection\n\tSELECT d.id, d.parent_department, d.name FROM department AS d\n\tINNER JOIN subdepartment AS sd ON d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "\n-- inside subqueries\nSELECT count(*) FROM (\n    WITH RECURSIVE t(n) AS (\n        SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 500\n    )\n    SELECT * FROM t) AS t WHERE n < (\n        SELECT count(*) FROM (\n            WITH RECURSIVE t(n) AS (\n                   SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100\n                )\n            SELECT * FROM t WHERE n < 50000\n         ) AS t WHERE n < 100);\n",
+   "\n-- use same CTE twice at different subquery levels\nWITH q1(x,y) AS (\n    SELECT hundred, sum(ten) FROM tenk1 GROUP BY hundred\n  )\nSELECT count(*) FROM q1 WHERE y > (SELECT sum(y)/100 FROM q1 qsub);\n",
+   "\n-- via a VIEW\nCREATE TEMPORARY VIEW vsubdepartment AS\n\tWITH RECURSIVE subdepartment AS\n\t(\n\t\t -- non recursive term\n\t\tSELECT * FROM department WHERE name = 'A'\n\t\tUNION ALL\n\t\t-- recursive term\n\t\tSELECT d.* FROM department AS d, subdepartment AS sd\n\t\t\tWHERE d.parent_department = sd.id\n\t)\n\tSELECT * FROM subdepartment;\n",
+   "\nSELECT * FROM vsubdepartment ORDER BY name;\n",
+   "\n-- Check reverse listing\nSELECT pg_get_viewdef('vsubdepartment'::regclass);\n",
+   "SELECT pg_get_viewdef('vsubdepartment'::regclass, true);\n",
+   "\n-- Another reverse-listing example\nCREATE VIEW sums_1_100 AS\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+   "\n\\d+ sums_1_100\n",
+   "\n-- corner case in which sub-WITH gets initialized first\nwith recursive q as (\n      select * from department\n    union all\n      (with x as (select * from q)\n       select * from x)\n    )\nselect * from q limit 24;\n",
+   "\nwith recursive q as (\n      select * from department\n    union all\n      (with recursive x as (\n           select * from department\n         union all\n           (select * from q union all select * from x)\n        )\n       select * from x)\n    )\nselect * from q limit 32;\n",
+   "\n-- recursive term has sub-UNION\nWITH RECURSIVE t(i,j) AS (\n\tVALUES (1,2)\n\tUNION ALL\n\tSELECT t2.i, t.j+1 FROM\n\t\t(SELECT 2 AS i UNION ALL SELECT 3 AS i) AS t2\n\t\tJOIN t ON (t2.i = t.i+1))\n\n\tSELECT * FROM t;\n",
+   "\n--\n-- different tree example\n--\nCREATE TEMPORARY TABLE tree(\n    id INTEGER PRIMARY KEY,\n    parent_id INTEGER REFERENCES tree(id)\n);\n",
+   "\nINSERT INTO tree\nVALUES (1, NULL), (2, 1), (3,1), (4,2), (5,2), (6,2), (7,3), (8,3),\n       (9,4), (10,4), (11,7), (12,7), (13,7), (14, 9), (15,11), (16,11);\n",
+   "\n--\n-- get all paths from \"second level\" nodes to leaf nodes\n--\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.*, t2.* FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tORDER BY t1.id, t2.id;\n",
+   "\n-- just count 'em\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, count(t2.*) FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tGROUP BY t1.id\n\tORDER BY t1.id;\n",
+   "\n-- this variant tickled a whole-row-variable bug in 8.4devel\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, t2.path, t2 FROM t AS t1 JOIN t AS t2 ON\n(t1.id=t2.id);\n",
+   "\nCREATE TEMP TABLE duplicates (a INT NOT NULL);\n",
+   "INSERT INTO duplicates VALUES(1), (1);\n",
+   "\n-- Try out a recursive UNION case where the non-recursive part's table slot\n-- uses TTSOpsBufferHeapTuple and contains duplicate rows.\nWITH RECURSIVE cte (a) as (\n\tSELECT a FROM duplicates\n\tUNION\n\tSELECT a FROM cte\n)\nSELECT a FROM cte;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "with"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Tests for common table expressions (WITH query, ... SELECT ...)\n--\n-- Basic WITH\nWITH q1(x,y) AS (SELECT 1,2)\nSELECT * FROM q1, q1 AS q2;\n x | y | x | y \n---+---+---+---\n 1 | 2 | 1 | 2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- Multiple uses are evaluated only once\nSELECT count(*) FROM (\n  WITH q1(x) AS (SELECT random() FROM generate_series(1, 5))\n    SELECT * FROM q1\n  UNION\n    SELECT * FROM q1\n) ss;\n count \n-------\n     5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- WITH RECURSIVE\n-- sum of 1..100\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n sum  \n------\n 5050\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "WITH RECURSIVE t(n) AS (\n    SELECT (VALUES(1))\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 5\n)\nSELECT * FROM t;\n n \n---\n 1\n 2\n 3\n 4\n 5\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- UNION DISTINCT requires hashable type\nWITH RECURSIVE t(n) AS (\n    VALUES ('01'::varbit)\nUNION\n    SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit\n)\nSELECT n FROM t;\nERROR:  could not implement recursive UNION\nDETAIL:  All column datatypes must be hashable.\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- recursive view\nCREATE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 5;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT * FROM nums;\n n \n---\n 1\n 2\n 3\n 4\n 5\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE OR REPLACE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 6;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT * FROM nums;\n n \n---\n 1\n 2\n 3\n 4\n 5\n 6\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- This is an infinite loop with UNION ALL, but not with UNION\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT 10-n FROM t)\nSELECT * FROM t;\n n \n---\n 1\n 9\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- This'd be an infinite loop, but outside query reads only as much as needed\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n n  \n----\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n 10\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- UNION case should have same property\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n n  \n----\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n 10\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- Test behavior with an unknown-type literal in the WITH\nWITH q AS (SELECT 'foo' AS x)\nSELECT x, pg_typeof(x) FROM q;\n  x  | pg_typeof \n-----+-----------\n foo | text\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "WITH RECURSIVE t(n) AS (\n    SELECT 'foo'\nUNION ALL\n    SELECT n || ' bar' FROM t WHERE length(n) < 20\n)\nSELECT n, pg_typeof(n) FROM t;\n            n            | pg_typeof \n-------------------------+-----------\n foo                     | text\n foo bar                 | text\n foo bar bar             | text\n foo bar bar bar         | text\n foo bar bar bar bar     | text\n foo bar bar bar bar bar | text\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- In a perfect world, this would work and resolve the literal as int ...\n-- but for now, we have to be content with resolving to text too soon.\nWITH RECURSIVE t(n) AS (\n    SELECT '7'\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 10\n)\nSELECT n, pg_typeof(n) FROM t;\nERROR:  operator does not exist: text + integer\nLINE 4:     SELECT n+1 FROM t WHERE n < 10\n                    ^\nHINT:  No operator matches the given name and argument types. You might need to add explicit type casts.\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- Deeply nested WITH caused a list-munging problem in v13\n-- Detection of cross-references and self-references\nWITH RECURSIVE w1(c1) AS\n (WITH w2(c2) AS\n  (WITH w3(c3) AS\n   (WITH w4(c4) AS\n    (WITH w5(c5) AS\n     (WITH RECURSIVE w6(c6) AS\n      (WITH w6(c6) AS\n       (WITH w8(c8) AS\n        (SELECT 1)\n        SELECT * FROM w8)\n       SELECT * FROM w6)\n      SELECT * FROM w6)\n     SELECT * FROM w5)\n    SELECT * FROM w4)\n   SELECT * FROM w3)\n  SELECT * FROM w2)\nSELECT * FROM w1;\n c1 \n----\n  1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- Detection of invalid self-references\nWITH RECURSIVE outermost(x) AS (\n SELECT 1\n UNION (WITH innermost1 AS (\n  SELECT 2\n  UNION (WITH innermost2 AS (\n   SELECT 3\n   UNION (WITH innermost3 AS (\n    SELECT 4\n    UNION (WITH innermost4 AS (\n     SELECT 5\n     UNION (WITH innermost5 AS (\n      SELECT 6\n      UNION (WITH innermost6 AS\n       (SELECT 7)\n       SELECT * FROM innermost6))\n      SELECT * FROM innermost5))\n     SELECT * FROM innermost4))\n    SELECT * FROM innermost3))\n   SELECT * FROM innermost2))\n  SELECT * FROM outermost\n  UNION SELECT * FROM innermost1)\n )\n SELECT * FROM outermost ORDER BY 1;\n x \n---\n 1\n 2\n 3\n 4\n 5\n 6\n 7\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "--\n-- Some examples with a tree\n--\n-- department structure represented here is as follows:\n--\n-- ROOT-+->A-+->B-+->C\n--      |         |\n--      |         +->D-+->F\n--      +->E-+->G\nCREATE TEMP TABLE department (\n\tid INTEGER PRIMARY KEY,  -- department ID\n\tparent_department INTEGER REFERENCES department, -- upper department ID\n\tname TEXT -- department name\n);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "INSERT INTO department VALUES (0, NULL, 'ROOT');\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "INSERT INTO department VALUES (1, 0, 'A');\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "INSERT INTO department VALUES (2, 1, 'B');\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "INSERT INTO department VALUES (3, 2, 'C');\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "INSERT INTO department VALUES (4, 2, 'D');\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "INSERT INTO department VALUES (5, 0, 'E');\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "INSERT INTO department VALUES (6, 4, 'F');\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "INSERT INTO department VALUES (7, 5, 'G');\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "-- extract all departments under 'A'. Result should be A, B, C, D and F\nWITH RECURSIVE subdepartment AS\n(\n\t-- non recursive term\n\tSELECT name as root_name, * FROM department WHERE name = 'A'\n\tUNION ALL\n\t-- recursive term\n\tSELECT sd.root_name, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n root_name | id | parent_department | name \n-----------+----+-------------------+------\n A         |  1 |                 0 | A\n A         |  2 |                 1 | B\n A         |  3 |                 2 | C\n A         |  4 |                 2 | D\n A         |  6 |                 4 | F\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- extract all departments under 'A' with \"level\" number\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\tUNION ALL\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n level | id | parent_department | name \n-------+----+-------------------+------\n     1 |  1 |                 0 | A\n     2 |  2 |                 1 | B\n     3 |  3 |                 2 | C\n     3 |  4 |                 2 | D\n     4 |  6 |                 4 | F\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "-- extract all departments under 'A' with \"level\" number.\n-- Only shows level 2 or more\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\tUNION ALL\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment WHERE level >= 2 ORDER BY name;\n level | id | parent_department | name \n-------+----+-------------------+------\n     2 |  2 |                 1 | B\n     3 |  3 |                 2 | C\n     3 |  4 |                 2 | D\n     4 |  6 |                 4 | F\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- \"RECURSIVE\" is ignored if the query has no self-reference\nWITH RECURSIVE subdepartment AS\n(\n\t-- note lack of recursive UNION structure\n\tSELECT * FROM department WHERE name = 'A'\n)\nSELECT * FROM subdepartment ORDER BY name;\n id | parent_department | name \n----+-------------------+------\n  1 |                 0 | A\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- exercise the deduplication code of a UNION with mixed input slot types\nWITH RECURSIVE subdepartment AS\n(\n\t-- select all columns to prevent projection\n\tSELECT id, parent_department, name FROM department WHERE name = 'A'\n\tUNION\n\t-- joins do projection\n\tSELECT d.id, d.parent_department, d.name FROM department AS d\n\tINNER JOIN subdepartment AS sd ON d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n id | parent_department | name \n----+-------------------+------\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  6 |                 4 | F\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- inside subqueries\nSELECT count(*) FROM (\n    WITH RECURSIVE t(n) AS (\n        SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 500\n    )\n    SELECT * FROM t) AS t WHERE n < (\n        SELECT count(*) FROM (\n            WITH RECURSIVE t(n) AS (\n                   SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100\n                )\n            SELECT * FROM t WHERE n < 50000\n         ) AS t WHERE n < 100);\n count \n-------\n    98\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- use same CTE twice at different subquery levels\nWITH q1(x,y) AS (\n    SELECT hundred, sum(ten) FROM tenk1 GROUP BY hundred\n  )\nSELECT count(*) FROM q1 WHERE y > (SELECT sum(y)/100 FROM q1 qsub);\n count \n-------\n    50\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- via a VIEW\nCREATE TEMPORARY VIEW vsubdepartment AS\n\tWITH RECURSIVE subdepartment AS\n\t(\n\t\t -- non recursive term\n\t\tSELECT * FROM department WHERE name = 'A'\n\t\tUNION ALL\n\t\t-- recursive term\n\t\tSELECT d.* FROM department AS d, subdepartment AS sd\n\t\t\tWHERE d.parent_department = sd.id\n\t)\n\tSELECT * FROM subdepartment;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT * FROM vsubdepartment ORDER BY name;\n id | parent_department | name \n----+-------------------+------\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  6 |                 4 | F\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- Check reverse listing\nSELECT pg_get_viewdef('vsubdepartment'::regclass);\n                pg_get_viewdef                 \n-----------------------------------------------\n  WITH RECURSIVE subdepartment AS (           +\n          SELECT department.id,               +\n             department.parent_department,    +\n             department.name                  +\n            FROM department                   +\n           WHERE (department.name = 'A'::text)+\n         UNION ALL                            +\n          SELECT d.id,                        +\n             d.parent_department,             +\n             d.name                           +\n            FROM department d,                +\n             subdepartment sd                 +\n           WHERE (d.parent_department = sd.id)+\n         )                                    +\n  SELECT id,                                  +\n     parent_department,                       +\n     name                                     +\n    FROM subdepartment;\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SELECT pg_get_viewdef('vsubdepartment'::regclass, true);\n               pg_get_viewdef                \n---------------------------------------------\n  WITH RECURSIVE subdepartment AS (         +\n          SELECT department.id,             +\n             department.parent_department,  +\n             department.name                +\n            FROM department                 +\n           WHERE department.name = 'A'::text+\n         UNION ALL                          +\n          SELECT d.id,                      +\n             d.parent_department,           +\n             d.name                         +\n            FROM department d,              +\n             subdepartment sd               +\n           WHERE d.parent_department = sd.id+\n         )                                  +\n  SELECT id,                                +\n     parent_department,                     +\n     name                                   +\n    FROM subdepartment;\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- Another reverse-listing example\nCREATE VIEW sums_1_100 AS\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "\\d+ sums_1_100\n                         View \"public.sums_1_100\"\n Column |  Type  | Collation | Nullable | Default | Storage | Description \n--------+--------+-----------+----------+---------+---------+-------------\n sum    | bigint |           |          |         | plain   | \nView definition:\n WITH RECURSIVE t(n) AS (\n         VALUES (1)\n        UNION ALL\n         SELECT t_1.n + 1\n           FROM t t_1\n          WHERE t_1.n < 100\n        )\n SELECT sum(n) AS sum\n   FROM t;\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- corner case in which sub-WITH gets initialized first\nwith recursive q as (\n      select * from department\n    union all\n      (with x as (select * from q)\n       select * from x)\n    )\nselect * from q limit 24;\n id | parent_department | name \n----+-------------------+------\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n(24 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "with recursive q as (\n      select * from department\n    union all\n      (with recursive x as (\n           select * from department\n         union all\n           (select * from q union all select * from x)\n        )\n       select * from x)\n    )\nselect * from q limit 32;\n id | parent_department | name \n----+-------------------+------\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n(32 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- recursive term has sub-UNION\nWITH RECURSIVE t(i,j) AS (\n\tVALUES (1,2)\n\tUNION ALL\n\tSELECT t2.i, t.j+1 FROM\n\t\t(SELECT 2 AS i UNION ALL SELECT 3 AS i) AS t2\n\t\tJOIN t ON (t2.i = t.i+1))\n\tSELECT * FROM t;\n i | j \n---+---\n 1 | 2\n 2 | 3\n 3 | 4\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "--\n-- different tree example\n--\nCREATE TEMPORARY TABLE tree(\n    id INTEGER PRIMARY KEY,\n    parent_id INTEGER REFERENCES tree(id)\n);\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "INSERT INTO tree\nVALUES (1, NULL), (2, 1), (3,1), (4,2), (5,2), (6,2), (7,3), (8,3),\n       (9,4), (10,4), (11,7), (12,7), (13,7), (14, 9), (15,11), (16,11);\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "--\n-- get all paths from \"second level\" nodes to leaf nodes\n--\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.*, t2.* FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tORDER BY t1.id, t2.id;\n id | path | id |    path     \n----+------+----+-------------\n  2 | {2}  |  4 | {2,4}\n  2 | {2}  |  5 | {2,5}\n  2 | {2}  |  6 | {2,6}\n  2 | {2}  |  9 | {2,4,9}\n  2 | {2}  | 10 | {2,4,10}\n  2 | {2}  | 14 | {2,4,9,14}\n  3 | {3}  |  7 | {3,7}\n  3 | {3}  |  8 | {3,8}\n  3 | {3}  | 11 | {3,7,11}\n  3 | {3}  | 12 | {3,7,12}\n  3 | {3}  | 13 | {3,7,13}\n  3 | {3}  | 15 | {3,7,11,15}\n  3 | {3}  | 16 | {3,7,11,16}\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- just count 'em\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, count(t2.*) FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tGROUP BY t1.id\n\tORDER BY t1.id;\n id | count \n----+-------\n  2 |     6\n  3 |     7\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "-- this variant tickled a whole-row-variable bug in 8.4devel\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, t2.path, t2 FROM t AS t1 JOIN t AS t2 ON\n(t1.id=t2.id);\n id |    path     |         t2         \n----+-------------+--------------------\n  1 | {}          | (1,{})\n  2 | {2}         | (2,{2})\n  3 | {3}         | (3,{3})\n  4 | {2,4}       | (4,\"{2,4}\")\n  5 | {2,5}       | (5,\"{2,5}\")\n  6 | {2,6}       | (6,\"{2,6}\")\n  7 | {3,7}       | (7,\"{3,7}\")\n  8 | {3,8}       | (8,\"{3,8}\")\n  9 | {2,4,9}     | (9,\"{2,4,9}\")\n 10 | {2,4,10}    | (10,\"{2,4,10}\")\n 11 | {3,7,11}    | (11,\"{3,7,11}\")\n 12 | {3,7,12}    | (12,\"{3,7,12}\")\n 13 | {3,7,13}    | (13,\"{3,7,13}\")\n 14 | {2,4,9,14}  | (14,\"{2,4,9,14}\")\n 15 | {3,7,11,15} | (15,\"{3,7,11,15}\")\n 16 | {3,7,11,16} | (16,\"{3,7,11,16}\")\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "CREATE TEMP TABLE duplicates (a INT NOT NULL);\n",
+    "judged": true
+   },
+   {
+    "step": 48,
+    "expected": "INSERT INTO duplicates VALUES(1), (1);\n",
+    "judged": true
+   },
+   {
+    "step": 49,
+    "expected": "-- Try out a recursive UNION case where the non-recursive part's table slot\n-- uses TTSOpsBufferHeapTuple and contains duplicate rows.\nWITH RECURSIVE cte (a) as (\n\tSELECT a FROM duplicates\n\tUNION\n\tSELECT a FROM cte\n)\nSELECT a FROM cte;\n a \n---\n 1\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "8f4ee962691ed36302be3333c65422ed9e082743",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Tests for common table expressions (WITH query, ... SELECT ...)\n--\n\n-- Basic WITH\nWITH q1(x,y) AS (SELECT 1,2)\nSELECT * FROM q1, q1 AS q2;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- Multiple uses are evaluated only once\nSELECT count(*) FROM (\n  WITH q1(x) AS (SELECT random() FROM generate_series(1, 5))\n    SELECT * FROM q1\n  UNION\n    SELECT * FROM q1\n) ss;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- WITH RECURSIVE\n\n-- sum of 1..100\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nWITH RECURSIVE t(n) AS (\n    SELECT (VALUES(1))\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 5\n)\nSELECT * FROM t;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- UNION DISTINCT requires hashable type\nWITH RECURSIVE t(n) AS (\n    VALUES ('01'::varbit)\nUNION\n    SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit\n)\nSELECT n FROM t;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- recursive view\nCREATE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 5;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nSELECT * FROM nums;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nCREATE OR REPLACE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 6;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nSELECT * FROM nums;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- This is an infinite loop with UNION ALL, but not with UNION\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT 10-n FROM t)\nSELECT * FROM t;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- This'd be an infinite loop, but outside query reads only as much as needed\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- UNION case should have same property\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- Test behavior with an unknown-type literal in the WITH\nWITH q AS (SELECT 'foo' AS x)\nSELECT x, pg_typeof(x) FROM q;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nWITH RECURSIVE t(n) AS (\n    SELECT 'foo'\nUNION ALL\n    SELECT n || ' bar' FROM t WHERE length(n) < 20\n)\nSELECT n, pg_typeof(n) FROM t;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- In a perfect world, this would work and resolve the literal as int ...\n-- but for now, we have to be content with resolving to text too soon.\nWITH RECURSIVE t(n) AS (\n    SELECT '7'\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 10\n)\nSELECT n, pg_typeof(n) FROM t;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- Deeply nested WITH caused a list-munging problem in v13\n-- Detection of cross-references and self-references\nWITH RECURSIVE w1(c1) AS\n (WITH w2(c2) AS\n  (WITH w3(c3) AS\n   (WITH w4(c4) AS\n    (WITH w5(c5) AS\n     (WITH RECURSIVE w6(c6) AS\n      (WITH w6(c6) AS\n       (WITH w8(c8) AS\n        (SELECT 1)\n        SELECT * FROM w8)\n       SELECT * FROM w6)\n      SELECT * FROM w6)\n     SELECT * FROM w5)\n    SELECT * FROM w4)\n   SELECT * FROM w3)\n  SELECT * FROM w2)\nSELECT * FROM w1;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "-- Detection of invalid self-references\nWITH RECURSIVE outermost(x) AS (\n SELECT 1\n UNION (WITH innermost1 AS (\n  SELECT 2\n  UNION (WITH innermost2 AS (\n   SELECT 3\n   UNION (WITH innermost3 AS (\n    SELECT 4\n    UNION (WITH innermost4 AS (\n     SELECT 5\n     UNION (WITH innermost5 AS (\n      SELECT 6\n      UNION (WITH innermost6 AS\n       (SELECT 7)\n       SELECT * FROM innermost6))\n      SELECT * FROM innermost5))\n     SELECT * FROM innermost4))\n    SELECT * FROM innermost3))\n   SELECT * FROM innermost2))\n  SELECT * FROM outermost\n  UNION SELECT * FROM innermost1)\n )\n SELECT * FROM outermost ORDER BY 1;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n--\n-- Some examples with a tree\n--\n-- department structure represented here is as follows:\n--\n-- ROOT-+->A-+->B-+->C\n--      |         |\n--      |         +->D-+->F\n--      +->E-+->G\n\nCREATE TEMP TABLE department (\n\tid INTEGER PRIMARY KEY,  -- department ID\n\tparent_department INTEGER REFERENCES department, -- upper department ID\n\tname TEXT -- department name\n);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nINSERT INTO department VALUES (0, NULL, 'ROOT');\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "INSERT INTO department VALUES (1, 0, 'A');\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "INSERT INTO department VALUES (2, 1, 'B');\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "INSERT INTO department VALUES (3, 2, 'C');\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "INSERT INTO department VALUES (4, 2, 'D');\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "INSERT INTO department VALUES (5, 0, 'E');\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "INSERT INTO department VALUES (6, 4, 'F');\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "INSERT INTO department VALUES (7, 5, 'G');\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n\n-- extract all departments under 'A'. Result should be A, B, C, D and F\nWITH RECURSIVE subdepartment AS\n(\n\t-- non recursive term\n\tSELECT name as root_name, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.root_name, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- extract all departments under 'A' with \"level\" number\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\n-- extract all departments under 'A' with \"level\" number.\n-- Only shows level 2 or more\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment WHERE level >= 2 ORDER BY name;\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- \"RECURSIVE\" is ignored if the query has no self-reference\nWITH RECURSIVE subdepartment AS\n(\n\t-- note lack of recursive UNION structure\n\tSELECT * FROM department WHERE name = 'A'\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- exercise the deduplication code of a UNION with mixed input slot types\nWITH RECURSIVE subdepartment AS\n(\n\t-- select all columns to prevent projection\n\tSELECT id, parent_department, name FROM department WHERE name = 'A'\n\n\tUNION\n\n\t-- joins do projection\n\tSELECT d.id, d.parent_department, d.name FROM department AS d\n\tINNER JOIN subdepartment AS sd ON d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- inside subqueries\nSELECT count(*) FROM (\n    WITH RECURSIVE t(n) AS (\n        SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 500\n    )\n    SELECT * FROM t) AS t WHERE n < (\n        SELECT count(*) FROM (\n            WITH RECURSIVE t(n) AS (\n                   SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100\n                )\n            SELECT * FROM t WHERE n < 50000\n         ) AS t WHERE n < 100);\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- use same CTE twice at different subquery levels\nWITH q1(x,y) AS (\n    SELECT hundred, sum(ten) FROM tenk1 GROUP BY hundred\n  )\nSELECT count(*) FROM q1 WHERE y > (SELECT sum(y)/100 FROM q1 qsub);\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- via a VIEW\nCREATE TEMPORARY VIEW vsubdepartment AS\n\tWITH RECURSIVE subdepartment AS\n\t(\n\t\t -- non recursive term\n\t\tSELECT * FROM department WHERE name = 'A'\n\t\tUNION ALL\n\t\t-- recursive term\n\t\tSELECT d.* FROM department AS d, subdepartment AS sd\n\t\t\tWHERE d.parent_department = sd.id\n\t)\n\tSELECT * FROM subdepartment;\n",
+   "offset": 251
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nSELECT * FROM vsubdepartment ORDER BY name;\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- Check reverse listing\nSELECT pg_get_viewdef('vsubdepartment'::regclass);\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "SELECT pg_get_viewdef('vsubdepartment'::regclass, true);\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- Another reverse-listing example\nCREATE VIEW sums_1_100 AS\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n\\d+ sums_1_100\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- corner case in which sub-WITH gets initialized first\nwith recursive q as (\n      select * from department\n    union all\n      (with x as (select * from q)\n       select * from x)\n    )\nselect * from q limit 24;\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nwith recursive q as (\n      select * from department\n    union all\n      (with recursive x as (\n           select * from department\n         union all\n           (select * from q union all select * from x)\n        )\n       select * from x)\n    )\nselect * from q limit 32;\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- recursive term has sub-UNION\nWITH RECURSIVE t(i,j) AS (\n\tVALUES (1,2)\n\tUNION ALL\n\tSELECT t2.i, t.j+1 FROM\n\t\t(SELECT 2 AS i UNION ALL SELECT 3 AS i) AS t2\n\t\tJOIN t ON (t2.i = t.i+1))\n\n\tSELECT * FROM t;\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n--\n-- different tree example\n--\nCREATE TEMPORARY TABLE tree(\n    id INTEGER PRIMARY KEY,\n    parent_id INTEGER REFERENCES tree(id)\n);\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nINSERT INTO tree\nVALUES (1, NULL), (2, 1), (3,1), (4,2), (5,2), (6,2), (7,3), (8,3),\n       (9,4), (10,4), (11,7), (12,7), (13,7), (14, 9), (15,11), (16,11);\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n--\n-- get all paths from \"second level\" nodes to leaf nodes\n--\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.*, t2.* FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tORDER BY t1.id, t2.id;\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- just count 'em\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, count(t2.*) FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tGROUP BY t1.id\n\tORDER BY t1.id;\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- this variant tickled a whole-row-variable bug in 8.4devel\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, t2.path, t2 FROM t AS t1 JOIN t AS t2 ON\n(t1.id=t2.id);\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nCREATE TEMP TABLE duplicates (a INT NOT NULL);\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "INSERT INTO duplicates VALUES(1), (1);\n",
+   "offset": 365
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- Try out a recursive UNION case where the non-recursive part's table slot\n-- uses TTSOpsBufferHeapTuple and contains duplicate rows.\nWITH RECURSIVE cte (a) as (\n\tSELECT a FROM duplicates\n\tUNION\n\tSELECT a FROM cte\n)\nSELECT a FROM cte;\n",
+   "offset": 366
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/with.out\", \"first_judged_line\": 363, \"judged_steps\": [47, 48, 49], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 374], \"test_file\": \"src/test/regress/sql/with.sql\", \"unechoed_steps\": []}"
+}

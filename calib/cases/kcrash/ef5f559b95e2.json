@@ -1,0 +1,1934 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kcrash-ef5f559b95e2",
+ "source": {
+  "kind": "git",
+  "commit": "ef5f559b95e2883c32d20d309d316f0572fd84b5",
+  "date": "2025-12-13T16:18:29-05:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "crash: Fix jsonb_object_agg crash after eliminating null-valued pairs.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "\nCREATE TABLE testjsonb (\n       j jsonb\n);\n",
+   "\n\\set filename :abs_srcdir '/data/jsonb.data'\n",
+   "COPY testjsonb FROM :'filename';\n",
+   "\n-- Strings.\nSELECT '\"\"'::jsonb;\t\t\t\t-- OK.\n",
+   "SELECT $$''$$::jsonb;\t\t\t-- ERROR, single quotes are not allowed\n",
+   "SELECT '\"abc\"'::jsonb;\t\t\t-- OK\n",
+   "SELECT '\"abc'::jsonb;\t\t\t-- ERROR, quotes not closed\n",
+   "SELECT '\"abc\ndef\"'::jsonb;\t\t\t\t\t-- ERROR, unescaped newline in string constant\n",
+   "SELECT '\"\\n\\\"\\\\\"'::jsonb;\t\t-- OK, legal escapes\n",
+   "SELECT '\"\\v\"'::jsonb;\t\t\t-- ERROR, not a valid JSON escape\n",
+   "-- see json_encoding test for input with unicode escapes\n\n-- Numbers.\nSELECT '1'::jsonb;\t\t\t\t-- OK\n",
+   "SELECT '0'::jsonb;\t\t\t\t-- OK\n",
+   "SELECT '01'::jsonb;\t\t\t\t-- ERROR, not valid according to JSON spec\n",
+   "SELECT '0.1'::jsonb;\t\t\t\t-- OK\n",
+   "SELECT '9223372036854775808'::jsonb;\t-- OK, even though it's too large for int8\n",
+   "SELECT '1e100'::jsonb;\t\t\t-- OK\n",
+   "SELECT '1.3e100'::jsonb;\t\t\t-- OK\n",
+   "SELECT '1f2'::jsonb;\t\t\t\t-- ERROR\n",
+   "SELECT '0.x1'::jsonb;\t\t\t-- ERROR\n",
+   "SELECT '1.3ex100'::jsonb;\t\t-- ERROR\n",
+   "\n-- Arrays.\nSELECT '[]'::jsonb;\t\t\t\t-- OK\n",
+   "SELECT '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]'::jsonb;  -- OK\n",
+   "SELECT '[1,2]'::jsonb;\t\t\t-- OK\n",
+   "SELECT '[1,2,]'::jsonb;\t\t\t-- ERROR, trailing comma\n",
+   "SELECT '[1,2'::jsonb;\t\t\t-- ERROR, no closing bracket\n",
+   "SELECT '[1,[2]'::jsonb;\t\t\t-- ERROR, no closing bracket\n",
+   "\n-- Objects.\nSELECT '{}'::jsonb;\t\t\t\t-- OK\n",
+   "SELECT '{\"abc\"}'::jsonb;\t\t\t-- ERROR, no value\n",
+   "SELECT '{\"abc\":1}'::jsonb;\t\t-- OK\n",
+   "SELECT '{1:\"abc\"}'::jsonb;\t\t-- ERROR, keys must be strings\n",
+   "SELECT '{\"abc\",1}'::jsonb;\t\t-- ERROR, wrong separator\n",
+   "SELECT '{\"abc\"=1}'::jsonb;\t\t-- ERROR, totally wrong separator\n",
+   "SELECT '{\"abc\"::1}'::jsonb;\t\t-- ERROR, another wrong separator\n",
+   "SELECT '{\"abc\":1,\"def\":2,\"ghi\":[3,4],\"hij\":{\"klm\":5,\"nop\":[6]}}'::jsonb; -- OK\n",
+   "SELECT '{\"abc\":1:2}'::jsonb;\t\t-- ERROR, colon in wrong spot\n",
+   "SELECT '{\"abc\":1,3}'::jsonb;\t\t-- ERROR, no value\n",
+   "\n-- Recursion.\nSET max_stack_depth = '100kB';\n",
+   "SELECT repeat('[', 10000)::jsonb;\n",
+   "SELECT repeat('{\"a\":', 10000)::jsonb;\n",
+   "RESET max_stack_depth;\n",
+   "\n-- Miscellaneous stuff.\nSELECT 'true'::jsonb;\t\t\t-- OK\n",
+   "SELECT 'false'::jsonb;\t\t\t-- OK\n",
+   "SELECT 'null'::jsonb;\t\t\t-- OK\n",
+   "SELECT ' true '::jsonb;\t\t\t-- OK, even with extra whitespace\n",
+   "SELECT 'true false'::jsonb;\t\t-- ERROR, too many values\n",
+   "SELECT 'true, false'::jsonb;\t\t-- ERROR, too many values\n",
+   "SELECT 'truf'::jsonb;\t\t\t-- ERROR, not a keyword\n",
+   "SELECT 'trues'::jsonb;\t\t\t-- ERROR, not a keyword\n",
+   "SELECT ''::jsonb;\t\t\t\t-- ERROR, no value\n",
+   "SELECT '    '::jsonb;\t\t\t-- ERROR, no value\n",
+   "\n-- Multi-line JSON input to check ERROR reporting\nSELECT '{\n\t\t\"one\": 1,\n\t\t\"two\":\"two\",\n\t\t\"three\":\n\t\ttrue}'::jsonb; -- OK\n",
+   "SELECT '{\n\t\t\"one\": 1,\n\t\t\"two\":,\"two\",  -- ERROR extraneous comma before field \"two\"\n\t\t\"three\":\n\t\ttrue}'::jsonb;\n",
+   "SELECT '{\n\t\t\"one\": 1,\n\t\t\"two\":\"two\",\n\t\t\"averyveryveryveryveryveryveryveryveryverylongfieldname\":}'::jsonb;\n",
+   "-- ERROR missing value for last field\n\n-- test non-error-throwing input\nselect pg_input_is_valid('{\"a\":true}', 'jsonb');\n",
+   "select pg_input_is_valid('{\"a\":true', 'jsonb');\n",
+   "select * from pg_input_error_info('{\"a\":true', 'jsonb');\n",
+   "select * from pg_input_error_info('{\"a\":1e1000000}', 'jsonb');\n",
+   "\n-- make sure jsonb is passed through json generators without being escaped\nSELECT array_to_json(ARRAY [jsonb '{\"a\":1}', jsonb '{\"b\":[2,3]}']);\n",
+   "\n-- anyarray column\n\nCREATE TEMP TABLE rows AS\nSELECT x, 'txt' || x as y\nFROM generate_series(1,3) AS x;\n",
+   "\nanalyze rows;\n",
+   "\nselect attname, to_jsonb(histogram_bounds) histogram_bounds\nfrom pg_stats\nwhere tablename = 'rows' and\n      schemaname = pg_my_temp_schema()::regnamespace::text\norder by 1;\n",
+   "\n-- to_jsonb, timestamps\n\nselect to_jsonb(timestamp '2014-05-28 12:22:35.614298');\n",
+   "\nBEGIN;\n",
+   "SET LOCAL TIME ZONE 10.5;\n",
+   "select to_jsonb(timestamptz '2014-05-28 12:22:35.614298-04');\n",
+   "SET LOCAL TIME ZONE -8;\n",
+   "select to_jsonb(timestamptz '2014-05-28 12:22:35.614298-04');\n",
+   "COMMIT;\n",
+   "\nselect to_jsonb(date '2014-05-28');\n",
+   "\nselect to_jsonb(date 'Infinity');\n",
+   "select to_jsonb(date '-Infinity');\n",
+   "select to_jsonb(timestamp 'Infinity');\n",
+   "select to_jsonb(timestamp '-Infinity');\n",
+   "select to_jsonb(timestamptz 'Infinity');\n",
+   "select to_jsonb(timestamptz '-Infinity');\n",
+   "\n--jsonb_agg\n\nSELECT jsonb_agg(q)\n  FROM ( SELECT $$a$$ || x AS b, y AS c,\n               ARRAY[ROW(x.*,ARRAY[1,2,3]),\n               ROW(y.*,ARRAY[4,5,6])] AS z\n         FROM generate_series(1,2) x,\n              generate_series(4,5) y) q;\n",
+   "\nSELECT jsonb_agg(q ORDER BY x, y)\n  FROM rows q;\n",
+   "\nUPDATE rows SET x = NULL WHERE x = 1;\n",
+   "\nSELECT jsonb_agg(q ORDER BY x NULLS FIRST, y)\n  FROM rows q;\n",
+   "\n-- jsonb extraction functions\nCREATE TEMP TABLE test_jsonb (\n       json_type text,\n       test_json jsonb\n);\n",
+   "\nINSERT INTO test_jsonb VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');\n",
+   "\nSELECT test_json -> 'x' FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "SELECT test_json -> 'x' FROM test_jsonb WHERE json_type = 'array';\n",
+   "SELECT test_json -> 'x' FROM test_jsonb WHERE json_type = 'object';\n",
+   "SELECT test_json -> 'field2' FROM test_jsonb WHERE json_type = 'object';\n",
+   "\nSELECT test_json ->> 'field2' FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "SELECT test_json ->> 'field2' FROM test_jsonb WHERE json_type = 'array';\n",
+   "SELECT test_json ->> 'field2' FROM test_jsonb WHERE json_type = 'object';\n",
+   "\nSELECT test_json -> 2 FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "SELECT test_json -> 2 FROM test_jsonb WHERE json_type = 'array';\n",
+   "SELECT test_json -> 9 FROM test_jsonb WHERE json_type = 'array';\n",
+   "SELECT test_json -> 2 FROM test_jsonb WHERE json_type = 'object';\n",
+   "\nSELECT test_json ->> 6 FROM test_jsonb WHERE json_type = 'array';\n",
+   "SELECT test_json ->> 7 FROM test_jsonb WHERE json_type = 'array';\n",
+   "\nSELECT test_json ->> 'field4' FROM test_jsonb WHERE json_type = 'object';\n",
+   "SELECT test_json ->> 'field5' FROM test_jsonb WHERE json_type = 'object';\n",
+   "SELECT test_json ->> 'field6' FROM test_jsonb WHERE json_type = 'object';\n",
+   "\nSELECT test_json ->> 2 FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "SELECT test_json ->> 2 FROM test_jsonb WHERE json_type = 'array';\n",
+   "SELECT test_json ->> 2 FROM test_jsonb WHERE json_type = 'object';\n",
+   "\nSELECT jsonb_object_keys(test_json) FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "SELECT jsonb_object_keys(test_json) FROM test_jsonb WHERE json_type = 'array';\n",
+   "SELECT jsonb_object_keys(test_json) FROM test_jsonb WHERE json_type = 'object';\n",
+   "\n-- nulls\nSELECT (test_json->'field3') IS NULL AS expect_false FROM test_jsonb WHERE json_type = 'object';\n",
+   "SELECT (test_json->>'field3') IS NULL AS expect_true FROM test_jsonb WHERE json_type = 'object';\n",
+   "SELECT (test_json->3) IS NULL AS expect_false FROM test_jsonb WHERE json_type = 'array';\n",
+   "SELECT (test_json->>3) IS NULL AS expect_true FROM test_jsonb WHERE json_type = 'array';\n",
+   "\n-- corner cases\nselect '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> null::text;\n",
+   "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> null::int;\n",
+   "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> 1;\n",
+   "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> 'z';\n",
+   "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> '';\n",
+   "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb -> 1;\n",
+   "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb -> 3;\n",
+   "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb -> 'z';\n",
+   "select '{\"a\": \"c\", \"b\": null}'::jsonb -> 'b';\n",
+   "select '\"foo\"'::jsonb -> 1;\n",
+   "select '\"foo\"'::jsonb -> 'z';\n",
+   "select '[]'::jsonb -> -2147483648;\n",
+   "\nselect '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> null::text;\n",
+   "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> null::int;\n",
+   "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> 1;\n",
+   "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> 'z';\n",
+   "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> '';\n",
+   "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb ->> 1;\n",
+   "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb ->> 3;\n",
+   "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb ->> 'z';\n",
+   "select '{\"a\": \"c\", \"b\": null}'::jsonb ->> 'b';\n",
+   "select '\"foo\"'::jsonb ->> 1;\n",
+   "select '\"foo\"'::jsonb ->> 'z';\n",
+   "select '[]'::jsonb ->> -2147483648;\n",
+   "\n-- equality and inequality\nSELECT '{\"x\":\"y\"}'::jsonb = '{\"x\":\"y\"}'::jsonb;\n",
+   "SELECT '{\"x\":\"y\"}'::jsonb = '{\"x\":\"z\"}'::jsonb;\n",
+   "\nSELECT '{\"x\":\"y\"}'::jsonb <> '{\"x\":\"y\"}'::jsonb;\n",
+   "SELECT '{\"x\":\"y\"}'::jsonb <> '{\"x\":\"z\"}'::jsonb;\n",
+   "\n-- containment\nSELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\"}');\n",
+   "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\", \"c\":null}');\n",
+   "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\", \"g\":null}');\n",
+   "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"g\":null}');\n",
+   "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"c\"}');\n",
+   "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\"}');\n",
+   "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\", \"c\":\"q\"}');\n",
+   "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\"}';\n",
+   "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\", \"c\":null}';\n",
+   "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\", \"g\":null}';\n",
+   "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"g\":null}';\n",
+   "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"c\"}';\n",
+   "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\"}';\n",
+   "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\", \"c\":\"q\"}';\n",
+   "\nSELECT '[1,2]'::jsonb @> '[1,2,2]'::jsonb;\n",
+   "SELECT '[1,1,2]'::jsonb @> '[1,2,2]'::jsonb;\n",
+   "SELECT '[[1,2]]'::jsonb @> '[[1,2,2]]'::jsonb;\n",
+   "SELECT '[1,2,2]'::jsonb <@ '[1,2]'::jsonb;\n",
+   "SELECT '[1,2,2]'::jsonb <@ '[1,1,2]'::jsonb;\n",
+   "SELECT '[[1,2,2]]'::jsonb <@ '[[1,2]]'::jsonb;\n",
+   "\nSELECT jsonb_contained('{\"a\":\"b\"}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "SELECT jsonb_contained('{\"a\":\"b\", \"c\":null}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "SELECT jsonb_contained('{\"a\":\"b\", \"g\":null}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "SELECT jsonb_contained('{\"g\":null}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "SELECT jsonb_contained('{\"a\":\"c\"}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "SELECT jsonb_contained('{\"a\":\"b\"}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "SELECT jsonb_contained('{\"a\":\"b\", \"c\":\"q\"}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "SELECT '{\"a\":\"b\"}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "SELECT '{\"a\":\"b\", \"c\":null}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "SELECT '{\"a\":\"b\", \"g\":null}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "SELECT '{\"g\":null}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "SELECT '{\"a\":\"c\"}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "SELECT '{\"a\":\"b\"}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "SELECT '{\"a\":\"b\", \"c\":\"q\"}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "-- Raw scalar may contain another raw scalar, array may contain a raw scalar\nSELECT '[5]'::jsonb @> '[5]';\n",
+   "SELECT '5'::jsonb @> '5';\n",
+   "SELECT '[5]'::jsonb @> '5';\n",
+   "-- But a raw scalar cannot contain an array\nSELECT '5'::jsonb @> '[5]';\n",
+   "-- In general, one thing should always contain itself. Test array containment:\nSELECT '[\"9\", [\"7\", \"3\"], 1]'::jsonb @> '[\"9\", [\"7\", \"3\"], 1]'::jsonb;\n",
+   "SELECT '[\"9\", [\"7\", \"3\"], [\"1\"]]'::jsonb @> '[\"9\", [\"7\", \"3\"], [\"1\"]]'::jsonb;\n",
+   "-- array containment string matching confusion bug\nSELECT '{ \"name\": \"Bob\", \"tags\": [ \"enim\", \"qui\"]}'::jsonb @> '{\"tags\":[\"qu\"]}';\n",
+   "\n-- array length\nSELECT jsonb_array_length('[1,2,3,{\"f1\":1,\"f2\":[5,6]},4]');\n",
+   "SELECT jsonb_array_length('[]');\n",
+   "SELECT jsonb_array_length('{\"f1\":1,\"f2\":[5,6]}');\n",
+   "SELECT jsonb_array_length('4');\n",
+   "\n-- each\nSELECT jsonb_each('{\"f1\":[1,2,3],\"f2\":{\"f3\":1},\"f4\":null}');\n",
+   "SELECT jsonb_each('{\"a\":{\"b\":\"c\",\"c\":\"b\",\"1\":\"first\"},\"b\":[1,2],\"c\":\"cc\",\"1\":\"first\",\"n\":null}'::jsonb) AS q;\n",
+   "SELECT * FROM jsonb_each('{\"f1\":[1,2,3],\"f2\":{\"f3\":1},\"f4\":null,\"f5\":99,\"f6\":\"stringy\"}') q;\n",
+   "SELECT * FROM jsonb_each('{\"a\":{\"b\":\"c\",\"c\":\"b\",\"1\":\"first\"},\"b\":[1,2],\"c\":\"cc\",\"1\":\"first\",\"n\":null}'::jsonb) AS q;\n",
+   "\nSELECT jsonb_each_text('{\"f1\":[1,2,3],\"f2\":{\"f3\":1},\"f4\":null,\"f5\":\"null\"}');\n",
+   "SELECT jsonb_each_text('{\"a\":{\"b\":\"c\",\"c\":\"b\",\"1\":\"first\"},\"b\":[1,2],\"c\":\"cc\",\"1\":\"first\",\"n\":null}'::jsonb) AS q;\n",
+   "SELECT * FROM jsonb_each_text('{\"f1\":[1,2,3],\"f2\":{\"f3\":1},\"f4\":null,\"f5\":99,\"f6\":\"stringy\"}') q;\n",
+   "SELECT * FROM jsonb_each_text('{\"a\":{\"b\":\"c\",\"c\":\"b\",\"1\":\"first\"},\"b\":[1,2],\"c\":\"cc\",\"1\":\"first\",\"n\":null}'::jsonb) AS q;\n",
+   "\n-- exists\nSELECT jsonb_exists('{\"a\":null, \"b\":\"qq\"}', 'a');\n",
+   "SELECT jsonb_exists('{\"a\":null, \"b\":\"qq\"}', 'b');\n",
+   "SELECT jsonb_exists('{\"a\":null, \"b\":\"qq\"}', 'c');\n",
+   "SELECT jsonb_exists('{\"a\":\"null\", \"b\":\"qq\"}', 'a');\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ? 'a';\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ? 'b';\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ? 'c';\n",
+   "SELECT jsonb '{\"a\":\"null\", \"b\":\"qq\"}' ? 'a';\n",
+   "-- array exists - array elements should behave as keys\nSELECT count(*) from testjsonb  WHERE j->'array' ? 'bar';\n",
+   "-- type sensitive array exists - should return no rows (since \"exists\" only\n-- matches strings that are either object keys or array elements)\nSELECT count(*) from testjsonb  WHERE j->'array' ? '5'::text;\n",
+   "-- However, a raw scalar is *contained* within the array\nSELECT count(*) from testjsonb  WHERE j->'array' @> '5'::jsonb;\n",
+   "\nSELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', ARRAY['a','b']);\n",
+   "SELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', ARRAY['b','a']);\n",
+   "SELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', ARRAY['c','a']);\n",
+   "SELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', ARRAY['c','d']);\n",
+   "SELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', '{}'::text[]);\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| ARRAY['a','b'];\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| ARRAY['b','a'];\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| ARRAY['c','a'];\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| ARRAY['c','d'];\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| '{}'::text[];\n",
+   "\nSELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', ARRAY['a','b']);\n",
+   "SELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', ARRAY['b','a']);\n",
+   "SELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', ARRAY['c','a']);\n",
+   "SELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', ARRAY['c','d']);\n",
+   "SELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', '{}'::text[]);\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['a','b'];\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['b','a'];\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['c','a'];\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['c','d'];\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['a','a', 'b', 'b', 'b'];\n",
+   "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& '{}'::text[];\n",
+   "\n-- typeof\nSELECT jsonb_typeof('{}') AS object;\n",
+   "SELECT jsonb_typeof('{\"c\":3,\"p\":\"o\"}') AS object;\n",
+   "SELECT jsonb_typeof('[]') AS array;\n",
+   "SELECT jsonb_typeof('[\"a\", 1]') AS array;\n",
+   "SELECT jsonb_typeof('null') AS \"null\";\n",
+   "SELECT jsonb_typeof('1') AS number;\n",
+   "SELECT jsonb_typeof('-1') AS number;\n",
+   "SELECT jsonb_typeof('1.0') AS number;\n",
+   "SELECT jsonb_typeof('1e2') AS number;\n",
+   "SELECT jsonb_typeof('-1.0') AS number;\n",
+   "SELECT jsonb_typeof('true') AS boolean;\n",
+   "SELECT jsonb_typeof('false') AS boolean;\n",
+   "SELECT jsonb_typeof('\"hello\"') AS string;\n",
+   "SELECT jsonb_typeof('\"true\"') AS string;\n",
+   "SELECT jsonb_typeof('\"1.0\"') AS string;\n",
+   "\n-- jsonb_build_array, jsonb_build_object, jsonb_object_agg\n\nSELECT jsonb_build_array('a',1,'b',1.2,'c',true,'d',null,'e',json '{\"x\": 3, \"y\": [1,2,3]}');\n",
+   "SELECT jsonb_build_array('a', NULL); -- ok\n",
+   "SELECT jsonb_build_array(VARIADIC NULL::text[]); -- ok\n",
+   "SELECT jsonb_build_array(VARIADIC '{}'::text[]); -- ok\n",
+   "SELECT jsonb_build_array(VARIADIC '{a,b,c}'::text[]); -- ok\n",
+   "SELECT jsonb_build_array(VARIADIC ARRAY['a', NULL]::text[]); -- ok\n",
+   "SELECT jsonb_build_array(VARIADIC '{1,2,3,4}'::text[]); -- ok\n",
+   "SELECT jsonb_build_array(VARIADIC '{1,2,3,4}'::int[]); -- ok\n",
+   "SELECT jsonb_build_array(VARIADIC '{{1,4},{2,5},{3,6}}'::int[][]); -- ok\n",
+   "\nSELECT jsonb_build_object('a',1,'b',1.2,'c',true,'d',null,'e',json '{\"x\": 3, \"y\": [1,2,3]}');\n",
+   "\nSELECT jsonb_build_object(\n       'a', jsonb_build_object('b',false,'c',99),\n       'd', jsonb_build_object('e',array[9,8,7]::int[],\n           'f', (select row_to_json(r) from ( select relkind, oid::regclass as name from pg_class where relname = 'pg_class') r)));\n",
+   "SELECT jsonb_build_object('{a,b,c}'::text[]); -- error\n",
+   "SELECT jsonb_build_object('{a,b,c}'::text[], '{d,e,f}'::text[]); -- error, key cannot be array\n",
+   "SELECT jsonb_build_object('a', 'b', 'c'); -- error\n",
+   "SELECT jsonb_build_object(NULL, 'a'); -- error, key cannot be NULL\n",
+   "SELECT jsonb_build_object('a', NULL); -- ok\n",
+   "SELECT jsonb_build_object(VARIADIC NULL::text[]); -- ok\n",
+   "SELECT jsonb_build_object(VARIADIC '{}'::text[]); -- ok\n",
+   "SELECT jsonb_build_object(VARIADIC '{a,b,c}'::text[]); -- error\n",
+   "SELECT jsonb_build_object(VARIADIC ARRAY['a', NULL]::text[]); -- ok\n",
+   "SELECT jsonb_build_object(VARIADIC ARRAY[NULL, 'a']::text[]); -- error, key cannot be NULL\n",
+   "SELECT jsonb_build_object(VARIADIC '{1,2,3,4}'::text[]); -- ok\n",
+   "SELECT jsonb_build_object(VARIADIC '{1,2,3,4}'::int[]); -- ok\n",
+   "SELECT jsonb_build_object(VARIADIC '{{1,4},{2,5},{3,6}}'::int[][]); -- ok\n",
+   "\n-- empty objects/arrays\nSELECT jsonb_build_array();\n",
+   "\nSELECT jsonb_build_object();\n",
+   "\n-- make sure keys are quoted\nSELECT jsonb_build_object(1,2);\n",
+   "\n-- keys must be scalar and not null\nSELECT jsonb_build_object(null,2);\n",
+   "\nSELECT jsonb_build_object(r,2) FROM (SELECT 1 AS a, 2 AS b) r;\n",
+   "\nSELECT jsonb_build_object(json '{\"a\":1,\"b\":2}', 3);\n",
+   "\nSELECT jsonb_build_object('{1,2,3}'::int[], 3);\n",
+   "\n-- handling of NULL values\nSELECT jsonb_object_agg(1, NULL::jsonb);\n",
+   "SELECT jsonb_object_agg(NULL, '{\"a\":1}');\n",
+   "\nSELECT jsonb_object_agg_unique(i, null) OVER (ORDER BY i)\n  FROM generate_series(1, 10) g(i);\n",
+   "\nSELECT jsonb_object_agg_unique_strict(i, null) OVER (ORDER BY i)\n  FROM generate_series(1, 10) g(i);\n"
+  ]
+ },
+ "oracle": {
+  "kind": "crash"
+ },
+ "claimed": {
+  "fixed_by": "ef5f559b95e2883c32d20d309d316f0572fd84b5",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE TABLE testjsonb (\n       j jsonb\n);\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n\\set filename :abs_srcdir '/data/jsonb.data'\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "COPY testjsonb FROM :'filename';\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- Strings.\nSELECT '\"\"'::jsonb;\t\t\t\t-- OK.\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT $$''$$::jsonb;\t\t\t-- ERROR, single quotes are not allowed\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "SELECT '\"abc\"'::jsonb;\t\t\t-- OK\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SELECT '\"abc'::jsonb;\t\t\t-- ERROR, quotes not closed\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "SELECT '\"abc\ndef\"'::jsonb;\t\t\t\t\t-- ERROR, unescaped newline in string constant\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SELECT '\"\\n\\\"\\\\\"'::jsonb;\t\t-- OK, legal escapes\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT '\"\\v\"'::jsonb;\t\t\t-- ERROR, not a valid JSON escape\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "-- see json_encoding test for input with unicode escapes\n\n-- Numbers.\nSELECT '1'::jsonb;\t\t\t\t-- OK\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT '0'::jsonb;\t\t\t\t-- OK\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT '01'::jsonb;\t\t\t\t-- ERROR, not valid according to JSON spec\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT '0.1'::jsonb;\t\t\t\t-- OK\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT '9223372036854775808'::jsonb;\t-- OK, even though it's too large for int8\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT '1e100'::jsonb;\t\t\t-- OK\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT '1.3e100'::jsonb;\t\t\t-- OK\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT '1f2'::jsonb;\t\t\t\t-- ERROR\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT '0.x1'::jsonb;\t\t\t-- ERROR\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT '1.3ex100'::jsonb;\t\t-- ERROR\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n-- Arrays.\nSELECT '[]'::jsonb;\t\t\t\t-- OK\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]'::jsonb;  -- OK\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "SELECT '[1,2]'::jsonb;\t\t\t-- OK\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT '[1,2,]'::jsonb;\t\t\t-- ERROR, trailing comma\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT '[1,2'::jsonb;\t\t\t-- ERROR, no closing bracket\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT '[1,[2]'::jsonb;\t\t\t-- ERROR, no closing bracket\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- Objects.\nSELECT '{}'::jsonb;\t\t\t\t-- OK\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT '{\"abc\"}'::jsonb;\t\t\t-- ERROR, no value\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT '{\"abc\":1}'::jsonb;\t\t-- OK\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT '{1:\"abc\"}'::jsonb;\t\t-- ERROR, keys must be strings\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT '{\"abc\",1}'::jsonb;\t\t-- ERROR, wrong separator\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT '{\"abc\"=1}'::jsonb;\t\t-- ERROR, totally wrong separator\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT '{\"abc\"::1}'::jsonb;\t\t-- ERROR, another wrong separator\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT '{\"abc\":1,\"def\":2,\"ghi\":[3,4],\"hij\":{\"klm\":5,\"nop\":[6]}}'::jsonb; -- OK\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT '{\"abc\":1:2}'::jsonb;\t\t-- ERROR, colon in wrong spot\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "SELECT '{\"abc\":1,3}'::jsonb;\t\t-- ERROR, no value\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- Recursion.\nSET max_stack_depth = '100kB';\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SELECT repeat('[', 10000)::jsonb;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT repeat('{\"a\":', 10000)::jsonb;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "RESET max_stack_depth;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- Miscellaneous stuff.\nSELECT 'true'::jsonb;\t\t\t-- OK\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT 'false'::jsonb;\t\t\t-- OK\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT 'null'::jsonb;\t\t\t-- OK\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT ' true '::jsonb;\t\t\t-- OK, even with extra whitespace\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT 'true false'::jsonb;\t\t-- ERROR, too many values\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SELECT 'true, false'::jsonb;\t\t-- ERROR, too many values\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT 'truf'::jsonb;\t\t\t-- ERROR, not a keyword\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT 'trues'::jsonb;\t\t\t-- ERROR, not a keyword\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT ''::jsonb;\t\t\t\t-- ERROR, no value\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT '    '::jsonb;\t\t\t-- ERROR, no value\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\n-- Multi-line JSON input to check ERROR reporting\nSELECT '{\n\t\t\"one\": 1,\n\t\t\"two\":\"two\",\n\t\t\"three\":\n\t\ttrue}'::jsonb; -- OK\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SELECT '{\n\t\t\"one\": 1,\n\t\t\"two\":,\"two\",  -- ERROR extraneous comma before field \"two\"\n\t\t\"three\":\n\t\ttrue}'::jsonb;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT '{\n\t\t\"one\": 1,\n\t\t\"two\":\"two\",\n\t\t\"averyveryveryveryveryveryveryveryveryverylongfieldname\":}'::jsonb;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "-- ERROR missing value for last field\n\n-- test non-error-throwing input\nselect pg_input_is_valid('{\"a\":true}', 'jsonb');\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "select pg_input_is_valid('{\"a\":true', 'jsonb');\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "select * from pg_input_error_info('{\"a\":true', 'jsonb');\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "select * from pg_input_error_info('{\"a\":1e1000000}', 'jsonb');\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\n-- make sure jsonb is passed through json generators without being escaped\nSELECT array_to_json(ARRAY [jsonb '{\"a\":1}', jsonb '{\"b\":[2,3]}']);\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- anyarray column\n\nCREATE TEMP TABLE rows AS\nSELECT x, 'txt' || x as y\nFROM generate_series(1,3) AS x;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nanalyze rows;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nselect attname, to_jsonb(histogram_bounds) histogram_bounds\nfrom pg_stats\nwhere tablename = 'rows' and\n      schemaname = pg_my_temp_schema()::regnamespace::text\norder by 1;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\n-- to_jsonb, timestamps\n\nselect to_jsonb(timestamp '2014-05-28 12:22:35.614298');\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nBEGIN;\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SET LOCAL TIME ZONE 10.5;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "select to_jsonb(timestamptz '2014-05-28 12:22:35.614298-04');\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SET LOCAL TIME ZONE -8;\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "select to_jsonb(timestamptz '2014-05-28 12:22:35.614298-04');\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "COMMIT;\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nselect to_jsonb(date '2014-05-28');\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nselect to_jsonb(date 'Infinity');\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "select to_jsonb(date '-Infinity');\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "select to_jsonb(timestamp 'Infinity');\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "select to_jsonb(timestamp '-Infinity');\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "select to_jsonb(timestamptz 'Infinity');\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "select to_jsonb(timestamptz '-Infinity');\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\n--jsonb_agg\n\nSELECT jsonb_agg(q)\n  FROM ( SELECT $$a$$ || x AS b, y AS c,\n               ARRAY[ROW(x.*,ARRAY[1,2,3]),\n               ROW(y.*,ARRAY[4,5,6])] AS z\n         FROM generate_series(1,2) x,\n              generate_series(4,5) y) q;\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nSELECT jsonb_agg(q ORDER BY x, y)\n  FROM rows q;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\nUPDATE rows SET x = NULL WHERE x = 1;\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nSELECT jsonb_agg(q ORDER BY x NULLS FIRST, y)\n  FROM rows q;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n-- jsonb extraction functions\nCREATE TEMP TABLE test_jsonb (\n       json_type text,\n       test_json jsonb\n);\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\nINSERT INTO test_jsonb VALUES\n('scalar','\"a scalar\"'),\n('array','[\"zero\", \"one\",\"two\",null,\"four\",\"five\", [1,2,3],{\"f1\":9}]'),\n('object','{\"field1\":\"val1\",\"field2\":\"val2\",\"field3\":null, \"field4\": 4, \"field5\": [1,2,3], \"field6\": {\"f1\":9}}');\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nSELECT test_json -> 'x' FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT test_json -> 'x' FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "SELECT test_json -> 'x' FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "SELECT test_json -> 'field2' FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\nSELECT test_json ->> 'field2' FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "SELECT test_json ->> 'field2' FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "SELECT test_json ->> 'field2' FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\nSELECT test_json -> 2 FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SELECT test_json -> 2 FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "SELECT test_json -> 9 FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "SELECT test_json -> 2 FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "\nSELECT test_json ->> 6 FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "SELECT test_json ->> 7 FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\nSELECT test_json ->> 'field4' FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "SELECT test_json ->> 'field5' FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "SELECT test_json ->> 'field6' FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nSELECT test_json ->> 2 FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "SELECT test_json ->> 2 FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "SELECT test_json ->> 2 FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\nSELECT jsonb_object_keys(test_json) FROM test_jsonb WHERE json_type = 'scalar';\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "SELECT jsonb_object_keys(test_json) FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "SELECT jsonb_object_keys(test_json) FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\n-- nulls\nSELECT (test_json->'field3') IS NULL AS expect_false FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "SELECT (test_json->>'field3') IS NULL AS expect_true FROM test_jsonb WHERE json_type = 'object';\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "SELECT (test_json->3) IS NULL AS expect_false FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "SELECT (test_json->>3) IS NULL AS expect_true FROM test_jsonb WHERE json_type = 'array';\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "\n-- corner cases\nselect '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> null::text;\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> null::int;\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> 1;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> 'z';\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb -> '';\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb -> 1;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb -> 3;\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb -> 'z';\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "select '{\"a\": \"c\", \"b\": null}'::jsonb -> 'b';\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "select '\"foo\"'::jsonb -> 1;\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "select '\"foo\"'::jsonb -> 'z';\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "select '[]'::jsonb -> -2147483648;\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\nselect '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> null::text;\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> null::int;\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> 1;\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> 'z';\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "select '{\"a\": [{\"b\": \"c\"}, {\"b\": \"cc\"}]}'::jsonb ->> '';\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb ->> 1;\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb ->> 3;\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "select '[{\"b\": \"c\"}, {\"b\": \"cc\"}]'::jsonb ->> 'z';\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "select '{\"a\": \"c\", \"b\": null}'::jsonb ->> 'b';\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "select '\"foo\"'::jsonb ->> 1;\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "select '\"foo\"'::jsonb ->> 'z';\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "select '[]'::jsonb ->> -2147483648;\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "\n-- equality and inequality\nSELECT '{\"x\":\"y\"}'::jsonb = '{\"x\":\"y\"}'::jsonb;\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "SELECT '{\"x\":\"y\"}'::jsonb = '{\"x\":\"z\"}'::jsonb;\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\nSELECT '{\"x\":\"y\"}'::jsonb <> '{\"x\":\"y\"}'::jsonb;\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "SELECT '{\"x\":\"y\"}'::jsonb <> '{\"x\":\"z\"}'::jsonb;\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\n-- containment\nSELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\"}');\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\", \"c\":null}');\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\", \"g\":null}');\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"g\":null}');\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"c\"}');\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\"}');\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "SELECT jsonb_contains('{\"a\":\"b\", \"b\":1, \"c\":null}', '{\"a\":\"b\", \"c\":\"q\"}');\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\"}';\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\", \"c\":null}';\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\", \"g\":null}';\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"g\":null}';\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"c\"}';\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\"}';\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "SELECT '{\"a\":\"b\", \"b\":1, \"c\":null}'::jsonb @> '{\"a\":\"b\", \"c\":\"q\"}';\n",
+   "offset": 243
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "\nSELECT '[1,2]'::jsonb @> '[1,2,2]'::jsonb;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "SELECT '[1,1,2]'::jsonb @> '[1,2,2]'::jsonb;\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "SELECT '[[1,2]]'::jsonb @> '[[1,2,2]]'::jsonb;\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "SELECT '[1,2,2]'::jsonb <@ '[1,2]'::jsonb;\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "SELECT '[1,2,2]'::jsonb <@ '[1,1,2]'::jsonb;\n",
+   "offset": 249
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "SELECT '[[1,2,2]]'::jsonb <@ '[[1,2]]'::jsonb;\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "\nSELECT jsonb_contained('{\"a\":\"b\"}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "offset": 251
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "SELECT jsonb_contained('{\"a\":\"b\", \"c\":null}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "SELECT jsonb_contained('{\"a\":\"b\", \"g\":null}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "SELECT jsonb_contained('{\"g\":null}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "SELECT jsonb_contained('{\"a\":\"c\"}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "SELECT jsonb_contained('{\"a\":\"b\"}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "SELECT jsonb_contained('{\"a\":\"b\", \"c\":\"q\"}', '{\"a\":\"b\", \"b\":1, \"c\":null}');\n",
+   "offset": 258
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "SELECT '{\"a\":\"b\"}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "SELECT '{\"a\":\"b\", \"c\":null}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "SELECT '{\"a\":\"b\", \"g\":null}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "SELECT '{\"g\":null}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "offset": 262
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "SELECT '{\"a\":\"c\"}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "SELECT '{\"a\":\"b\"}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "SELECT '{\"a\":\"b\", \"c\":\"q\"}'::jsonb <@ '{\"a\":\"b\", \"b\":1, \"c\":null}';\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "-- Raw scalar may contain another raw scalar, array may contain a raw scalar\nSELECT '[5]'::jsonb @> '[5]';\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "SELECT '5'::jsonb @> '5';\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "SELECT '[5]'::jsonb @> '5';\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "-- But a raw scalar cannot contain an array\nSELECT '5'::jsonb @> '[5]';\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "-- In general, one thing should always contain itself. Test array containment:\nSELECT '[\"9\", [\"7\", \"3\"], 1]'::jsonb @> '[\"9\", [\"7\", \"3\"], 1]'::jsonb;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "SELECT '[\"9\", [\"7\", \"3\"], [\"1\"]]'::jsonb @> '[\"9\", [\"7\", \"3\"], [\"1\"]]'::jsonb;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "-- array containment string matching confusion bug\nSELECT '{ \"name\": \"Bob\", \"tags\": [ \"enim\", \"qui\"]}'::jsonb @> '{\"tags\":[\"qu\"]}';\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "\n-- array length\nSELECT jsonb_array_length('[1,2,3,{\"f1\":1,\"f2\":[5,6]},4]');\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "SELECT jsonb_array_length('[]');\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "SELECT jsonb_array_length('{\"f1\":1,\"f2\":[5,6]}');\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "SELECT jsonb_array_length('4');\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "\n-- each\nSELECT jsonb_each('{\"f1\":[1,2,3],\"f2\":{\"f3\":1},\"f4\":null}');\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "SELECT jsonb_each('{\"a\":{\"b\":\"c\",\"c\":\"b\",\"1\":\"first\"},\"b\":[1,2],\"c\":\"cc\",\"1\":\"first\",\"n\":null}'::jsonb) AS q;\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "SELECT * FROM jsonb_each('{\"f1\":[1,2,3],\"f2\":{\"f3\":1},\"f4\":null,\"f5\":99,\"f6\":\"stringy\"}') q;\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "SELECT * FROM jsonb_each('{\"a\":{\"b\":\"c\",\"c\":\"b\",\"1\":\"first\"},\"b\":[1,2],\"c\":\"cc\",\"1\":\"first\",\"n\":null}'::jsonb) AS q;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "\nSELECT jsonb_each_text('{\"f1\":[1,2,3],\"f2\":{\"f3\":1},\"f4\":null,\"f5\":\"null\"}');\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "SELECT jsonb_each_text('{\"a\":{\"b\":\"c\",\"c\":\"b\",\"1\":\"first\"},\"b\":[1,2],\"c\":\"cc\",\"1\":\"first\",\"n\":null}'::jsonb) AS q;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "SELECT * FROM jsonb_each_text('{\"f1\":[1,2,3],\"f2\":{\"f3\":1},\"f4\":null,\"f5\":99,\"f6\":\"stringy\"}') q;\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "SELECT * FROM jsonb_each_text('{\"a\":{\"b\":\"c\",\"c\":\"b\",\"1\":\"first\"},\"b\":[1,2],\"c\":\"cc\",\"1\":\"first\",\"n\":null}'::jsonb) AS q;\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "\n-- exists\nSELECT jsonb_exists('{\"a\":null, \"b\":\"qq\"}', 'a');\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "SELECT jsonb_exists('{\"a\":null, \"b\":\"qq\"}', 'b');\n",
+   "offset": 297
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "SELECT jsonb_exists('{\"a\":null, \"b\":\"qq\"}', 'c');\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "SELECT jsonb_exists('{\"a\":\"null\", \"b\":\"qq\"}', 'a');\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ? 'a';\n",
+   "offset": 300
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ? 'b';\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ? 'c';\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "SELECT jsonb '{\"a\":\"null\", \"b\":\"qq\"}' ? 'a';\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "-- array exists - array elements should behave as keys\nSELECT count(*) from testjsonb  WHERE j->'array' ? 'bar';\n",
+   "offset": 304
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "-- type sensitive array exists - should return no rows (since \"exists\" only\n-- matches strings that are either object keys or array elements)\nSELECT count(*) from testjsonb  WHERE j->'array' ? '5'::text;\n",
+   "offset": 306
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "-- However, a raw scalar is *contained* within the array\nSELECT count(*) from testjsonb  WHERE j->'array' @> '5'::jsonb;\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "\nSELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', ARRAY['a','b']);\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "SELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', ARRAY['b','a']);\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "SELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', ARRAY['c','a']);\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "SELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', ARRAY['c','d']);\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "SELECT jsonb_exists_any('{\"a\":null, \"b\":\"qq\"}', '{}'::text[]);\n",
+   "offset": 316
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| ARRAY['a','b'];\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| ARRAY['b','a'];\n",
+   "offset": 318
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| ARRAY['c','a'];\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| ARRAY['c','d'];\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?| '{}'::text[];\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "\nSELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', ARRAY['a','b']);\n",
+   "offset": 322
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "SELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', ARRAY['b','a']);\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "SELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', ARRAY['c','a']);\n",
+   "offset": 325
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "SELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', ARRAY['c','d']);\n",
+   "offset": 326
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "SELECT jsonb_exists_all('{\"a\":null, \"b\":\"qq\"}', '{}'::text[]);\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['a','b'];\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['b','a'];\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['c','a'];\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['c','d'];\n",
+   "offset": 331
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& ARRAY['a','a', 'b', 'b', 'b'];\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "SELECT jsonb '{\"a\":null, \"b\":\"qq\"}' ?& '{}'::text[];\n",
+   "offset": 333
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "\n-- typeof\nSELECT jsonb_typeof('{}') AS object;\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "SELECT jsonb_typeof('{\"c\":3,\"p\":\"o\"}') AS object;\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "SELECT jsonb_typeof('[]') AS array;\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "SELECT jsonb_typeof('[\"a\", 1]') AS array;\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "SELECT jsonb_typeof('null') AS \"null\";\n",
+   "offset": 340
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "SELECT jsonb_typeof('1') AS number;\n",
+   "offset": 341
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "SELECT jsonb_typeof('-1') AS number;\n",
+   "offset": 342
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "SELECT jsonb_typeof('1.0') AS number;\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "SELECT jsonb_typeof('1e2') AS number;\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "SELECT jsonb_typeof('-1.0') AS number;\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "SELECT jsonb_typeof('true') AS boolean;\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "SELECT jsonb_typeof('false') AS boolean;\n",
+   "offset": 347
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "SELECT jsonb_typeof('\"hello\"') AS string;\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "SELECT jsonb_typeof('\"true\"') AS string;\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "SELECT jsonb_typeof('\"1.0\"') AS string;\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "\n-- jsonb_build_array, jsonb_build_object, jsonb_object_agg\n\nSELECT jsonb_build_array('a',1,'b',1.2,'c',true,'d',null,'e',json '{\"x\": 3, \"y\": [1,2,3]}');\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "SELECT jsonb_build_array('a', NULL); -- ok\n",
+   "offset": 355
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "SELECT jsonb_build_array(VARIADIC NULL::text[]); -- ok\n",
+   "offset": 356
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "SELECT jsonb_build_array(VARIADIC '{}'::text[]); -- ok\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "SELECT jsonb_build_array(VARIADIC '{a,b,c}'::text[]); -- ok\n",
+   "offset": 358
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "SELECT jsonb_build_array(VARIADIC ARRAY['a', NULL]::text[]); -- ok\n",
+   "offset": 359
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "SELECT jsonb_build_array(VARIADIC '{1,2,3,4}'::text[]); -- ok\n",
+   "offset": 360
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "SELECT jsonb_build_array(VARIADIC '{1,2,3,4}'::int[]); -- ok\n",
+   "offset": 361
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "SELECT jsonb_build_array(VARIADIC '{{1,4},{2,5},{3,6}}'::int[][]); -- ok\n",
+   "offset": 362
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "\nSELECT jsonb_build_object('a',1,'b',1.2,'c',true,'d',null,'e',json '{\"x\": 3, \"y\": [1,2,3]}');\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "\nSELECT jsonb_build_object(\n       'a', jsonb_build_object('b',false,'c',99),\n       'd', jsonb_build_object('e',array[9,8,7]::int[],\n           'f', (select row_to_json(r) from ( select relkind, oid::regclass as name from pg_class where relname = 'pg_class') r)));\n",
+   "offset": 365
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "SELECT jsonb_build_object('{a,b,c}'::text[]); -- error\n",
+   "offset": 370
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "SELECT jsonb_build_object('{a,b,c}'::text[], '{d,e,f}'::text[]); -- error, key cannot be array\n",
+   "offset": 371
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "SELECT jsonb_build_object('a', 'b', 'c'); -- error\n",
+   "offset": 372
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "SELECT jsonb_build_object(NULL, 'a'); -- error, key cannot be NULL\n",
+   "offset": 373
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "SELECT jsonb_build_object('a', NULL); -- ok\n",
+   "offset": 374
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "SELECT jsonb_build_object(VARIADIC NULL::text[]); -- ok\n",
+   "offset": 375
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "SELECT jsonb_build_object(VARIADIC '{}'::text[]); -- ok\n",
+   "offset": 376
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "SELECT jsonb_build_object(VARIADIC '{a,b,c}'::text[]); -- error\n",
+   "offset": 377
+  },
+  {
+   "part": "steps",
+   "index": 255,
+   "span": "SELECT jsonb_build_object(VARIADIC ARRAY['a', NULL]::text[]); -- ok\n",
+   "offset": 378
+  },
+  {
+   "part": "steps",
+   "index": 256,
+   "span": "SELECT jsonb_build_object(VARIADIC ARRAY[NULL, 'a']::text[]); -- error, key cannot be NULL\n",
+   "offset": 379
+  },
+  {
+   "part": "steps",
+   "index": 257,
+   "span": "SELECT jsonb_build_object(VARIADIC '{1,2,3,4}'::text[]); -- ok\n",
+   "offset": 380
+  },
+  {
+   "part": "steps",
+   "index": 258,
+   "span": "SELECT jsonb_build_object(VARIADIC '{1,2,3,4}'::int[]); -- ok\n",
+   "offset": 381
+  },
+  {
+   "part": "steps",
+   "index": 259,
+   "span": "SELECT jsonb_build_object(VARIADIC '{{1,4},{2,5},{3,6}}'::int[][]); -- ok\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 260,
+   "span": "\n-- empty objects/arrays\nSELECT jsonb_build_array();\n",
+   "offset": 383
+  },
+  {
+   "part": "steps",
+   "index": 261,
+   "span": "\nSELECT jsonb_build_object();\n",
+   "offset": 386
+  },
+  {
+   "part": "steps",
+   "index": 262,
+   "span": "\n-- make sure keys are quoted\nSELECT jsonb_build_object(1,2);\n",
+   "offset": 388
+  },
+  {
+   "part": "steps",
+   "index": 263,
+   "span": "\n-- keys must be scalar and not null\nSELECT jsonb_build_object(null,2);\n",
+   "offset": 391
+  },
+  {
+   "part": "steps",
+   "index": 264,
+   "span": "\nSELECT jsonb_build_object(r,2) FROM (SELECT 1 AS a, 2 AS b) r;\n",
+   "offset": 394
+  },
+  {
+   "part": "steps",
+   "index": 265,
+   "span": "\nSELECT jsonb_build_object(json '{\"a\":1,\"b\":2}', 3);\n",
+   "offset": 396
+  },
+  {
+   "part": "steps",
+   "index": 266,
+   "span": "\nSELECT jsonb_build_object('{1,2,3}'::int[], 3);\n",
+   "offset": 398
+  },
+  {
+   "part": "steps",
+   "index": 267,
+   "span": "\n-- handling of NULL values\nSELECT jsonb_object_agg(1, NULL::jsonb);\n",
+   "offset": 400
+  },
+  {
+   "part": "steps",
+   "index": 268,
+   "span": "SELECT jsonb_object_agg(NULL, '{\"a\":1}');\n",
+   "offset": 403
+  },
+  {
+   "part": "steps",
+   "index": 269,
+   "span": "\nSELECT jsonb_object_agg_unique(i, null) OVER (ORDER BY i)\n  FROM generate_series(1, 10) g(i);\n",
+   "offset": 404
+  },
+  {
+   "part": "steps",
+   "index": 270,
+   "span": "\nSELECT jsonb_object_agg_unique_strict(i, null) OVER (ORDER BY i)\n  FROM generate_series(1, 10) g(i);\n",
+   "offset": 407
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/jsonb.out\", \"first_judged_line\": 404, \"judged_steps\": [269, 270], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"psql_variable\", \"set\", \"temp_object\"], \"set\": \"kcrash\", \"steps_lines\": [1, 409], \"test_file\": \"src/test/regress/sql/jsonb.sql\", \"unechoed_steps\": []}"
+}

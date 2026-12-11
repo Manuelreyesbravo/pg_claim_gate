@@ -1,0 +1,469 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-1de468099d27",
+ "source": {
+  "kind": "git",
+  "commit": "1de468099d27f44c1998c9c2251cd2aefcfab524",
+  "date": "2026-06-30T17:21:23-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Disallow set-returning functions within window OVER clauses.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- tsrf - targetlist set returning function tests\n--\n\n-- simple srf\nSELECT generate_series(1, 3);\n",
+   "\n-- parallel iteration\nSELECT generate_series(1, 3), generate_series(3,5);\n",
+   "\n-- parallel iteration, different number of rows\nSELECT generate_series(1, 2), generate_series(1,4);\n",
+   "\n-- srf, with SRF argument\nSELECT generate_series(1, generate_series(1, 3));\n",
+   "\n-- but we've traditionally rejected the same in FROM\nSELECT * FROM generate_series(1, generate_series(1, 3));\n",
+   "\n-- srf, with two SRF arguments\nSELECT generate_series(generate_series(1,3), generate_series(2, 4));\n",
+   "\n-- check proper nesting of SRFs in different expressions\nexplain (verbose, costs off)\nSELECT generate_series(1, generate_series(1, 3)), generate_series(2, 4);\n",
+   "SELECT generate_series(1, generate_series(1, 3)), generate_series(2, 4);\n",
+   "\nCREATE TABLE few(id int, dataa text, datab text);\n",
+   "INSERT INTO few VALUES(1, 'a', 'foo'),(2, 'a', 'bar'),(3, 'b', 'bar');\n",
+   "\n-- SRF with a provably-dummy relation\nexplain (verbose, costs off)\nSELECT unnest(ARRAY[1, 2]) FROM few WHERE false;\n",
+   "SELECT unnest(ARRAY[1, 2]) FROM few WHERE false;\n",
+   "\n-- SRF shouldn't prevent upper query from recognizing lower as dummy\nexplain (verbose, costs off)\nSELECT * FROM few f1,\n  (SELECT unnest(ARRAY[1,2]) FROM few f2 WHERE false OFFSET 0) ss;\n",
+   "SELECT * FROM few f1,\n  (SELECT unnest(ARRAY[1,2]) FROM few f2 WHERE false OFFSET 0) ss;\n",
+   "\n-- SRF output order of sorting is maintained, if SRF is not referenced\nSELECT few.id, generate_series(1,3) g FROM few ORDER BY id DESC;\n",
+   "\n-- but SRFs can be referenced in sort\nSELECT few.id, generate_series(1,3) g FROM few ORDER BY id, g DESC;\n",
+   "SELECT few.id, generate_series(1,3) g FROM few ORDER BY id, generate_series(1,3) DESC;\n",
+   "\n-- it's weird to have ORDER BYs that increase the number of results\nSELECT few.id FROM few ORDER BY id, generate_series(1,3) DESC;\n",
+   "\n-- SRFs are computed after aggregation\nSET enable_hashagg TO 0; -- stable output order\n",
+   "SELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa;\n",
+   "-- unless referenced in GROUP BY clause\nSELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa, unnest('{1,1,3}'::int[]);\n",
+   "SELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa, 5;\n",
+   "RESET enable_hashagg;\n",
+   "\n-- check HAVING works when GROUP BY does [not] reference SRF output\nSELECT dataa, generate_series(1,1), count(*) FROM few GROUP BY 1 HAVING count(*) > 1;\n",
+   "SELECT dataa, generate_series(1,1), count(*) FROM few GROUP BY 1, 2 HAVING count(*) > 1;\n",
+   "\n-- it's weird to have GROUP BYs that increase the number of results\nSELECT few.dataa, count(*) FROM few WHERE dataa = 'a' GROUP BY few.dataa ORDER BY 2;\n",
+   "SELECT few.dataa, count(*) FROM few WHERE dataa = 'a' GROUP BY few.dataa, unnest('{1,1,3}'::int[]) ORDER BY 2;\n",
+   "\n-- SRFs are not allowed if they'd need to be conditionally executed\nSELECT q1, case when q1 > 0 then generate_series(1,3) else 0 end FROM int8_tbl;\n",
+   "SELECT q1, coalesce(generate_series(1,3), 0) FROM int8_tbl;\n",
+   "\n-- SRFs are not allowed in aggregate arguments\nSELECT min(generate_series(1, 3)) FROM few;\n",
+   "\n-- ... unless they're within a sub-select\nSELECT sum((3 = ANY(SELECT generate_series(1,4)))::int);\n",
+   "\nSELECT sum((3 = ANY(SELECT lag(x) over(order by x)\n                    FROM generate_series(1,4) x))::int);\n",
+   "\n-- SRFs are not allowed in window function arguments, either\nSELECT min(generate_series(1, 3)) OVER() FROM few;\n",
+   "\n--- ... nor in window definitions\nSELECT sum(id) OVER (PARTITION BY generate_series(1, 3)) FROM few;\n",
+   "SELECT sum(id) OVER (ORDER BY generate_series(1, 3)) FROM few;\n",
+   "SELECT sum(id) OVER (ROWS BETWEEN UNBOUNDED PRECEDING\n                     AND generate_series(1, 3) FOLLOWING) FROM few;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "tsrf"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- tsrf - targetlist set returning function tests\n--\n-- simple srf\nSELECT generate_series(1, 3);\n generate_series \n-----------------\n               1\n               2\n               3\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- parallel iteration\nSELECT generate_series(1, 3), generate_series(3,5);\n generate_series | generate_series \n-----------------+-----------------\n               1 |               3\n               2 |               4\n               3 |               5\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- parallel iteration, different number of rows\nSELECT generate_series(1, 2), generate_series(1,4);\n generate_series | generate_series \n-----------------+-----------------\n               1 |               1\n               2 |               2\n                 |               3\n                 |               4\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- srf, with SRF argument\nSELECT generate_series(1, generate_series(1, 3));\n generate_series \n-----------------\n               1\n               1\n               2\n               1\n               2\n               3\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- but we've traditionally rejected the same in FROM\nSELECT * FROM generate_series(1, generate_series(1, 3));\nERROR:  set-returning functions must appear at top level of FROM\nLINE 1: SELECT * FROM generate_series(1, generate_series(1, 3));\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- srf, with two SRF arguments\nSELECT generate_series(generate_series(1,3), generate_series(2, 4));\n generate_series \n-----------------\n               1\n               2\n               2\n               3\n               3\n               4\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- check proper nesting of SRFs in different expressions\nexplain (verbose, costs off)\nSELECT generate_series(1, generate_series(1, 3)), generate_series(2, 4);\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n ProjectSet\n   Output: generate_series(1, (generate_series(1, 3))), (generate_series(2, 4))\n   ->  ProjectSet\n         Output: generate_series(1, 3), generate_series(2, 4)\n         ->  Result\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT generate_series(1, generate_series(1, 3)), generate_series(2, 4);\n generate_series | generate_series \n-----------------+-----------------\n               1 |               2\n               1 |               3\n               2 |               3\n               1 |               4\n               2 |               4\n               3 |               4\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE TABLE few(id int, dataa text, datab text);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "INSERT INTO few VALUES(1, 'a', 'foo'),(2, 'a', 'bar'),(3, 'b', 'bar');\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- SRF with a provably-dummy relation\nexplain (verbose, costs off)\nSELECT unnest(ARRAY[1, 2]) FROM few WHERE false;\n              QUERY PLAN              \n--------------------------------------\n ProjectSet\n   Output: unnest('{1,2}'::integer[])\n   ->  Result\n         Replaces: Scan on few\n         One-Time Filter: false\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT unnest(ARRAY[1, 2]) FROM few WHERE false;\n unnest \n--------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- SRF shouldn't prevent upper query from recognizing lower as dummy\nexplain (verbose, costs off)\nSELECT * FROM few f1,\n  (SELECT unnest(ARRAY[1,2]) FROM few f2 WHERE false OFFSET 0) ss;\n                   QUERY PLAN                   \n------------------------------------------------\n Result\n   Output: f1.id, f1.dataa, f1.datab, ss.unnest\n   Replaces: Join on f1, ss\n   One-Time Filter: false\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT * FROM few f1,\n  (SELECT unnest(ARRAY[1,2]) FROM few f2 WHERE false OFFSET 0) ss;\n id | dataa | datab | unnest \n----+-------+-------+--------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- SRF output order of sorting is maintained, if SRF is not referenced\nSELECT few.id, generate_series(1,3) g FROM few ORDER BY id DESC;\n id | g \n----+---\n  3 | 1\n  3 | 2\n  3 | 3\n  2 | 1\n  2 | 2\n  2 | 3\n  1 | 1\n  1 | 2\n  1 | 3\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- but SRFs can be referenced in sort\nSELECT few.id, generate_series(1,3) g FROM few ORDER BY id, g DESC;\n id | g \n----+---\n  1 | 3\n  1 | 2\n  1 | 1\n  2 | 3\n  2 | 2\n  2 | 1\n  3 | 3\n  3 | 2\n  3 | 1\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT few.id, generate_series(1,3) g FROM few ORDER BY id, generate_series(1,3) DESC;\n id | g \n----+---\n  1 | 3\n  1 | 2\n  1 | 1\n  2 | 3\n  2 | 2\n  2 | 1\n  3 | 3\n  3 | 2\n  3 | 1\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- it's weird to have ORDER BYs that increase the number of results\nSELECT few.id FROM few ORDER BY id, generate_series(1,3) DESC;\n id \n----\n  1\n  1\n  1\n  2\n  2\n  2\n  3\n  3\n  3\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- SRFs are computed after aggregation\nSET enable_hashagg TO 0; -- stable output order\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa;\n dataa | count | min | max | unnest \n-------+-------+-----+-----+--------\n a     |     1 |   1 |   1 |      1\n a     |     1 |   1 |   1 |      1\n a     |     1 |   1 |   1 |      3\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- unless referenced in GROUP BY clause\nSELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa, unnest('{1,1,3}'::int[]);\n dataa | count | min | max | unnest \n-------+-------+-----+-----+--------\n a     |     2 |   1 |   1 |      1\n a     |     1 |   1 |   1 |      3\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa, 5;\n dataa | count | min | max | unnest \n-------+-------+-----+-----+--------\n a     |     2 |   1 |   1 |      1\n a     |     1 |   1 |   1 |      3\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "RESET enable_hashagg;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- check HAVING works when GROUP BY does [not] reference SRF output\nSELECT dataa, generate_series(1,1), count(*) FROM few GROUP BY 1 HAVING count(*) > 1;\n dataa | generate_series | count \n-------+-----------------+-------\n a     |               1 |     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT dataa, generate_series(1,1), count(*) FROM few GROUP BY 1, 2 HAVING count(*) > 1;\n dataa | generate_series | count \n-------+-----------------+-------\n a     |               1 |     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- it's weird to have GROUP BYs that increase the number of results\nSELECT few.dataa, count(*) FROM few WHERE dataa = 'a' GROUP BY few.dataa ORDER BY 2;\n dataa | count \n-------+-------\n a     |     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT few.dataa, count(*) FROM few WHERE dataa = 'a' GROUP BY few.dataa, unnest('{1,1,3}'::int[]) ORDER BY 2;\n dataa | count \n-------+-------\n a     |     2\n a     |     4\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- SRFs are not allowed if they'd need to be conditionally executed\nSELECT q1, case when q1 > 0 then generate_series(1,3) else 0 end FROM int8_tbl;\nERROR:  set-returning functions are not allowed in CASE\nLINE 1: SELECT q1, case when q1 > 0 then generate_series(1,3) else 0...\n                                         ^\nHINT:  You might be able to move the set-returning function into a LATERAL FROM item.\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT q1, coalesce(generate_series(1,3), 0) FROM int8_tbl;\nERROR:  set-returning functions are not allowed in COALESCE\nLINE 1: SELECT q1, coalesce(generate_series(1,3), 0) FROM int8_tbl;\n                            ^\nHINT:  You might be able to move the set-returning function into a LATERAL FROM item.\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- SRFs are not allowed in aggregate arguments\nSELECT min(generate_series(1, 3)) FROM few;\nERROR:  aggregate function calls cannot contain set-returning function calls\nLINE 1: SELECT min(generate_series(1, 3)) FROM few;\n                   ^\nHINT:  You might be able to move the set-returning function into a LATERAL FROM item.\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- ... unless they're within a sub-select\nSELECT sum((3 = ANY(SELECT generate_series(1,4)))::int);\n sum \n-----\n   1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT sum((3 = ANY(SELECT lag(x) over(order by x)\n                    FROM generate_series(1,4) x))::int);\n sum \n-----\n   1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- SRFs are not allowed in window function arguments, either\nSELECT min(generate_series(1, 3)) OVER() FROM few;\nERROR:  window function calls cannot contain set-returning function calls\nLINE 1: SELECT min(generate_series(1, 3)) OVER() FROM few;\n                   ^\nHINT:  You might be able to move the set-returning function into a LATERAL FROM item.\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "--- ... nor in window definitions\nSELECT sum(id) OVER (PARTITION BY generate_series(1, 3)) FROM few;\nERROR:  set-returning functions are not allowed in window definitions\nLINE 1: SELECT sum(id) OVER (PARTITION BY generate_series(1, 3)) FRO...\n                                          ^\n",
+    "judged": true
+   },
+   {
+    "step": 34,
+    "expected": "SELECT sum(id) OVER (ORDER BY generate_series(1, 3)) FROM few;\nERROR:  set-returning functions are not allowed in window definitions\nLINE 1: SELECT sum(id) OVER (ORDER BY generate_series(1, 3)) FROM fe...\n                                      ^\n",
+    "judged": true
+   },
+   {
+    "step": 35,
+    "expected": "SELECT sum(id) OVER (ROWS BETWEEN UNBOUNDED PRECEDING\n                     AND generate_series(1, 3) FOLLOWING) FROM few;\nERROR:  set-returning functions are not allowed in window definitions\nLINE 2:                      AND generate_series(1, 3) FOLLOWING) FR...\n                                 ^\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "1de468099d27f44c1998c9c2251cd2aefcfab524",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- tsrf - targetlist set returning function tests\n--\n\n-- simple srf\nSELECT generate_series(1, 3);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- parallel iteration\nSELECT generate_series(1, 3), generate_series(3,5);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- parallel iteration, different number of rows\nSELECT generate_series(1, 2), generate_series(1,4);\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- srf, with SRF argument\nSELECT generate_series(1, generate_series(1, 3));\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- but we've traditionally rejected the same in FROM\nSELECT * FROM generate_series(1, generate_series(1, 3));\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- srf, with two SRF arguments\nSELECT generate_series(generate_series(1,3), generate_series(2, 4));\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- check proper nesting of SRFs in different expressions\nexplain (verbose, costs off)\nSELECT generate_series(1, generate_series(1, 3)), generate_series(2, 4);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SELECT generate_series(1, generate_series(1, 3)), generate_series(2, 4);\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nCREATE TABLE few(id int, dataa text, datab text);\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "INSERT INTO few VALUES(1, 'a', 'foo'),(2, 'a', 'bar'),(3, 'b', 'bar');\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- SRF with a provably-dummy relation\nexplain (verbose, costs off)\nSELECT unnest(ARRAY[1, 2]) FROM few WHERE false;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "SELECT unnest(ARRAY[1, 2]) FROM few WHERE false;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- SRF shouldn't prevent upper query from recognizing lower as dummy\nexplain (verbose, costs off)\nSELECT * FROM few f1,\n  (SELECT unnest(ARRAY[1,2]) FROM few f2 WHERE false OFFSET 0) ss;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT * FROM few f1,\n  (SELECT unnest(ARRAY[1,2]) FROM few f2 WHERE false OFFSET 0) ss;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- SRF output order of sorting is maintained, if SRF is not referenced\nSELECT few.id, generate_series(1,3) g FROM few ORDER BY id DESC;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- but SRFs can be referenced in sort\nSELECT few.id, generate_series(1,3) g FROM few ORDER BY id, g DESC;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT few.id, generate_series(1,3) g FROM few ORDER BY id, generate_series(1,3) DESC;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- it's weird to have ORDER BYs that increase the number of results\nSELECT few.id FROM few ORDER BY id, generate_series(1,3) DESC;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- SRFs are computed after aggregation\nSET enable_hashagg TO 0; -- stable output order\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "-- unless referenced in GROUP BY clause\nSELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa, unnest('{1,1,3}'::int[]);\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT few.dataa, count(*), min(id), max(id), unnest('{1,1,3}'::int[]) FROM few WHERE few.id = 1 GROUP BY few.dataa, 5;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "RESET enable_hashagg;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- check HAVING works when GROUP BY does [not] reference SRF output\nSELECT dataa, generate_series(1,1), count(*) FROM few GROUP BY 1 HAVING count(*) > 1;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT dataa, generate_series(1,1), count(*) FROM few GROUP BY 1, 2 HAVING count(*) > 1;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- it's weird to have GROUP BYs that increase the number of results\nSELECT few.dataa, count(*) FROM few WHERE dataa = 'a' GROUP BY few.dataa ORDER BY 2;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT few.dataa, count(*) FROM few WHERE dataa = 'a' GROUP BY few.dataa, unnest('{1,1,3}'::int[]) ORDER BY 2;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- SRFs are not allowed if they'd need to be conditionally executed\nSELECT q1, case when q1 > 0 then generate_series(1,3) else 0 end FROM int8_tbl;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT q1, coalesce(generate_series(1,3), 0) FROM int8_tbl;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- SRFs are not allowed in aggregate arguments\nSELECT min(generate_series(1, 3)) FROM few;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- ... unless they're within a sub-select\nSELECT sum((3 = ANY(SELECT generate_series(1,4)))::int);\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nSELECT sum((3 = ANY(SELECT lag(x) over(order by x)\n                    FROM generate_series(1,4) x))::int);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- SRFs are not allowed in window function arguments, either\nSELECT min(generate_series(1, 3)) OVER() FROM few;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n--- ... nor in window definitions\nSELECT sum(id) OVER (PARTITION BY generate_series(1, 3)) FROM few;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT sum(id) OVER (ORDER BY generate_series(1, 3)) FROM few;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT sum(id) OVER (ROWS BETWEEN UNBOUNDED PRECEDING\n                     AND generate_series(1, 3) FOLLOWING) FROM few;\n",
+   "offset": 88
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/tsrf.out\", \"first_judged_line\": 84, \"judged_steps\": [33, 34, 35], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 89], \"test_file\": \"src/test/regress/sql/tsrf.sql\", \"unechoed_steps\": []}"
+}

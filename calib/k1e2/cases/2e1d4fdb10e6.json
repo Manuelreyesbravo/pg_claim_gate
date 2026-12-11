@@ -1,0 +1,641 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-2e1d4fdb10e6",
+ "source": {
+  "kind": "git",
+  "commit": "2e1d4fdb10e6636a7ab64f801d880b4d326ab822",
+  "date": "2026-04-23T14:10:03+05:30"
+ },
+ "disclosed_ai": "unknown",
+ "title": "psql: Improve describe footer titles for publications.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- PUBLICATION\n--\nCREATE ROLE regress_publication_user LOGIN SUPERUSER;\n",
+   "CREATE ROLE regress_publication_user2;\n",
+   "CREATE ROLE regress_publication_user_dummy LOGIN NOSUPERUSER;\n",
+   "SET SESSION AUTHORIZATION 'regress_publication_user';\n",
+   "\n-- suppress warning that depends on wal_level\nSET client_min_messages = 'ERROR';\n",
+   "CREATE PUBLICATION testpub_default;\n",
+   "RESET client_min_messages;\n",
+   "\nCOMMENT ON PUBLICATION testpub_default IS 'test publication';\n",
+   "SELECT obj_description(p.oid, 'pg_publication') FROM pg_publication p;\n",
+   "\nSET client_min_messages = 'ERROR';\n",
+   "CREATE PUBLICATION testpub_ins_trunct WITH (publish = insert);\n",
+   "RESET client_min_messages;\n",
+   "\nALTER PUBLICATION testpub_default SET (publish = update);\n",
+   "\n-- error cases\nCREATE PUBLICATION testpub_xxx WITH (foo);\n",
+   "CREATE PUBLICATION testpub_xxx WITH (publish = 'cluster, vacuum');\n",
+   "CREATE PUBLICATION testpub_xxx WITH (publish_via_partition_root = 'true', publish_via_partition_root = '0');\n",
+   "CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns = stored, publish_generated_columns = none);\n",
+   "CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns = foo);\n",
+   "CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns);\n",
+   "\n\\dRp\n",
+   "\nALTER PUBLICATION testpub_default SET (publish = 'insert, update, delete');\n",
+   "\n\\dRp\n",
+   "\n--- adding tables\nCREATE SCHEMA pub_test;\n",
+   "CREATE TABLE testpub_tbl1 (id serial primary key, data text);\n",
+   "CREATE TABLE pub_test.testpub_nopk (foo int, bar int);\n",
+   "CREATE VIEW testpub_view AS SELECT 1;\n",
+   "CREATE TABLE testpub_parted (a int) PARTITION BY LIST (a);\n",
+   "\nSET client_min_messages = 'ERROR';\n",
+   "CREATE PUBLICATION testpub_foralltables FOR ALL TABLES WITH (publish = 'insert');\n",
+   "RESET client_min_messages;\n",
+   "ALTER PUBLICATION testpub_foralltables SET (publish = 'insert, update');\n",
+   "\nCREATE TABLE testpub_tbl2 (id serial primary key, data text);\n",
+   "-- fail - can't add to for all tables publication\nALTER PUBLICATION testpub_foralltables ADD TABLE testpub_tbl2;\n",
+   "-- fail - can't drop from all tables publication\nALTER PUBLICATION testpub_foralltables DROP TABLE testpub_tbl2;\n",
+   "-- fail - can't add to for all tables publication\nALTER PUBLICATION testpub_foralltables SET TABLE pub_test.testpub_nopk;\n",
+   "\n-- fail - can't add schema to 'FOR ALL TABLES' publication\nALTER PUBLICATION testpub_foralltables ADD TABLES IN SCHEMA pub_test;\n",
+   "-- fail - can't drop schema from 'FOR ALL TABLES' publication\nALTER PUBLICATION testpub_foralltables DROP TABLES IN SCHEMA pub_test;\n",
+   "-- fail - can't set schema to 'FOR ALL TABLES' publication\nALTER PUBLICATION testpub_foralltables SET TABLES IN SCHEMA pub_test;\n",
+   "\nSET client_min_messages = 'ERROR';\n",
+   "CREATE PUBLICATION testpub_fortable FOR TABLE testpub_tbl1;\n",
+   "RESET client_min_messages;\n",
+   "-- should be able to add schema to 'FOR TABLE' publication\nALTER PUBLICATION testpub_fortable ADD TABLES IN SCHEMA pub_test;\n",
+   "\\dRp+ testpub_fortable\n",
+   "-- should be able to drop schema from 'FOR TABLE' publication\nALTER PUBLICATION testpub_fortable DROP TABLES IN SCHEMA pub_test;\n",
+   "\\dRp+ testpub_fortable\n",
+   "-- should be able to set schema to 'FOR TABLE' publication\nALTER PUBLICATION testpub_fortable SET TABLES IN SCHEMA pub_test;\n",
+   "\\dRp+ testpub_fortable\n",
+   "\nSET client_min_messages = 'ERROR';\n",
+   "CREATE PUBLICATION testpub_forschema FOR TABLES IN SCHEMA pub_test;\n",
+   "\\dn pub_test\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- PUBLICATION\n--\nCREATE ROLE regress_publication_user LOGIN SUPERUSER;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE ROLE regress_publication_user2;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE ROLE regress_publication_user_dummy LOGIN NOSUPERUSER;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SET SESSION AUTHORIZATION 'regress_publication_user';\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- suppress warning that depends on wal_level\nSET client_min_messages = 'ERROR';\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE PUBLICATION testpub_default;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "RESET client_min_messages;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "COMMENT ON PUBLICATION testpub_default IS 'test publication';\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT obj_description(p.oid, 'pg_publication') FROM pg_publication p;\n obj_description  \n------------------\n test publication\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SET client_min_messages = 'ERROR';\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE PUBLICATION testpub_ins_trunct WITH (publish = insert);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "RESET client_min_messages;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "ALTER PUBLICATION testpub_default SET (publish = update);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- error cases\nCREATE PUBLICATION testpub_xxx WITH (foo);\nERROR:  unrecognized publication parameter: \"foo\"\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "CREATE PUBLICATION testpub_xxx WITH (publish = 'cluster, vacuum');\nERROR:  unrecognized value for publication option \"publish\": \"cluster\"\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "CREATE PUBLICATION testpub_xxx WITH (publish_via_partition_root = 'true', publish_via_partition_root = '0');\nERROR:  conflicting or redundant options\nLINE 1: ...ub_xxx WITH (publish_via_partition_root = 'true', publish_vi...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns = stored, publish_generated_columns = none);\nERROR:  conflicting or redundant options\nLINE 1: ...pub_xxx WITH (publish_generated_columns = stored, publish_ge...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns = foo);\nERROR:  invalid value for publication parameter \"publish_generated_columns\": \"foo\"\nDETAIL:  Valid values are \"none\" and \"stored\".\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns);\nERROR:  invalid value for publication parameter \"publish_generated_columns\": \"\"\nDETAIL:  Valid values are \"none\" and \"stored\".\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "\\dRp\n                                                                List of publications\n        Name        |          Owner           | All tables | All sequences | Inserts | Updates | Deletes | Truncates | Generated columns | Via root \n--------------------+--------------------------+------------+---------------+---------+---------+---------+-----------+-------------------+----------\n testpub_default    | regress_publication_user | f          | f             | f       | t       | f       | f         | none              | f\n testpub_ins_trunct | regress_publication_user | f          | f             | t       | f       | f       | f         | none              | f\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "ALTER PUBLICATION testpub_default SET (publish = 'insert, update, delete');\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "\\dRp\n                                                                List of publications\n        Name        |          Owner           | All tables | All sequences | Inserts | Updates | Deletes | Truncates | Generated columns | Via root \n--------------------+--------------------------+------------+---------------+---------+---------+---------+-----------+-------------------+----------\n testpub_default    | regress_publication_user | f          | f             | t       | t       | t       | f         | none              | f\n testpub_ins_trunct | regress_publication_user | f          | f             | t       | f       | f       | f         | none              | f\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "--- adding tables\nCREATE SCHEMA pub_test;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "CREATE TABLE testpub_tbl1 (id serial primary key, data text);\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "CREATE TABLE pub_test.testpub_nopk (foo int, bar int);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "CREATE VIEW testpub_view AS SELECT 1;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "CREATE TABLE testpub_parted (a int) PARTITION BY LIST (a);\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SET client_min_messages = 'ERROR';\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "CREATE PUBLICATION testpub_foralltables FOR ALL TABLES WITH (publish = 'insert');\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "RESET client_min_messages;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "ALTER PUBLICATION testpub_foralltables SET (publish = 'insert, update');\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "CREATE TABLE testpub_tbl2 (id serial primary key, data text);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- fail - can't add to for all tables publication\nALTER PUBLICATION testpub_foralltables ADD TABLE testpub_tbl2;\nERROR:  publication \"testpub_foralltables\" is defined as FOR ALL TABLES\nDETAIL:  Tables or sequences cannot be added to or dropped from FOR ALL TABLES publications.\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- fail - can't drop from all tables publication\nALTER PUBLICATION testpub_foralltables DROP TABLE testpub_tbl2;\nERROR:  publication \"testpub_foralltables\" is defined as FOR ALL TABLES\nDETAIL:  Tables or sequences cannot be added to or dropped from FOR ALL TABLES publications.\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- fail - can't add to for all tables publication\nALTER PUBLICATION testpub_foralltables SET TABLE pub_test.testpub_nopk;\nERROR:  publication \"testpub_foralltables\" is defined as FOR ALL TABLES\nDETAIL:  Tables or sequences cannot be added to or dropped from FOR ALL TABLES publications.\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- fail - can't add schema to 'FOR ALL TABLES' publication\nALTER PUBLICATION testpub_foralltables ADD TABLES IN SCHEMA pub_test;\nERROR:  publication \"testpub_foralltables\" is defined as FOR ALL TABLES\nDETAIL:  Schemas cannot be added to or dropped from FOR ALL TABLES publications.\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- fail - can't drop schema from 'FOR ALL TABLES' publication\nALTER PUBLICATION testpub_foralltables DROP TABLES IN SCHEMA pub_test;\nERROR:  publication \"testpub_foralltables\" is defined as FOR ALL TABLES\nDETAIL:  Schemas cannot be added to or dropped from FOR ALL TABLES publications.\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- fail - can't set schema to 'FOR ALL TABLES' publication\nALTER PUBLICATION testpub_foralltables SET TABLES IN SCHEMA pub_test;\nERROR:  publication \"testpub_foralltables\" is defined as FOR ALL TABLES\nDETAIL:  Schemas cannot be added to or dropped from FOR ALL TABLES publications.\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SET client_min_messages = 'ERROR';\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "CREATE PUBLICATION testpub_fortable FOR TABLE testpub_tbl1;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "RESET client_min_messages;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- should be able to add schema to 'FOR TABLE' publication\nALTER PUBLICATION testpub_fortable ADD TABLES IN SCHEMA pub_test;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "\\dRp+ testpub_fortable\n                                                         Publication testpub_fortable\n          Owner           | All tables | All sequences | Inserts | Updates | Deletes | Truncates | Generated columns | Via root | Description \n--------------------------+------------+---------------+---------+---------+---------+-----------+-------------------+----------+-------------\n regress_publication_user | f          | f             | t       | t       | t       | t         | none              | f        | \nTables:\n    \"public.testpub_tbl1\"\nTables from schemas:\n    \"pub_test\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "-- should be able to drop schema from 'FOR TABLE' publication\nALTER PUBLICATION testpub_fortable DROP TABLES IN SCHEMA pub_test;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "\\dRp+ testpub_fortable\n                                                         Publication testpub_fortable\n          Owner           | All tables | All sequences | Inserts | Updates | Deletes | Truncates | Generated columns | Via root | Description \n--------------------------+------------+---------------+---------+---------+---------+-----------+-------------------+----------+-------------\n regress_publication_user | f          | f             | t       | t       | t       | t         | none              | f        | \nTables:\n    \"public.testpub_tbl1\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- should be able to set schema to 'FOR TABLE' publication\nALTER PUBLICATION testpub_fortable SET TABLES IN SCHEMA pub_test;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "\\dRp+ testpub_fortable\n                                                         Publication testpub_fortable\n          Owner           | All tables | All sequences | Inserts | Updates | Deletes | Truncates | Generated columns | Via root | Description \n--------------------------+------------+---------------+---------+---------+---------+-----------+-------------------+----------+-------------\n regress_publication_user | f          | f             | t       | t       | t       | t         | none              | f        | \nTables from schemas:\n    \"pub_test\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SET client_min_messages = 'ERROR';\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "CREATE PUBLICATION testpub_forschema FOR TABLES IN SCHEMA pub_test;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "\\dn pub_test\n           List of schemas\n   Name   |          Owner           \n----------+--------------------------\n pub_test | regress_publication_user\nIncluded in publications:\n    \"testpub_forschema\"\n    \"testpub_fortable\"\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "2e1d4fdb10e6636a7ab64f801d880b4d326ab822",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/test_setup.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- PUBLICATION\n--\nCREATE ROLE regress_publication_user LOGIN SUPERUSER;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "CREATE ROLE regress_publication_user2;\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE ROLE regress_publication_user_dummy LOGIN NOSUPERUSER;\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "SET SESSION AUTHORIZATION 'regress_publication_user';\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- suppress warning that depends on wal_level\nSET client_min_messages = 'ERROR';\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE PUBLICATION testpub_default;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "RESET client_min_messages;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nCOMMENT ON PUBLICATION testpub_default IS 'test publication';\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "SELECT obj_description(p.oid, 'pg_publication') FROM pg_publication p;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nSET client_min_messages = 'ERROR';\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "CREATE PUBLICATION testpub_ins_trunct WITH (publish = insert);\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "RESET client_min_messages;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nALTER PUBLICATION testpub_default SET (publish = update);\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- error cases\nCREATE PUBLICATION testpub_xxx WITH (foo);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "CREATE PUBLICATION testpub_xxx WITH (publish = 'cluster, vacuum');\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "CREATE PUBLICATION testpub_xxx WITH (publish_via_partition_root = 'true', publish_via_partition_root = '0');\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns = stored, publish_generated_columns = none);\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns = foo);\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "CREATE PUBLICATION testpub_xxx WITH (publish_generated_columns);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n\\dRp\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nALTER PUBLICATION testpub_default SET (publish = 'insert, update, delete');\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n\\dRp\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n--- adding tables\nCREATE SCHEMA pub_test;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "CREATE TABLE testpub_tbl1 (id serial primary key, data text);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "CREATE TABLE pub_test.testpub_nopk (foo int, bar int);\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "CREATE VIEW testpub_view AS SELECT 1;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "CREATE TABLE testpub_parted (a int) PARTITION BY LIST (a);\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nSET client_min_messages = 'ERROR';\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "CREATE PUBLICATION testpub_foralltables FOR ALL TABLES WITH (publish = 'insert');\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "RESET client_min_messages;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "ALTER PUBLICATION testpub_foralltables SET (publish = 'insert, update');\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nCREATE TABLE testpub_tbl2 (id serial primary key, data text);\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "-- fail - can't add to for all tables publication\nALTER PUBLICATION testpub_foralltables ADD TABLE testpub_tbl2;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "-- fail - can't drop from all tables publication\nALTER PUBLICATION testpub_foralltables DROP TABLE testpub_tbl2;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "-- fail - can't add to for all tables publication\nALTER PUBLICATION testpub_foralltables SET TABLE pub_test.testpub_nopk;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- fail - can't add schema to 'FOR ALL TABLES' publication\nALTER PUBLICATION testpub_foralltables ADD TABLES IN SCHEMA pub_test;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "-- fail - can't drop schema from 'FOR ALL TABLES' publication\nALTER PUBLICATION testpub_foralltables DROP TABLES IN SCHEMA pub_test;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "-- fail - can't set schema to 'FOR ALL TABLES' publication\nALTER PUBLICATION testpub_foralltables SET TABLES IN SCHEMA pub_test;\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nSET client_min_messages = 'ERROR';\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "CREATE PUBLICATION testpub_fortable FOR TABLE testpub_tbl1;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "RESET client_min_messages;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "-- should be able to add schema to 'FOR TABLE' publication\nALTER PUBLICATION testpub_fortable ADD TABLES IN SCHEMA pub_test;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\\dRp+ testpub_fortable\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "-- should be able to drop schema from 'FOR TABLE' publication\nALTER PUBLICATION testpub_fortable DROP TABLES IN SCHEMA pub_test;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\\dRp+ testpub_fortable\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "-- should be able to set schema to 'FOR TABLE' publication\nALTER PUBLICATION testpub_fortable SET TABLES IN SCHEMA pub_test;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\\dRp+ testpub_fortable\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nSET client_min_messages = 'ERROR';\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "CREATE PUBLICATION testpub_forschema FOR TABLES IN SCHEMA pub_test;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\\dn pub_test\n",
+   "offset": 79
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v2\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/publication.out\", \"first_judged_line\": 79, \"judged_steps\": [49], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"set\"], \"setup_files\": [\"src/test/regress/sql/test_setup.sql\"], \"steps_lines\": [1, 79], \"test_file\": \"src/test/regress/sql/publication.sql\", \"unechoed_steps\": []}"
+}

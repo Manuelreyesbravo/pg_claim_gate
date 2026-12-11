@@ -1,0 +1,2137 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kcrash-7dd15325952f",
+ "source": {
+  "kind": "git",
+  "commit": "7dd15325952fe85521b1fefea3ad39cf1b46e0c8",
+  "date": "2026-06-11T16:17:58+02:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "crash: IS JSON/JSON(): Protect against expressions uncoercible to text",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "-- JSON()\nSELECT JSON();\n",
+   "SELECT JSON(NULL);\n",
+   "SELECT JSON('{ \"a\" : 1 } ');\n",
+   "SELECT JSON('{ \"a\" : 1 } ' FORMAT JSON);\n",
+   "SELECT JSON('{ \"a\" : 1 } ' FORMAT JSON ENCODING UTF8);\n",
+   "SELECT JSON('{ \"a\" : 1 } '::bytea FORMAT JSON ENCODING UTF8);\n",
+   "SELECT pg_typeof(JSON('{ \"a\" : 1 } '));\n",
+   "\nSELECT JSON('   1   '::json);\n",
+   "SELECT JSON('   1   '::jsonb);\n",
+   "SELECT JSON('   1   '::json WITH UNIQUE KEYS);\n",
+   "SELECT JSON(123);\n",
+   "\nSELECT JSON('{\"a\": 1, \"a\": 2}');\n",
+   "SELECT JSON('{\"a\": 1, \"a\": 2}' WITH UNIQUE KEYS);\n",
+   "SELECT JSON('{\"a\": 1, \"a\": 2}' WITHOUT UNIQUE KEYS);\n",
+   "\nEXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123');\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123' FORMAT JSON);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123'::bytea FORMAT JSON);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123'::bytea FORMAT JSON ENCODING UTF8);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123' WITH UNIQUE KEYS);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123' WITHOUT UNIQUE KEYS);\n",
+   "\nEXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123');\n",
+   "SELECT pg_typeof(JSON('123'));\n",
+   "\n-- JSON_SCALAR()\nSELECT JSON_SCALAR();\n",
+   "SELECT JSON_SCALAR(NULL);\n",
+   "SELECT JSON_SCALAR(NULL::int);\n",
+   "SELECT JSON_SCALAR(123);\n",
+   "SELECT JSON_SCALAR(123.45);\n",
+   "SELECT JSON_SCALAR(123.45::numeric);\n",
+   "SELECT JSON_SCALAR(true);\n",
+   "SELECT JSON_SCALAR(false);\n",
+   "SELECT JSON_SCALAR(' 123.45');\n",
+   "SELECT JSON_SCALAR('2020-06-07'::date);\n",
+   "SELECT JSON_SCALAR('2020-06-07 01:02:03'::timestamp);\n",
+   "SELECT JSON_SCALAR('{}'::json);\n",
+   "SELECT JSON_SCALAR('{}'::jsonb);\n",
+   "\nEXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_SCALAR(123);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_SCALAR('123');\n",
+   "\n-- JSON_SERIALIZE()\nSELECT JSON_SERIALIZE();\n",
+   "SELECT JSON_SERIALIZE(NULL);\n",
+   "SELECT JSON_SERIALIZE(JSON('{ \"a\" : 1 } '));\n",
+   "SELECT JSON_SERIALIZE('{ \"a\" : 1 } ');\n",
+   "SELECT JSON_SERIALIZE('1');\n",
+   "SELECT JSON_SERIALIZE('1' FORMAT JSON);\n",
+   "SELECT JSON_SERIALIZE('{ \"a\" : 1 } ' RETURNING bytea);\n",
+   "SELECT JSON_SERIALIZE('{ \"a\" : 1 } ' RETURNING varchar);\n",
+   "SELECT pg_typeof(JSON_SERIALIZE(NULL));\n",
+   "\n-- only string types or bytea allowed\nSELECT JSON_SERIALIZE('{ \"a\" : 1 } ' RETURNING jsonb);\n",
+   "\n\nEXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_SERIALIZE('{}');\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_SERIALIZE('{}' RETURNING bytea);\n",
+   "\n-- JSON_OBJECT()\nSELECT JSON_OBJECT();\n",
+   "SELECT JSON_OBJECT(RETURNING json);\n",
+   "SELECT JSON_OBJECT(RETURNING json FORMAT JSON);\n",
+   "SELECT JSON_OBJECT(RETURNING jsonb);\n",
+   "SELECT JSON_OBJECT(RETURNING jsonb FORMAT JSON);\n",
+   "SELECT JSON_OBJECT(RETURNING text);\n",
+   "SELECT JSON_OBJECT(RETURNING text FORMAT JSON);\n",
+   "SELECT JSON_OBJECT(RETURNING text FORMAT JSON ENCODING UTF8);\n",
+   "SELECT JSON_OBJECT(RETURNING text FORMAT JSON ENCODING INVALID_ENCODING);\n",
+   "SELECT JSON_OBJECT(RETURNING bytea);\n",
+   "SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON);\n",
+   "SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON ENCODING UTF8);\n",
+   "SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON ENCODING UTF16);\n",
+   "SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON ENCODING UTF32);\n",
+   "\nSELECT JSON_OBJECT('foo': NULL::int FORMAT JSON);\n",
+   "SELECT JSON_OBJECT('foo': NULL::int FORMAT JSON ENCODING UTF8);\n",
+   "SELECT JSON_OBJECT('foo': NULL::json FORMAT JSON);\n",
+   "SELECT JSON_OBJECT('foo': NULL::json FORMAT JSON ENCODING UTF8);\n",
+   "SELECT JSON_OBJECT('foo': NULL::jsonb FORMAT JSON);\n",
+   "SELECT JSON_OBJECT('foo': NULL::jsonb FORMAT JSON ENCODING UTF8);\n",
+   "\nSELECT JSON_OBJECT(NULL: 1);\n",
+   "SELECT JSON_OBJECT('a': 2 + 3);\n",
+   "SELECT JSON_OBJECT('a' VALUE 2 + 3);\n",
+   "--SELECT JSON_OBJECT(KEY 'a' VALUE 2 + 3);\nSELECT JSON_OBJECT('a' || 2: 1);\n",
+   "SELECT JSON_OBJECT(('a' || 2) VALUE 1);\n",
+   "--SELECT JSON_OBJECT('a' || 2 VALUE 1);\n--SELECT JSON_OBJECT(KEY 'a' || 2 VALUE 1);\nSELECT JSON_OBJECT('a': 2::text);\n",
+   "SELECT JSON_OBJECT('a' VALUE 2::text);\n",
+   "--SELECT JSON_OBJECT(KEY 'a' VALUE 2::text);\nSELECT JSON_OBJECT(1::text: 2);\n",
+   "SELECT JSON_OBJECT((1::text) VALUE 2);\n",
+   "--SELECT JSON_OBJECT(1::text VALUE 2);\n--SELECT JSON_OBJECT(KEY 1::text VALUE 2);\nSELECT JSON_OBJECT(json '[1]': 123);\n",
+   "SELECT JSON_OBJECT(ARRAY[1,2,3]: 'aaa');\n",
+   "\nSELECT JSON_OBJECT(\n\t'a': '123',\n\t1.23: 123,\n\t'c': json '[ 1,true,{ } ]',\n\t'd': jsonb '{ \"x\" : 123.45 }'\n);\n",
+   "\nSELECT JSON_OBJECT(\n\t'a': '123',\n\t1.23: 123,\n\t'c': json '[ 1,true,{ } ]',\n\t'd': jsonb '{ \"x\" : 123.45 }'\n\tRETURNING jsonb\n);\n",
+   "\n/*\nSELECT JSON_OBJECT(\n\t'a': '123',\n\tKEY 1.23 VALUE 123,\n\t'c' VALUE json '[1, true, {}]'\n);\n*/\n\nSELECT JSON_OBJECT('a': '123', 'b': JSON_OBJECT('a': 111, 'b': 'aaa'));\n",
+   "SELECT JSON_OBJECT('a': '123', 'b': JSON_OBJECT('a': 111, 'b': 'aaa' RETURNING jsonb));\n",
+   "\nSELECT JSON_OBJECT('a': JSON_OBJECT('b': 1 RETURNING text));\n",
+   "SELECT JSON_OBJECT('a': JSON_OBJECT('b': 1 RETURNING text) FORMAT JSON);\n",
+   "SELECT JSON_OBJECT('a': JSON_OBJECT('b': 1 RETURNING bytea));\n",
+   "SELECT JSON_OBJECT('a': JSON_OBJECT('b': 1 RETURNING bytea) FORMAT JSON);\n",
+   "\nSELECT JSON_OBJECT('a': '1', 'b': NULL, 'c': 2);\n",
+   "SELECT JSON_OBJECT('a': '1', 'b': NULL, 'c': 2 NULL ON NULL);\n",
+   "SELECT JSON_OBJECT('a': '1', 'b': NULL, 'c': 2 ABSENT ON NULL);\n",
+   "\nSELECT JSON_OBJECT(1: 1, '2': NULL, '3': 1, repeat('x', 1000): 1, 2: repeat('a', 100) WITH UNIQUE);\n",
+   "\nSELECT JSON_OBJECT(1: 1, '1': NULL WITH UNIQUE);\n",
+   "SELECT JSON_OBJECT(1: 1, '1': NULL ABSENT ON NULL WITH UNIQUE);\n",
+   "SELECT JSON_OBJECT(1: 1, '1': NULL NULL ON NULL WITH UNIQUE RETURNING jsonb);\n",
+   "SELECT JSON_OBJECT(1: 1, '1': NULL ABSENT ON NULL WITH UNIQUE RETURNING jsonb);\n",
+   "\nSELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 NULL ON NULL WITH UNIQUE);\n",
+   "SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITH UNIQUE);\n",
+   "SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITHOUT UNIQUE);\n",
+   "SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITH UNIQUE RETURNING jsonb);\n",
+   "SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITHOUT UNIQUE RETURNING jsonb);\n",
+   "SELECT JSON_OBJECT(1: 1, '2': NULL, '3': 1, 4: NULL, '5': 'a' ABSENT ON NULL WITH UNIQUE RETURNING jsonb);\n",
+   "\n-- BUG: https://postgr.es/m/CADXhmgTJtJZK9A3Na_ry%2BXrq-ghjcejBRhcRMzWZvbd__QdgJA%40mail.gmail.com\n-- datum_to_jsonb_internal() didn't catch keys that are casts instead of a simple scalar\nCREATE TYPE mood AS ENUM ('happy', 'sad', 'neutral');\n",
+   "CREATE FUNCTION mood_to_json(mood) RETURNS json AS $$\n  SELECT to_json($1::text);\n$$ LANGUAGE sql IMMUTABLE;\n",
+   "CREATE CAST (mood AS json) WITH FUNCTION mood_to_json(mood) AS IMPLICIT;\n",
+   "SELECT JSON_OBJECT('happy'::mood: '123'::jsonb);\n",
+   "DROP CAST (mood AS json);\n",
+   "DROP FUNCTION mood_to_json;\n",
+   "DROP TYPE mood;\n",
+   "\n-- JSON_ARRAY()\nSELECT JSON_ARRAY();\n",
+   "SELECT JSON_ARRAY(RETURNING json);\n",
+   "SELECT JSON_ARRAY(RETURNING json FORMAT JSON);\n",
+   "SELECT JSON_ARRAY(RETURNING jsonb);\n",
+   "SELECT JSON_ARRAY(RETURNING jsonb FORMAT JSON);\n",
+   "SELECT JSON_ARRAY(RETURNING text);\n",
+   "SELECT JSON_ARRAY(RETURNING text FORMAT JSON);\n",
+   "SELECT JSON_ARRAY(RETURNING text FORMAT JSON ENCODING UTF8);\n",
+   "SELECT JSON_ARRAY(RETURNING text FORMAT JSON ENCODING INVALID_ENCODING);\n",
+   "SELECT JSON_ARRAY(RETURNING bytea);\n",
+   "SELECT JSON_ARRAY(RETURNING bytea FORMAT JSON);\n",
+   "SELECT JSON_ARRAY(RETURNING bytea FORMAT JSON ENCODING UTF8);\n",
+   "SELECT JSON_ARRAY(RETURNING bytea FORMAT JSON ENCODING UTF16);\n",
+   "SELECT JSON_ARRAY(RETURNING bytea FORMAT JSON ENCODING UTF32);\n",
+   "\nSELECT JSON_ARRAY('aaa', 111, true, array[1,2,3], NULL, json '{\"a\": [1]}', jsonb '[\"a\",3]');\n",
+   "\nSELECT JSON_ARRAY('a',  NULL, 'b' NULL   ON NULL);\n",
+   "SELECT JSON_ARRAY('a',  NULL, 'b' ABSENT ON NULL);\n",
+   "SELECT JSON_ARRAY(NULL, NULL, 'b' ABSENT ON NULL);\n",
+   "SELECT JSON_ARRAY('a',  NULL, 'b' NULL   ON NULL RETURNING jsonb);\n",
+   "SELECT JSON_ARRAY('a',  NULL, 'b' ABSENT ON NULL RETURNING jsonb);\n",
+   "SELECT JSON_ARRAY(NULL, NULL, 'b' ABSENT ON NULL RETURNING jsonb);\n",
+   "\nSELECT JSON_ARRAY(JSON_ARRAY('{ \"a\" : 123 }' RETURNING text));\n",
+   "SELECT JSON_ARRAY(JSON_ARRAY('{ \"a\" : 123 }' FORMAT JSON RETURNING text));\n",
+   "SELECT JSON_ARRAY(JSON_ARRAY('{ \"a\" : 123 }' FORMAT JSON RETURNING text) FORMAT JSON);\n",
+   "\n-- JSON_ARRAY(subquery)\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i));\n",
+   "SELECT JSON_ARRAY(SELECT i FROM (VALUES (NULL::int[]), ('{1,2}'), (NULL), (NULL), ('{3,4}'), (NULL)) foo(i));\n",
+   "SELECT JSON_ARRAY(SELECT i FROM (VALUES (NULL::int[]), ('{1,2}'), (NULL), (NULL), ('{3,4}'), (NULL)) foo(i) RETURNING jsonb);\n",
+   "--SELECT JSON_ARRAY(SELECT i FROM (VALUES (NULL::int[]), ('{1,2}'), (NULL), (NULL), ('{3,4}'), (NULL)) foo(i) NULL ON NULL);\n--SELECT JSON_ARRAY(SELECT i FROM (VALUES (NULL::int[]), ('{1,2}'), (NULL), (NULL), ('{3,4}'), (NULL)) foo(i) NULL ON NULL RETURNING jsonb);\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (3), (1), (NULL), (2)) foo(i) ORDER BY i);\n",
+   "SELECT JSON_ARRAY(WITH x AS (SELECT 1) VALUES (TRUE));\n",
+   "\n-- JSON_ARRAY(subquery) with empty result set\nSELECT JSON_ARRAY(SELECT 1 WHERE FALSE);\n",
+   "SELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) WHERE i > 4);\n",
+   "\n-- JSON_ARRAY(subquery) with a correlated subquery in the WHERE clause\nSELECT * FROM (VALUES (1), (2), (NULL), (4)) t1(a)\nWHERE JSON_ARRAY(\n    SELECT b FROM (VALUES (1), (2), (3)) t2(b) WHERE b = t1.a\n    RETURNING jsonb\n) = '[]'::jsonb;\n",
+   "\n-- JSON_ARRAY(subquery) RETURNING with a length-restricted output type\n-- Should fail\nSELECT JSON_ARRAY(SELECT 1 RETURNING varchar(1));\n",
+   "SELECT JSON_ARRAY(SELECT 1 WHERE FALSE RETURNING varchar(1));\n",
+   "-- Should work\nSELECT JSON_ARRAY(SELECT 1 RETURNING varchar(3));\n",
+   "SELECT JSON_ARRAY(SELECT 1 WHERE FALSE RETURNING varchar(2));\n",
+   "\n-- Should fail\nSELECT JSON_ARRAY(SELECT FROM (VALUES (1)) foo(i));\n",
+   "SELECT JSON_ARRAY(SELECT i, i FROM (VALUES (1)) foo(i));\n",
+   "SELECT JSON_ARRAY(SELECT * FROM (VALUES (1, 2)) foo(i, j));\n",
+   "\n-- JSON_ARRAYAGG()\nSELECT\tJSON_ARRAYAGG(i) IS NULL,\n\t\tJSON_ARRAYAGG(i RETURNING jsonb) IS NULL\nFROM generate_series(1, 0) i;\n",
+   "\nSELECT\tJSON_ARRAYAGG(i),\n\t\tJSON_ARRAYAGG(i RETURNING jsonb)\nFROM generate_series(1, 5) i;\n",
+   "\nSELECT JSON_ARRAYAGG(i ORDER BY i DESC)\nFROM generate_series(1, 5) i;\n",
+   "\nSELECT JSON_ARRAYAGG(i::text::json)\nFROM generate_series(1, 5) i;\n",
+   "\nSELECT JSON_ARRAYAGG(JSON_ARRAY(i, i + 1 RETURNING text) FORMAT JSON)\nFROM generate_series(1, 5) i;\n",
+   "\nSELECT\tJSON_ARRAYAGG(NULL),\n\t\tJSON_ARRAYAGG(NULL RETURNING jsonb)\nFROM generate_series(1, 5);\n",
+   "\nSELECT\tJSON_ARRAYAGG(NULL NULL ON NULL),\n\t\tJSON_ARRAYAGG(NULL NULL ON NULL RETURNING jsonb)\nFROM generate_series(1, 5);\n",
+   "\n\\x\n",
+   "SELECT\n\tJSON_ARRAYAGG(bar) as no_options,\n\tJSON_ARRAYAGG(bar RETURNING jsonb) as returning_jsonb,\n\tJSON_ARRAYAGG(bar ABSENT ON NULL) as absent_on_null,\n\tJSON_ARRAYAGG(bar ABSENT ON NULL RETURNING jsonb) as absentonnull_returning_jsonb,\n\tJSON_ARRAYAGG(bar NULL ON NULL) as null_on_null,\n\tJSON_ARRAYAGG(bar NULL ON NULL RETURNING jsonb) as nullonnull_returning_jsonb,\n\tJSON_ARRAYAGG(foo) as row_no_options,\n\tJSON_ARRAYAGG(foo RETURNING jsonb) as row_returning_jsonb,\n\tJSON_ARRAYAGG(foo ORDER BY bar) FILTER (WHERE bar > 2) as row_filtered_agg,\n\tJSON_ARRAYAGG(foo ORDER BY bar RETURNING jsonb) FILTER (WHERE bar > 2) as row_filtered_agg_returning_jsonb\nFROM\n\t(VALUES (NULL), (3), (1), (NULL), (NULL), (5), (2), (4), (NULL)) foo(bar);\n",
+   "\\x\n",
+   "\nSELECT\n\tbar, JSON_ARRAYAGG(bar) FILTER (WHERE bar > 2) OVER (PARTITION BY foo.bar % 2)\nFROM\n\t(VALUES (NULL), (3), (1), (NULL), (NULL), (5), (2), (4), (NULL), (5), (4)) foo(bar);\n",
+   "\n-- JSON_OBJECTAGG()\nSELECT\tJSON_OBJECTAGG('key': 1) IS NULL,\n\t\tJSON_OBJECTAGG('key': 1 RETURNING jsonb) IS NULL\nWHERE FALSE;\n",
+   "\nSELECT JSON_OBJECTAGG(NULL: 1);\n",
+   "\nSELECT JSON_OBJECTAGG(NULL: 1 RETURNING jsonb);\n",
+   "\nSELECT\n\tJSON_OBJECTAGG(i: i),\n--\tJSON_OBJECTAGG(i VALUE i),\n--\tJSON_OBJECTAGG(KEY i VALUE i),\n\tJSON_OBJECTAGG(i: i RETURNING jsonb)\nFROM\n\tgenerate_series(1, 5) i;\n",
+   "\nSELECT\n\tJSON_OBJECTAGG(k: v),\n\tJSON_OBJECTAGG(k: v NULL ON NULL),\n\tJSON_OBJECTAGG(k: v ABSENT ON NULL),\n\tJSON_OBJECTAGG(k: v RETURNING jsonb),\n\tJSON_OBJECTAGG(k: v NULL ON NULL RETURNING jsonb),\n\tJSON_OBJECTAGG(k: v ABSENT ON NULL RETURNING jsonb)\nFROM\n\t(VALUES (1, 1), (1, NULL), (2, NULL), (3, 3)) foo(k, v);\n",
+   "\nSELECT JSON_OBJECTAGG(k: v WITH UNIQUE KEYS)\nFROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v);\n",
+   "\nSELECT JSON_OBJECTAGG(k: v ABSENT ON NULL WITH UNIQUE KEYS)\nFROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v);\n",
+   "\nSELECT JSON_OBJECTAGG(k: v ABSENT ON NULL WITH UNIQUE KEYS)\nFROM (VALUES (1, 1), (0, NULL), (3, NULL), (2, 2), (4, NULL)) foo(k, v);\n",
+   "\nSELECT JSON_OBJECTAGG(k: v WITH UNIQUE KEYS RETURNING jsonb)\nFROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v);\n",
+   "\nSELECT JSON_OBJECTAGG(k: v ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)\nFROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v);\n",
+   "\nSELECT JSON_OBJECTAGG(k: v ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)\nFROM (VALUES (1, 1), (0, NULL),(4, null), (5, null),(6, null),(2, 2)) foo(k, v);\n",
+   "\nSELECT JSON_OBJECTAGG(mod(i,100): (i)::text FORMAT JSON WITH UNIQUE)\nFROM generate_series(0, 199) i;\n",
+   "\n-- Test JSON_OBJECT deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_OBJECT('foo' : '1' FORMAT JSON, 'bar' : 'baz' RETURNING json);\n",
+   "\nCREATE VIEW json_object_view AS\nSELECT JSON_OBJECT('foo' : '1' FORMAT JSON, 'bar' : 'baz' RETURNING json);\n",
+   "\n\\sv json_object_view\n",
+   "\nDROP VIEW json_object_view;\n",
+   "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v WITH UNIQUE KEYS) OVER (ORDER BY k)\nFROM (VALUES (1,1), (2,2)) a(k,v);\n",
+   "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v WITH UNIQUE KEYS) OVER (ORDER BY k)\nFROM (VALUES (1,1), (1,2), (2,2)) a(k,v);\n",
+   "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v ABSENT ON NULL WITH UNIQUE KEYS)\n   OVER (ORDER BY k)\nFROM (VALUES (1,1), (1,null), (2,2)) a(k,v);\n",
+   "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v ABSENT ON NULL)\nOVER (ORDER BY k)\nFROM (VALUES (1,1), (1,null), (2,2)) a(k,v);\n",
+   "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v ABSENT ON NULL)\nOVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)\nFROM (VALUES (1,1), (1,null), (2,2)) a(k,v);\n",
+   "\n-- Test JSON_ARRAY deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAY('1' FORMAT JSON, 2 RETURNING json);\n",
+   "\nCREATE VIEW json_array_view AS\nSELECT JSON_ARRAY('1' FORMAT JSON, 2 RETURNING json);\n",
+   "\n\\sv json_array_view\n",
+   "\nDROP VIEW json_array_view;\n",
+   "\n-- Test JSON_OBJECTAGG deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_OBJECTAGG(i: ('111' || i)::bytea FORMAT JSON WITH UNIQUE RETURNING text) FILTER (WHERE i > 3)\nFROM generate_series(1,5) i;\n",
+   "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_OBJECTAGG(i: ('111' || i)::bytea FORMAT JSON WITH UNIQUE RETURNING text) OVER (PARTITION BY i % 2)\nFROM generate_series(1,5) i;\n",
+   "\nCREATE VIEW json_objectagg_view AS\nSELECT JSON_OBJECTAGG(i: ('111' || i)::bytea FORMAT JSON WITH UNIQUE RETURNING text) FILTER (WHERE i > 3)\nFROM generate_series(1,5) i;\n",
+   "\n\\sv json_objectagg_view\n",
+   "\nDROP VIEW json_objectagg_view;\n",
+   "\n-- Test JSON_ARRAYAGG deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAYAGG(('111' || i)::bytea FORMAT JSON NULL ON NULL RETURNING text) FILTER (WHERE i > 3)\nFROM generate_series(1,5) i;\n",
+   "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAYAGG(('111' || i)::bytea FORMAT JSON NULL ON NULL RETURNING text) OVER (PARTITION BY i % 2)\nFROM generate_series(1,5) i;\n",
+   "\nCREATE VIEW json_arrayagg_view AS\nSELECT JSON_ARRAYAGG(('111' || i)::bytea FORMAT JSON NULL ON NULL RETURNING text) FILTER (WHERE i > 3)\nFROM generate_series(1,5) i;\n",
+   "\n\\sv json_arrayagg_view\n",
+   "\nDROP VIEW json_arrayagg_view;\n",
+   "\n-- Test JSON_ARRAY(subquery) deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) RETURNING jsonb);\n",
+   "\nCREATE VIEW json_array_subquery_view AS\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) RETURNING jsonb);\n",
+   "\n\\sv json_array_subquery_view\n",
+   "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) ORDER BY i LIMIT 3 RETURNING jsonb);\n",
+   "\nCREATE OR REPLACE VIEW json_array_subquery_view AS\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) ORDER BY i LIMIT 3 RETURNING jsonb);\n",
+   "\n\\sv json_array_subquery_view\n",
+   "\nDROP VIEW json_array_subquery_view;\n",
+   "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM (VALUES (1), (2), (NULL), (4)) t1(a)\nWHERE JSON_ARRAY(\n    SELECT b FROM (VALUES (1), (2), (3)) t2(b) WHERE b = t1.a\n    RETURNING jsonb\n) = '[]'::jsonb;\n",
+   "\nCREATE VIEW json_array_subquery_view AS\nSELECT * FROM (VALUES (1), (2), (NULL), (4)) t1(a)\nWHERE JSON_ARRAY(\n    SELECT b FROM (VALUES (1), (2), (3)) t2(b) WHERE b = t1.a\n    RETURNING jsonb\n) = '[]'::jsonb;\n",
+   "\n\\sv json_array_subquery_view\n",
+   "\nDROP VIEW json_array_subquery_view;\n",
+   "\n-- JSON_ARRAY(subquery) with RETURNING text\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) RETURNING text);\n",
+   "\nCREATE VIEW json_array_subquery_view AS\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) RETURNING text);\n",
+   "\n\\sv json_array_subquery_view\n",
+   "\nDROP VIEW json_array_subquery_view;\n",
+   "\n-- Test mutability of JSON_OBJECTAGG, JSON_ARRAYAGG, JSON_ARRAY, JSON_OBJECT\ncreate type comp1 as (a int, b date);\n",
+   "create domain d_comp1 as comp1;\n",
+   "create domain mydomain as timestamptz;\n",
+   "create type mydomainrange as range(subtype=mydomain);\n",
+   "create type comp3 as (a int, b mydomainrange);\n",
+   "create table test_mutability(\n\ta text[], b timestamp, c timestamptz,\n\td date, f1 comp1[], f2 timestamp[],\n\tf3 d_comp1[],\n\tf4 mydomainrange[],\n\tf5 comp3,\n\tf6 mydomainmultirange);\n",
+   "\n-- JSON_OBJECTAGG, JSON_ARRAYAGG are aggregate functions, cannot be used in index\ncreate index xx on test_mutability(json_objectagg(a: b absent on null with unique keys returning jsonb));\n",
+   "create index xx on test_mutability(json_objectagg(a: b absent on null with unique keys returning json));\n",
+   "create index xx on test_mutability(json_arrayagg(a returning jsonb));\n",
+   "create index xx on test_mutability(json_arrayagg(a returning json));\n",
+   "\n-- jsonb: create expression index via json_array\ncreate index on test_mutability(json_array(a returning jsonb)); -- ok\n",
+   "create index on test_mutability(json_array(b returning jsonb)); -- error\n",
+   "create index on test_mutability(json_array(c returning jsonb)); -- error\n",
+   "create index on test_mutability(json_array(d returning jsonb)); -- error\n",
+   "create index on test_mutability(json_array(f1 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_array(f2 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_array(f3 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_array(f4 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_array(f5 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_array(f6 returning jsonb)); -- error\n",
+   "\n-- jsonb: create expression index via json_object\ncreate index on test_mutability(json_object('hello' value a returning jsonb)); -- ok\n",
+   "create index on test_mutability(json_object('hello' value b returning jsonb)); -- error\n",
+   "create index on test_mutability(json_object('hello' value c returning jsonb)); -- error\n",
+   "create index on test_mutability(json_object('hello' value d returning jsonb)); -- error\n",
+   "create index on test_mutability(json_object('hello' value f1 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_object('hello' value f2 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_object('hello' value f3 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_object('hello' value f4 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_object('hello' value f5 returning jsonb)); -- error\n",
+   "create index on test_mutability(json_object('hello' value f6 returning jsonb)); -- error\n",
+   "\n-- data type json doesn't have a default operator class for access method \"btree\" so\n-- we use a generated column to test whether the JSON_ARRAY expression is\n-- immutable\nalter table test_mutability add column f10 json generated always as (json_array(a returning json)); -- ok\n",
+   "alter table test_mutability add column f11 json generated always as (json_array(b returning json)); -- error\n",
+   "alter table test_mutability add column f11 json generated always as (json_array(c returning json)); -- error\n",
+   "alter table test_mutability add column f11 json generated always as (json_array(d returning json)); -- error\n",
+   "alter table test_mutability add column f11 json generated always as (json_array(f1 returning json)); -- error\n",
+   "alter table test_mutability add column f11 json generated always as (json_array(f2 returning json)); -- error\n",
+   "alter table test_mutability add column f11 json generated always as (json_array(f3 returning json)); -- error\n",
+   "alter table test_mutability add column f11 json generated always as (json_array(f4 returning json)); -- error\n",
+   "alter table test_mutability add column f11 json generated always as (json_array(f5 returning json)); -- error\n",
+   "alter table test_mutability add column f11 json generated always as (json_array(f6 returning json)); -- error\n",
+   "\n-- data type json doesn't have a default operator class for access method \"btree\" so\n-- we use a generated column to test whether the JSON_OBJECT expression is\n-- immutable\nalter table test_mutability add column f11 json generated always as (json_object('hello' value a returning json)); -- ok\n",
+   "alter table test_mutability add column f12 json generated always as (json_object('hello' value b returning json)); -- error\n",
+   "alter table test_mutability add column f12 json generated always as (json_object('hello' value c returning json)); -- error\n",
+   "alter table test_mutability add column f12 json generated always as (json_object('hello' value d returning json)); -- error\n",
+   "alter table test_mutability add column f12 json generated always as (json_object('hello' value f1 returning json)); -- error\n",
+   "alter table test_mutability add column f12 json generated always as (json_object('hello' value f2 returning json)); -- error\n",
+   "alter table test_mutability add column f12 json generated always as (json_object('hello' value f3 returning json)); -- error\n",
+   "alter table test_mutability add column f12 json generated always as (json_object('hello' value f4 returning json)); -- error\n",
+   "alter table test_mutability add column f12 json generated always as (json_object('hello' value f5 returning json)); -- error\n",
+   "alter table test_mutability add column f12 json generated always as (json_object('hello' value f6 returning json)); -- error\n",
+   "\ndrop table test_mutability;\n",
+   "drop domain d_comp1;\n",
+   "drop type comp3;\n",
+   "drop type mydomainrange;\n",
+   "drop domain mydomain;\n",
+   "drop type comp1;\n",
+   "\n-- Range/multirange with immutable subtype should be considered immutable\ncreate type range_int as range(subtype=int);\n",
+   "create table test_range_immutable(r range_int, m multirange_int);\n",
+   "create index on test_range_immutable(json_array(r returning jsonb)); -- ok\n",
+   "create index on test_range_immutable(json_array(m returning jsonb)); -- ok\n",
+   "create index on test_range_immutable(json_object('key' value r returning jsonb)); -- ok\n",
+   "create index on test_range_immutable(json_object('key' value m returning jsonb)); -- ok\n",
+   "drop table test_range_immutable;\n",
+   "drop type range_int;\n",
+   "\n-- IS JSON predicate\nSELECT NULL IS JSON;\n",
+   "SELECT NULL IS NOT JSON;\n",
+   "SELECT NULL::json IS JSON;\n",
+   "SELECT NULL::jsonb IS JSON;\n",
+   "SELECT NULL::text IS JSON;\n",
+   "SELECT NULL::bytea IS JSON;\n",
+   "SELECT NULL::int IS JSON;\n",
+   "\n-- IS JSON with domain types\nCREATE DOMAIN jd1 AS json CHECK ((VALUE ->'a')::text <> '3');\n",
+   "CREATE DOMAIN jd2 AS jsonb CHECK ((VALUE ->'a') = '1'::jsonb);\n",
+   "CREATE DOMAIN jd3 AS text CHECK (VALUE <> 'a');\n",
+   "CREATE DOMAIN jd4 AS bytea CHECK (VALUE <> '\\x61');\n",
+   "CREATE DOMAIN jd5 AS date CHECK (VALUE <> NULL);\n",
+   "\n-- NULLs through domains should return NULL (not error)\nSELECT NULL::jd1 IS JSON, NULL::jd2 IS JSON, NULL::jd3 IS JSON, NULL::jd4 IS JSON;\n",
+   "SELECT NULL::jd1 IS NOT JSON;\n",
+   "\n-- domain over unsupported base type should error\nSELECT NULL::jd5 IS JSON; -- error\n",
+   "SELECT NULL::jd5 IS JSON WITH UNIQUE KEYS; -- error\n",
+   "\n-- domain constraint violation during cast\nSELECT a::jd2 IS JSON WITH UNIQUE KEYS as col1 FROM (VALUES('{\"a\": 1, \"a\": 2}')) s(a); -- error\n",
+   "\n-- A user-defined string-category type with no implicit cast to text must\n-- produce a clean error rather than crash for IS JSON / JSON() input\n-- (per bug #19491).\nCREATE FUNCTION sqljson_mystr_in(cstring) RETURNS sqljson_mystr\n\tAS 'textin' LANGUAGE internal IMMUTABLE STRICT;\n",
+   "CREATE FUNCTION sqljson_mystr_out(sqljson_mystr) RETURNS cstring\n\tAS 'textout' LANGUAGE internal IMMUTABLE STRICT;\n",
+   "CREATE TYPE sqljson_mystr (\n\tINPUT = sqljson_mystr_in,\n\tOUTPUT = sqljson_mystr_out,\n\tLIKE = text,\n\tCATEGORY = 'S'\n);\n",
+   "SELECT '{\"a\":1}'::sqljson_mystr IS JSON;                -- error\n",
+   "SELECT JSON('{\"a\":1}'::sqljson_mystr WITH UNIQUE KEYS); -- error\n",
+   "-- An implicit cast to text lets the same query work normally.\nCREATE CAST (sqljson_mystr AS text) WITHOUT FUNCTION AS IMPLICIT;\n",
+   "SELECT '{\"a\":1}'::sqljson_mystr IS JSON;\n",
+   "\\set VERBOSITY terse\n",
+   "DROP TYPE sqljson_mystr CASCADE;\n",
+   "\\set VERBOSITY default\n"
+  ]
+ },
+ "oracle": {
+  "kind": "crash"
+ },
+ "claimed": {
+  "fixed_by": "7dd15325952fe85521b1fefea3ad39cf1b46e0c8",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- JSON()\nSELECT JSON();\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "SELECT JSON(NULL);\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SELECT JSON('{ \"a\" : 1 } ');\n",
+   "offset": 4
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "SELECT JSON('{ \"a\" : 1 } ' FORMAT JSON);\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "SELECT JSON('{ \"a\" : 1 } ' FORMAT JSON ENCODING UTF8);\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT JSON('{ \"a\" : 1 } '::bytea FORMAT JSON ENCODING UTF8);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "SELECT pg_typeof(JSON('{ \"a\" : 1 } '));\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nSELECT JSON('   1   '::json);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "SELECT JSON('   1   '::jsonb);\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SELECT JSON('   1   '::json WITH UNIQUE KEYS);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT JSON(123);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nSELECT JSON('{\"a\": 1, \"a\": 2}');\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT JSON('{\"a\": 1, \"a\": 2}' WITH UNIQUE KEYS);\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT JSON('{\"a\": 1, \"a\": 2}' WITHOUT UNIQUE KEYS);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nEXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123');\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123' FORMAT JSON);\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123'::bytea FORMAT JSON);\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123'::bytea FORMAT JSON ENCODING UTF8);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123' WITH UNIQUE KEYS);\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123' WITHOUT UNIQUE KEYS);\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nEXPLAIN (VERBOSE, COSTS OFF) SELECT JSON('123');\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT pg_typeof(JSON('123'));\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- JSON_SCALAR()\nSELECT JSON_SCALAR();\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "SELECT JSON_SCALAR(NULL);\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT JSON_SCALAR(NULL::int);\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT JSON_SCALAR(123);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT JSON_SCALAR(123.45);\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT JSON_SCALAR(123.45::numeric);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT JSON_SCALAR(true);\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT JSON_SCALAR(false);\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT JSON_SCALAR(' 123.45');\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT JSON_SCALAR('2020-06-07'::date);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT JSON_SCALAR('2020-06-07 01:02:03'::timestamp);\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT JSON_SCALAR('{}'::json);\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT JSON_SCALAR('{}'::jsonb);\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nEXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_SCALAR(123);\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_SCALAR('123');\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- JSON_SERIALIZE()\nSELECT JSON_SERIALIZE();\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SELECT JSON_SERIALIZE(NULL);\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT JSON_SERIALIZE(JSON('{ \"a\" : 1 } '));\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SELECT JSON_SERIALIZE('{ \"a\" : 1 } ');\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SELECT JSON_SERIALIZE('1');\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT JSON_SERIALIZE('1' FORMAT JSON);\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT JSON_SERIALIZE('{ \"a\" : 1 } ' RETURNING bytea);\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT JSON_SERIALIZE('{ \"a\" : 1 } ' RETURNING varchar);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT pg_typeof(JSON_SERIALIZE(NULL));\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- only string types or bytea allowed\nSELECT JSON_SERIALIZE('{ \"a\" : 1 } ' RETURNING jsonb);\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\n\nEXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_SERIALIZE('{}');\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_SERIALIZE('{}' RETURNING bytea);\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- JSON_OBJECT()\nSELECT JSON_OBJECT();\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT JSON_OBJECT(RETURNING json);\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT JSON_OBJECT(RETURNING json FORMAT JSON);\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SELECT JSON_OBJECT(RETURNING jsonb);\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT JSON_OBJECT(RETURNING jsonb FORMAT JSON);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT JSON_OBJECT(RETURNING text);\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT JSON_OBJECT(RETURNING text FORMAT JSON);\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT JSON_OBJECT(RETURNING text FORMAT JSON ENCODING UTF8);\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT JSON_OBJECT(RETURNING text FORMAT JSON ENCODING INVALID_ENCODING);\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT JSON_OBJECT(RETURNING bytea);\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON);\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON ENCODING UTF8);\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON ENCODING UTF16);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON ENCODING UTF32);\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nSELECT JSON_OBJECT('foo': NULL::int FORMAT JSON);\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SELECT JSON_OBJECT('foo': NULL::int FORMAT JSON ENCODING UTF8);\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "SELECT JSON_OBJECT('foo': NULL::json FORMAT JSON);\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SELECT JSON_OBJECT('foo': NULL::json FORMAT JSON ENCODING UTF8);\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "SELECT JSON_OBJECT('foo': NULL::jsonb FORMAT JSON);\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "SELECT JSON_OBJECT('foo': NULL::jsonb FORMAT JSON ENCODING UTF8);\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nSELECT JSON_OBJECT(NULL: 1);\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "SELECT JSON_OBJECT('a': 2 + 3);\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT JSON_OBJECT('a' VALUE 2 + 3);\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "--SELECT JSON_OBJECT(KEY 'a' VALUE 2 + 3);\nSELECT JSON_OBJECT('a' || 2: 1);\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "SELECT JSON_OBJECT(('a' || 2) VALUE 1);\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "--SELECT JSON_OBJECT('a' || 2 VALUE 1);\n--SELECT JSON_OBJECT(KEY 'a' || 2 VALUE 1);\nSELECT JSON_OBJECT('a': 2::text);\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SELECT JSON_OBJECT('a' VALUE 2::text);\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "--SELECT JSON_OBJECT(KEY 'a' VALUE 2::text);\nSELECT JSON_OBJECT(1::text: 2);\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT JSON_OBJECT((1::text) VALUE 2);\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "--SELECT JSON_OBJECT(1::text VALUE 2);\n--SELECT JSON_OBJECT(KEY 1::text VALUE 2);\nSELECT JSON_OBJECT(json '[1]': 123);\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "SELECT JSON_OBJECT(ARRAY[1,2,3]: 'aaa');\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\nSELECT JSON_OBJECT(\n\t'a': '123',\n\t1.23: 123,\n\t'c': json '[ 1,true,{ } ]',\n\t'd': jsonb '{ \"x\" : 123.45 }'\n);\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\nSELECT JSON_OBJECT(\n\t'a': '123',\n\t1.23: 123,\n\t'c': json '[ 1,true,{ } ]',\n\t'd': jsonb '{ \"x\" : 123.45 }'\n\tRETURNING jsonb\n);\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\n/*\nSELECT JSON_OBJECT(\n\t'a': '123',\n\tKEY 1.23 VALUE 123,\n\t'c' VALUE json '[1, true, {}]'\n);\n*/\n\nSELECT JSON_OBJECT('a': '123', 'b': JSON_OBJECT('a': 111, 'b': 'aaa'));\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT JSON_OBJECT('a': '123', 'b': JSON_OBJECT('a': 111, 'b': 'aaa' RETURNING jsonb));\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\nSELECT JSON_OBJECT('a': JSON_OBJECT('b': 1 RETURNING text));\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "SELECT JSON_OBJECT('a': JSON_OBJECT('b': 1 RETURNING text) FORMAT JSON);\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "SELECT JSON_OBJECT('a': JSON_OBJECT('b': 1 RETURNING bytea));\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "SELECT JSON_OBJECT('a': JSON_OBJECT('b': 1 RETURNING bytea) FORMAT JSON);\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\nSELECT JSON_OBJECT('a': '1', 'b': NULL, 'c': 2);\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SELECT JSON_OBJECT('a': '1', 'b': NULL, 'c': 2 NULL ON NULL);\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SELECT JSON_OBJECT('a': '1', 'b': NULL, 'c': 2 ABSENT ON NULL);\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\nSELECT JSON_OBJECT(1: 1, '2': NULL, '3': 1, repeat('x', 1000): 1, 2: repeat('a', 100) WITH UNIQUE);\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\nSELECT JSON_OBJECT(1: 1, '1': NULL WITH UNIQUE);\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "SELECT JSON_OBJECT(1: 1, '1': NULL ABSENT ON NULL WITH UNIQUE);\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "SELECT JSON_OBJECT(1: 1, '1': NULL NULL ON NULL WITH UNIQUE RETURNING jsonb);\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "SELECT JSON_OBJECT(1: 1, '1': NULL ABSENT ON NULL WITH UNIQUE RETURNING jsonb);\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\nSELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 NULL ON NULL WITH UNIQUE);\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITH UNIQUE);\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITHOUT UNIQUE);\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITH UNIQUE RETURNING jsonb);\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITHOUT UNIQUE RETURNING jsonb);\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "SELECT JSON_OBJECT(1: 1, '2': NULL, '3': 1, 4: NULL, '5': 'a' ABSENT ON NULL WITH UNIQUE RETURNING jsonb);\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\n-- BUG: https://postgr.es/m/CADXhmgTJtJZK9A3Na_ry%2BXrq-ghjcejBRhcRMzWZvbd__QdgJA%40mail.gmail.com\n-- datum_to_jsonb_internal() didn't catch keys that are casts instead of a simple scalar\nCREATE TYPE mood AS ENUM ('happy', 'sad', 'neutral');\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "CREATE FUNCTION mood_to_json(mood) RETURNS json AS $$\n  SELECT to_json($1::text);\n$$ LANGUAGE sql IMMUTABLE;\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "CREATE CAST (mood AS json) WITH FUNCTION mood_to_json(mood) AS IMPLICIT;\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "SELECT JSON_OBJECT('happy'::mood: '123'::jsonb);\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "DROP CAST (mood AS json);\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "DROP FUNCTION mood_to_json;\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "DROP TYPE mood;\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\n-- JSON_ARRAY()\nSELECT JSON_ARRAY();\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "SELECT JSON_ARRAY(RETURNING json);\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "SELECT JSON_ARRAY(RETURNING json FORMAT JSON);\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "SELECT JSON_ARRAY(RETURNING jsonb);\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "SELECT JSON_ARRAY(RETURNING jsonb FORMAT JSON);\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "SELECT JSON_ARRAY(RETURNING text);\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "SELECT JSON_ARRAY(RETURNING text FORMAT JSON);\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "SELECT JSON_ARRAY(RETURNING text FORMAT JSON ENCODING UTF8);\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "SELECT JSON_ARRAY(RETURNING text FORMAT JSON ENCODING INVALID_ENCODING);\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "SELECT JSON_ARRAY(RETURNING bytea);\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "SELECT JSON_ARRAY(RETURNING bytea FORMAT JSON);\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "SELECT JSON_ARRAY(RETURNING bytea FORMAT JSON ENCODING UTF8);\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "SELECT JSON_ARRAY(RETURNING bytea FORMAT JSON ENCODING UTF16);\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "SELECT JSON_ARRAY(RETURNING bytea FORMAT JSON ENCODING UTF32);\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\nSELECT JSON_ARRAY('aaa', 111, true, array[1,2,3], NULL, json '{\"a\": [1]}', jsonb '[\"a\",3]');\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\nSELECT JSON_ARRAY('a',  NULL, 'b' NULL   ON NULL);\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "SELECT JSON_ARRAY('a',  NULL, 'b' ABSENT ON NULL);\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "SELECT JSON_ARRAY(NULL, NULL, 'b' ABSENT ON NULL);\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "SELECT JSON_ARRAY('a',  NULL, 'b' NULL   ON NULL RETURNING jsonb);\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "SELECT JSON_ARRAY('a',  NULL, 'b' ABSENT ON NULL RETURNING jsonb);\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "SELECT JSON_ARRAY(NULL, NULL, 'b' ABSENT ON NULL RETURNING jsonb);\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\nSELECT JSON_ARRAY(JSON_ARRAY('{ \"a\" : 123 }' RETURNING text));\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "SELECT JSON_ARRAY(JSON_ARRAY('{ \"a\" : 123 }' FORMAT JSON RETURNING text));\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "SELECT JSON_ARRAY(JSON_ARRAY('{ \"a\" : 123 }' FORMAT JSON RETURNING text) FORMAT JSON);\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "\n-- JSON_ARRAY(subquery)\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i));\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "SELECT JSON_ARRAY(SELECT i FROM (VALUES (NULL::int[]), ('{1,2}'), (NULL), (NULL), ('{3,4}'), (NULL)) foo(i));\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "SELECT JSON_ARRAY(SELECT i FROM (VALUES (NULL::int[]), ('{1,2}'), (NULL), (NULL), ('{3,4}'), (NULL)) foo(i) RETURNING jsonb);\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "--SELECT JSON_ARRAY(SELECT i FROM (VALUES (NULL::int[]), ('{1,2}'), (NULL), (NULL), ('{3,4}'), (NULL)) foo(i) NULL ON NULL);\n--SELECT JSON_ARRAY(SELECT i FROM (VALUES (NULL::int[]), ('{1,2}'), (NULL), (NULL), ('{3,4}'), (NULL)) foo(i) NULL ON NULL RETURNING jsonb);\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (3), (1), (NULL), (2)) foo(i) ORDER BY i);\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "SELECT JSON_ARRAY(WITH x AS (SELECT 1) VALUES (TRUE));\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\n-- JSON_ARRAY(subquery) with empty result set\nSELECT JSON_ARRAY(SELECT 1 WHERE FALSE);\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "SELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) WHERE i > 4);\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "\n-- JSON_ARRAY(subquery) with a correlated subquery in the WHERE clause\nSELECT * FROM (VALUES (1), (2), (NULL), (4)) t1(a)\nWHERE JSON_ARRAY(\n    SELECT b FROM (VALUES (1), (2), (3)) t2(b) WHERE b = t1.a\n    RETURNING jsonb\n) = '[]'::jsonb;\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "\n-- JSON_ARRAY(subquery) RETURNING with a length-restricted output type\n-- Should fail\nSELECT JSON_ARRAY(SELECT 1 RETURNING varchar(1));\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "SELECT JSON_ARRAY(SELECT 1 WHERE FALSE RETURNING varchar(1));\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "-- Should work\nSELECT JSON_ARRAY(SELECT 1 RETURNING varchar(3));\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "SELECT JSON_ARRAY(SELECT 1 WHERE FALSE RETURNING varchar(2));\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "\n-- Should fail\nSELECT JSON_ARRAY(SELECT FROM (VALUES (1)) foo(i));\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "SELECT JSON_ARRAY(SELECT i, i FROM (VALUES (1)) foo(i));\n",
+   "offset": 226
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "SELECT JSON_ARRAY(SELECT * FROM (VALUES (1, 2)) foo(i, j));\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "\n-- JSON_ARRAYAGG()\nSELECT\tJSON_ARRAYAGG(i) IS NULL,\n\t\tJSON_ARRAYAGG(i RETURNING jsonb) IS NULL\nFROM generate_series(1, 0) i;\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "\nSELECT\tJSON_ARRAYAGG(i),\n\t\tJSON_ARRAYAGG(i RETURNING jsonb)\nFROM generate_series(1, 5) i;\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "\nSELECT JSON_ARRAYAGG(i ORDER BY i DESC)\nFROM generate_series(1, 5) i;\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "\nSELECT JSON_ARRAYAGG(i::text::json)\nFROM generate_series(1, 5) i;\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "\nSELECT JSON_ARRAYAGG(JSON_ARRAY(i, i + 1 RETURNING text) FORMAT JSON)\nFROM generate_series(1, 5) i;\n",
+   "offset": 243
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "\nSELECT\tJSON_ARRAYAGG(NULL),\n\t\tJSON_ARRAYAGG(NULL RETURNING jsonb)\nFROM generate_series(1, 5);\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "\nSELECT\tJSON_ARRAYAGG(NULL NULL ON NULL),\n\t\tJSON_ARRAYAGG(NULL NULL ON NULL RETURNING jsonb)\nFROM generate_series(1, 5);\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "\n\\x\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "SELECT\n\tJSON_ARRAYAGG(bar) as no_options,\n\tJSON_ARRAYAGG(bar RETURNING jsonb) as returning_jsonb,\n\tJSON_ARRAYAGG(bar ABSENT ON NULL) as absent_on_null,\n\tJSON_ARRAYAGG(bar ABSENT ON NULL RETURNING jsonb) as absentonnull_returning_jsonb,\n\tJSON_ARRAYAGG(bar NULL ON NULL) as null_on_null,\n\tJSON_ARRAYAGG(bar NULL ON NULL RETURNING jsonb) as nullonnull_returning_jsonb,\n\tJSON_ARRAYAGG(foo) as row_no_options,\n\tJSON_ARRAYAGG(foo RETURNING jsonb) as row_returning_jsonb,\n\tJSON_ARRAYAGG(foo ORDER BY bar) FILTER (WHERE bar > 2) as row_filtered_agg,\n\tJSON_ARRAYAGG(foo ORDER BY bar RETURNING jsonb) FILTER (WHERE bar > 2) as row_filtered_agg_returning_jsonb\nFROM\n\t(VALUES (NULL), (3), (1), (NULL), (NULL), (5), (2), (4), (NULL)) foo(bar);\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "\\x\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "\nSELECT\n\tbar, JSON_ARRAYAGG(bar) FILTER (WHERE bar > 2) OVER (PARTITION BY foo.bar % 2)\nFROM\n\t(VALUES (NULL), (3), (1), (NULL), (NULL), (5), (2), (4), (NULL), (5), (4)) foo(bar);\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "\n-- JSON_OBJECTAGG()\nSELECT\tJSON_OBJECTAGG('key': 1) IS NULL,\n\t\tJSON_OBJECTAGG('key': 1 RETURNING jsonb) IS NULL\nWHERE FALSE;\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "\nSELECT JSON_OBJECTAGG(NULL: 1);\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "\nSELECT JSON_OBJECTAGG(NULL: 1 RETURNING jsonb);\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "\nSELECT\n\tJSON_OBJECTAGG(i: i),\n--\tJSON_OBJECTAGG(i VALUE i),\n--\tJSON_OBJECTAGG(KEY i VALUE i),\n\tJSON_OBJECTAGG(i: i RETURNING jsonb)\nFROM\n\tgenerate_series(1, 5) i;\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "\nSELECT\n\tJSON_OBJECTAGG(k: v),\n\tJSON_OBJECTAGG(k: v NULL ON NULL),\n\tJSON_OBJECTAGG(k: v ABSENT ON NULL),\n\tJSON_OBJECTAGG(k: v RETURNING jsonb),\n\tJSON_OBJECTAGG(k: v NULL ON NULL RETURNING jsonb),\n\tJSON_OBJECTAGG(k: v ABSENT ON NULL RETURNING jsonb)\nFROM\n\t(VALUES (1, 1), (1, NULL), (2, NULL), (3, 3)) foo(k, v);\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "\nSELECT JSON_OBJECTAGG(k: v WITH UNIQUE KEYS)\nFROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v);\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "\nSELECT JSON_OBJECTAGG(k: v ABSENT ON NULL WITH UNIQUE KEYS)\nFROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v);\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "\nSELECT JSON_OBJECTAGG(k: v ABSENT ON NULL WITH UNIQUE KEYS)\nFROM (VALUES (1, 1), (0, NULL), (3, NULL), (2, 2), (4, NULL)) foo(k, v);\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "\nSELECT JSON_OBJECTAGG(k: v WITH UNIQUE KEYS RETURNING jsonb)\nFROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v);\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "\nSELECT JSON_OBJECTAGG(k: v ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)\nFROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v);\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "\nSELECT JSON_OBJECTAGG(k: v ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)\nFROM (VALUES (1, 1), (0, NULL),(4, null), (5, null),(6, null),(2, 2)) foo(k, v);\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "\nSELECT JSON_OBJECTAGG(mod(i,100): (i)::text FORMAT JSON WITH UNIQUE)\nFROM generate_series(0, 199) i;\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "\n-- Test JSON_OBJECT deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_OBJECT('foo' : '1' FORMAT JSON, 'bar' : 'baz' RETURNING json);\n",
+   "offset": 323
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "\nCREATE VIEW json_object_view AS\nSELECT JSON_OBJECT('foo' : '1' FORMAT JSON, 'bar' : 'baz' RETURNING json);\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "\n\\sv json_object_view\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "\nDROP VIEW json_object_view;\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v WITH UNIQUE KEYS) OVER (ORDER BY k)\nFROM (VALUES (1,1), (2,2)) a(k,v);\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v WITH UNIQUE KEYS) OVER (ORDER BY k)\nFROM (VALUES (1,1), (1,2), (2,2)) a(k,v);\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v ABSENT ON NULL WITH UNIQUE KEYS)\n   OVER (ORDER BY k)\nFROM (VALUES (1,1), (1,null), (2,2)) a(k,v);\n",
+   "offset": 340
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v ABSENT ON NULL)\nOVER (ORDER BY k)\nFROM (VALUES (1,1), (1,null), (2,2)) a(k,v);\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "\nSELECT to_json(a) AS a, JSON_OBJECTAGG(k : v ABSENT ON NULL)\nOVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)\nFROM (VALUES (1,1), (1,null), (2,2)) a(k,v);\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "\n-- Test JSON_ARRAY deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAY('1' FORMAT JSON, 2 RETURNING json);\n",
+   "offset": 352
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "\nCREATE VIEW json_array_view AS\nSELECT JSON_ARRAY('1' FORMAT JSON, 2 RETURNING json);\n",
+   "offset": 356
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "\n\\sv json_array_view\n",
+   "offset": 359
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "\nDROP VIEW json_array_view;\n",
+   "offset": 361
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "\n-- Test JSON_OBJECTAGG deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_OBJECTAGG(i: ('111' || i)::bytea FORMAT JSON WITH UNIQUE RETURNING text) FILTER (WHERE i > 3)\nFROM generate_series(1,5) i;\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_OBJECTAGG(i: ('111' || i)::bytea FORMAT JSON WITH UNIQUE RETURNING text) OVER (PARTITION BY i % 2)\nFROM generate_series(1,5) i;\n",
+   "offset": 368
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "\nCREATE VIEW json_objectagg_view AS\nSELECT JSON_OBJECTAGG(i: ('111' || i)::bytea FORMAT JSON WITH UNIQUE RETURNING text) FILTER (WHERE i > 3)\nFROM generate_series(1,5) i;\n",
+   "offset": 372
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "\n\\sv json_objectagg_view\n",
+   "offset": 376
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "\nDROP VIEW json_objectagg_view;\n",
+   "offset": 378
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "\n-- Test JSON_ARRAYAGG deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAYAGG(('111' || i)::bytea FORMAT JSON NULL ON NULL RETURNING text) FILTER (WHERE i > 3)\nFROM generate_series(1,5) i;\n",
+   "offset": 380
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAYAGG(('111' || i)::bytea FORMAT JSON NULL ON NULL RETURNING text) OVER (PARTITION BY i % 2)\nFROM generate_series(1,5) i;\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "\nCREATE VIEW json_arrayagg_view AS\nSELECT JSON_ARRAYAGG(('111' || i)::bytea FORMAT JSON NULL ON NULL RETURNING text) FILTER (WHERE i > 3)\nFROM generate_series(1,5) i;\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "\n\\sv json_arrayagg_view\n",
+   "offset": 393
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "\nDROP VIEW json_arrayagg_view;\n",
+   "offset": 395
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "\n-- Test JSON_ARRAY(subquery) deparsing\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) RETURNING jsonb);\n",
+   "offset": 397
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "\nCREATE VIEW json_array_subquery_view AS\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) RETURNING jsonb);\n",
+   "offset": 401
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "\n\\sv json_array_subquery_view\n",
+   "offset": 404
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) ORDER BY i LIMIT 3 RETURNING jsonb);\n",
+   "offset": 406
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "\nCREATE OR REPLACE VIEW json_array_subquery_view AS\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) ORDER BY i LIMIT 3 RETURNING jsonb);\n",
+   "offset": 409
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "\n\\sv json_array_subquery_view\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "\nDROP VIEW json_array_subquery_view;\n",
+   "offset": 414
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM (VALUES (1), (2), (NULL), (4)) t1(a)\nWHERE JSON_ARRAY(\n    SELECT b FROM (VALUES (1), (2), (3)) t2(b) WHERE b = t1.a\n    RETURNING jsonb\n) = '[]'::jsonb;\n",
+   "offset": 416
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "\nCREATE VIEW json_array_subquery_view AS\nSELECT * FROM (VALUES (1), (2), (NULL), (4)) t1(a)\nWHERE JSON_ARRAY(\n    SELECT b FROM (VALUES (1), (2), (3)) t2(b) WHERE b = t1.a\n    RETURNING jsonb\n) = '[]'::jsonb;\n",
+   "offset": 423
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "\n\\sv json_array_subquery_view\n",
+   "offset": 430
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "\nDROP VIEW json_array_subquery_view;\n",
+   "offset": 432
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "\n-- JSON_ARRAY(subquery) with RETURNING text\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) RETURNING text);\n",
+   "offset": 434
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "\nCREATE VIEW json_array_subquery_view AS\nSELECT JSON_ARRAY(SELECT i FROM (VALUES (1), (2), (NULL), (4)) foo(i) RETURNING text);\n",
+   "offset": 438
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "\n\\sv json_array_subquery_view\n",
+   "offset": 441
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "\nDROP VIEW json_array_subquery_view;\n",
+   "offset": 443
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "\n-- Test mutability of JSON_OBJECTAGG, JSON_ARRAYAGG, JSON_ARRAY, JSON_OBJECT\ncreate type comp1 as (a int, b date);\n",
+   "offset": 445
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "create domain d_comp1 as comp1;\n",
+   "offset": 448
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "create domain mydomain as timestamptz;\n",
+   "offset": 449
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "create type mydomainrange as range(subtype=mydomain);\n",
+   "offset": 450
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "create type comp3 as (a int, b mydomainrange);\n",
+   "offset": 451
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "create table test_mutability(\n\ta text[], b timestamp, c timestamptz,\n\td date, f1 comp1[], f2 timestamp[],\n\tf3 d_comp1[],\n\tf4 mydomainrange[],\n\tf5 comp3,\n\tf6 mydomainmultirange);\n",
+   "offset": 452
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "\n-- JSON_OBJECTAGG, JSON_ARRAYAGG are aggregate functions, cannot be used in index\ncreate index xx on test_mutability(json_objectagg(a: b absent on null with unique keys returning jsonb));\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "create index xx on test_mutability(json_objectagg(a: b absent on null with unique keys returning json));\n",
+   "offset": 462
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "create index xx on test_mutability(json_arrayagg(a returning jsonb));\n",
+   "offset": 463
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "create index xx on test_mutability(json_arrayagg(a returning json));\n",
+   "offset": 464
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "\n-- jsonb: create expression index via json_array\ncreate index on test_mutability(json_array(a returning jsonb)); -- ok\n",
+   "offset": 465
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "create index on test_mutability(json_array(b returning jsonb)); -- error\n",
+   "offset": 468
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "create index on test_mutability(json_array(c returning jsonb)); -- error\n",
+   "offset": 469
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "create index on test_mutability(json_array(d returning jsonb)); -- error\n",
+   "offset": 470
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "create index on test_mutability(json_array(f1 returning jsonb)); -- error\n",
+   "offset": 471
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "create index on test_mutability(json_array(f2 returning jsonb)); -- error\n",
+   "offset": 472
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "create index on test_mutability(json_array(f3 returning jsonb)); -- error\n",
+   "offset": 473
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "create index on test_mutability(json_array(f4 returning jsonb)); -- error\n",
+   "offset": 474
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "create index on test_mutability(json_array(f5 returning jsonb)); -- error\n",
+   "offset": 475
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "create index on test_mutability(json_array(f6 returning jsonb)); -- error\n",
+   "offset": 476
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "\n-- jsonb: create expression index via json_object\ncreate index on test_mutability(json_object('hello' value a returning jsonb)); -- ok\n",
+   "offset": 477
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "create index on test_mutability(json_object('hello' value b returning jsonb)); -- error\n",
+   "offset": 480
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "create index on test_mutability(json_object('hello' value c returning jsonb)); -- error\n",
+   "offset": 481
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "create index on test_mutability(json_object('hello' value d returning jsonb)); -- error\n",
+   "offset": 482
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "create index on test_mutability(json_object('hello' value f1 returning jsonb)); -- error\n",
+   "offset": 483
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "create index on test_mutability(json_object('hello' value f2 returning jsonb)); -- error\n",
+   "offset": 484
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "create index on test_mutability(json_object('hello' value f3 returning jsonb)); -- error\n",
+   "offset": 485
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "create index on test_mutability(json_object('hello' value f4 returning jsonb)); -- error\n",
+   "offset": 486
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "create index on test_mutability(json_object('hello' value f5 returning jsonb)); -- error\n",
+   "offset": 487
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "create index on test_mutability(json_object('hello' value f6 returning jsonb)); -- error\n",
+   "offset": 488
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "\n-- data type json doesn't have a default operator class for access method \"btree\" so\n-- we use a generated column to test whether the JSON_ARRAY expression is\n-- immutable\nalter table test_mutability add column f10 json generated always as (json_array(a returning json)); -- ok\n",
+   "offset": 489
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "alter table test_mutability add column f11 json generated always as (json_array(b returning json)); -- error\n",
+   "offset": 494
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "alter table test_mutability add column f11 json generated always as (json_array(c returning json)); -- error\n",
+   "offset": 495
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "alter table test_mutability add column f11 json generated always as (json_array(d returning json)); -- error\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "alter table test_mutability add column f11 json generated always as (json_array(f1 returning json)); -- error\n",
+   "offset": 497
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "alter table test_mutability add column f11 json generated always as (json_array(f2 returning json)); -- error\n",
+   "offset": 498
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "alter table test_mutability add column f11 json generated always as (json_array(f3 returning json)); -- error\n",
+   "offset": 499
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "alter table test_mutability add column f11 json generated always as (json_array(f4 returning json)); -- error\n",
+   "offset": 500
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "alter table test_mutability add column f11 json generated always as (json_array(f5 returning json)); -- error\n",
+   "offset": 501
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "alter table test_mutability add column f11 json generated always as (json_array(f6 returning json)); -- error\n",
+   "offset": 502
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "\n-- data type json doesn't have a default operator class for access method \"btree\" so\n-- we use a generated column to test whether the JSON_OBJECT expression is\n-- immutable\nalter table test_mutability add column f11 json generated always as (json_object('hello' value a returning json)); -- ok\n",
+   "offset": 503
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "alter table test_mutability add column f12 json generated always as (json_object('hello' value b returning json)); -- error\n",
+   "offset": 508
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "alter table test_mutability add column f12 json generated always as (json_object('hello' value c returning json)); -- error\n",
+   "offset": 509
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "alter table test_mutability add column f12 json generated always as (json_object('hello' value d returning json)); -- error\n",
+   "offset": 510
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "alter table test_mutability add column f12 json generated always as (json_object('hello' value f1 returning json)); -- error\n",
+   "offset": 511
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "alter table test_mutability add column f12 json generated always as (json_object('hello' value f2 returning json)); -- error\n",
+   "offset": 512
+  },
+  {
+   "part": "steps",
+   "index": 255,
+   "span": "alter table test_mutability add column f12 json generated always as (json_object('hello' value f3 returning json)); -- error\n",
+   "offset": 513
+  },
+  {
+   "part": "steps",
+   "index": 256,
+   "span": "alter table test_mutability add column f12 json generated always as (json_object('hello' value f4 returning json)); -- error\n",
+   "offset": 514
+  },
+  {
+   "part": "steps",
+   "index": 257,
+   "span": "alter table test_mutability add column f12 json generated always as (json_object('hello' value f5 returning json)); -- error\n",
+   "offset": 515
+  },
+  {
+   "part": "steps",
+   "index": 258,
+   "span": "alter table test_mutability add column f12 json generated always as (json_object('hello' value f6 returning json)); -- error\n",
+   "offset": 516
+  },
+  {
+   "part": "steps",
+   "index": 259,
+   "span": "\ndrop table test_mutability;\n",
+   "offset": 517
+  },
+  {
+   "part": "steps",
+   "index": 260,
+   "span": "drop domain d_comp1;\n",
+   "offset": 519
+  },
+  {
+   "part": "steps",
+   "index": 261,
+   "span": "drop type comp3;\n",
+   "offset": 520
+  },
+  {
+   "part": "steps",
+   "index": 262,
+   "span": "drop type mydomainrange;\n",
+   "offset": 521
+  },
+  {
+   "part": "steps",
+   "index": 263,
+   "span": "drop domain mydomain;\n",
+   "offset": 522
+  },
+  {
+   "part": "steps",
+   "index": 264,
+   "span": "drop type comp1;\n",
+   "offset": 523
+  },
+  {
+   "part": "steps",
+   "index": 265,
+   "span": "\n-- Range/multirange with immutable subtype should be considered immutable\ncreate type range_int as range(subtype=int);\n",
+   "offset": 524
+  },
+  {
+   "part": "steps",
+   "index": 266,
+   "span": "create table test_range_immutable(r range_int, m multirange_int);\n",
+   "offset": 527
+  },
+  {
+   "part": "steps",
+   "index": 267,
+   "span": "create index on test_range_immutable(json_array(r returning jsonb)); -- ok\n",
+   "offset": 528
+  },
+  {
+   "part": "steps",
+   "index": 268,
+   "span": "create index on test_range_immutable(json_array(m returning jsonb)); -- ok\n",
+   "offset": 529
+  },
+  {
+   "part": "steps",
+   "index": 269,
+   "span": "create index on test_range_immutable(json_object('key' value r returning jsonb)); -- ok\n",
+   "offset": 530
+  },
+  {
+   "part": "steps",
+   "index": 270,
+   "span": "create index on test_range_immutable(json_object('key' value m returning jsonb)); -- ok\n",
+   "offset": 531
+  },
+  {
+   "part": "steps",
+   "index": 271,
+   "span": "drop table test_range_immutable;\n",
+   "offset": 532
+  },
+  {
+   "part": "steps",
+   "index": 272,
+   "span": "drop type range_int;\n",
+   "offset": 533
+  },
+  {
+   "part": "steps",
+   "index": 273,
+   "span": "\n-- IS JSON predicate\nSELECT NULL IS JSON;\n",
+   "offset": 534
+  },
+  {
+   "part": "steps",
+   "index": 274,
+   "span": "SELECT NULL IS NOT JSON;\n",
+   "offset": 537
+  },
+  {
+   "part": "steps",
+   "index": 275,
+   "span": "SELECT NULL::json IS JSON;\n",
+   "offset": 538
+  },
+  {
+   "part": "steps",
+   "index": 276,
+   "span": "SELECT NULL::jsonb IS JSON;\n",
+   "offset": 539
+  },
+  {
+   "part": "steps",
+   "index": 277,
+   "span": "SELECT NULL::text IS JSON;\n",
+   "offset": 540
+  },
+  {
+   "part": "steps",
+   "index": 278,
+   "span": "SELECT NULL::bytea IS JSON;\n",
+   "offset": 541
+  },
+  {
+   "part": "steps",
+   "index": 279,
+   "span": "SELECT NULL::int IS JSON;\n",
+   "offset": 542
+  },
+  {
+   "part": "steps",
+   "index": 280,
+   "span": "\n-- IS JSON with domain types\nCREATE DOMAIN jd1 AS json CHECK ((VALUE ->'a')::text <> '3');\n",
+   "offset": 543
+  },
+  {
+   "part": "steps",
+   "index": 281,
+   "span": "CREATE DOMAIN jd2 AS jsonb CHECK ((VALUE ->'a') = '1'::jsonb);\n",
+   "offset": 546
+  },
+  {
+   "part": "steps",
+   "index": 282,
+   "span": "CREATE DOMAIN jd3 AS text CHECK (VALUE <> 'a');\n",
+   "offset": 547
+  },
+  {
+   "part": "steps",
+   "index": 283,
+   "span": "CREATE DOMAIN jd4 AS bytea CHECK (VALUE <> '\\x61');\n",
+   "offset": 548
+  },
+  {
+   "part": "steps",
+   "index": 284,
+   "span": "CREATE DOMAIN jd5 AS date CHECK (VALUE <> NULL);\n",
+   "offset": 549
+  },
+  {
+   "part": "steps",
+   "index": 285,
+   "span": "\n-- NULLs through domains should return NULL (not error)\nSELECT NULL::jd1 IS JSON, NULL::jd2 IS JSON, NULL::jd3 IS JSON, NULL::jd4 IS JSON;\n",
+   "offset": 550
+  },
+  {
+   "part": "steps",
+   "index": 286,
+   "span": "SELECT NULL::jd1 IS NOT JSON;\n",
+   "offset": 553
+  },
+  {
+   "part": "steps",
+   "index": 287,
+   "span": "\n-- domain over unsupported base type should error\nSELECT NULL::jd5 IS JSON; -- error\n",
+   "offset": 554
+  },
+  {
+   "part": "steps",
+   "index": 288,
+   "span": "SELECT NULL::jd5 IS JSON WITH UNIQUE KEYS; -- error\n",
+   "offset": 557
+  },
+  {
+   "part": "steps",
+   "index": 289,
+   "span": "\n-- domain constraint violation during cast\nSELECT a::jd2 IS JSON WITH UNIQUE KEYS as col1 FROM (VALUES('{\"a\": 1, \"a\": 2}')) s(a); -- error\n",
+   "offset": 558
+  },
+  {
+   "part": "steps",
+   "index": 290,
+   "span": "\n-- A user-defined string-category type with no implicit cast to text must\n-- produce a clean error rather than crash for IS JSON / JSON() input\n-- (per bug #19491).\nCREATE FUNCTION sqljson_mystr_in(cstring) RETURNS sqljson_mystr\n\tAS 'textin' LANGUAGE internal IMMUTABLE STRICT;\n",
+   "offset": 561
+  },
+  {
+   "part": "steps",
+   "index": 291,
+   "span": "CREATE FUNCTION sqljson_mystr_out(sqljson_mystr) RETURNS cstring\n\tAS 'textout' LANGUAGE internal IMMUTABLE STRICT;\n",
+   "offset": 567
+  },
+  {
+   "part": "steps",
+   "index": 292,
+   "span": "CREATE TYPE sqljson_mystr (\n\tINPUT = sqljson_mystr_in,\n\tOUTPUT = sqljson_mystr_out,\n\tLIKE = text,\n\tCATEGORY = 'S'\n);\n",
+   "offset": 569
+  },
+  {
+   "part": "steps",
+   "index": 293,
+   "span": "SELECT '{\"a\":1}'::sqljson_mystr IS JSON;                -- error\n",
+   "offset": 575
+  },
+  {
+   "part": "steps",
+   "index": 294,
+   "span": "SELECT JSON('{\"a\":1}'::sqljson_mystr WITH UNIQUE KEYS); -- error\n",
+   "offset": 576
+  },
+  {
+   "part": "steps",
+   "index": 295,
+   "span": "-- An implicit cast to text lets the same query work normally.\nCREATE CAST (sqljson_mystr AS text) WITHOUT FUNCTION AS IMPLICIT;\n",
+   "offset": 577
+  },
+  {
+   "part": "steps",
+   "index": 296,
+   "span": "SELECT '{\"a\":1}'::sqljson_mystr IS JSON;\n",
+   "offset": 579
+  },
+  {
+   "part": "steps",
+   "index": 297,
+   "span": "\\set VERBOSITY terse\n",
+   "offset": 580
+  },
+  {
+   "part": "steps",
+   "index": 298,
+   "span": "DROP TYPE sqljson_mystr CASCADE;\n",
+   "offset": 581
+  },
+  {
+   "part": "steps",
+   "index": 299,
+   "span": "\\set VERBOSITY default\n",
+   "offset": 582
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/sqljson.out\", \"first_judged_line\": 561, \"judged_steps\": [290, 291, 292, 293, 294, 295, 296, 297, 298, 299], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [], \"set\": \"kcrash\", \"steps_lines\": [1, 582], \"test_file\": \"src/test/regress/sql/sqljson.sql\", \"unechoed_steps\": []}"
+}

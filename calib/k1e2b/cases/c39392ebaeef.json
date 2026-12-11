@@ -1,0 +1,721 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-c39392ebaeef",
+ "source": {
+  "kind": "git",
+  "commit": "c39392ebaeeff7dafbc255844bcc605aaef01d7d",
+  "date": "2025-02-19T10:02:32+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix freeing a child join's SpecialJoinInfo",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- PARTITION_JOIN\n-- Test partitionwise join between partitioned tables\n--\n\n-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join to true;\n",
+   "\n--\n-- partitioned by a single column\n--\nCREATE TABLE prt1 (a int, b int, c varchar) PARTITION BY RANGE(a);\n",
+   "CREATE TABLE prt1_p1 PARTITION OF prt1 FOR VALUES FROM (0) TO (250);\n",
+   "CREATE TABLE prt1_p3 PARTITION OF prt1 FOR VALUES FROM (500) TO (600);\n",
+   "CREATE TABLE prt1_p2 PARTITION OF prt1 FOR VALUES FROM (250) TO (500);\n",
+   "INSERT INTO prt1 SELECT i, i % 25, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 2 = 0;\n",
+   "CREATE INDEX iprt1_p1_a on prt1_p1(a);\n",
+   "CREATE INDEX iprt1_p2_a on prt1_p2(a);\n",
+   "CREATE INDEX iprt1_p3_a on prt1_p3(a);\n",
+   "ANALYZE prt1;\n",
+   "\nCREATE TABLE prt2 (a int, b int, c varchar) PARTITION BY RANGE(b);\n",
+   "CREATE TABLE prt2_p1 PARTITION OF prt2 FOR VALUES FROM (0) TO (250);\n",
+   "CREATE TABLE prt2_p2 PARTITION OF prt2 FOR VALUES FROM (250) TO (500);\n",
+   "CREATE TABLE prt2_p3 PARTITION OF prt2 FOR VALUES FROM (500) TO (600);\n",
+   "INSERT INTO prt2 SELECT i % 25, i, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 3 = 0;\n",
+   "CREATE INDEX iprt2_p1_b on prt2_p1(b);\n",
+   "CREATE INDEX iprt2_p2_b on prt2_p2(b);\n",
+   "CREATE INDEX iprt2_p3_b on prt2_p3(b);\n",
+   "ANALYZE prt2;\n",
+   "\n-- inner join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- inner join with partially-redundant join clauses\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n",
+   "\n-- left outer join, 3-way\nEXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n",
+   "SELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n",
+   "\n-- left outer join, with whole-row reference; partitionwise join does not apply\nEXPLAIN (COSTS OFF)\nSELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- right outer join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- full outer join, with placeholder vars\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n",
+   "\n-- Join with pruned partitions from joining relations\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- Semi-join\nEXPLAIN (COSTS OFF)\nSELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n",
+   "SELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n",
+   "\n-- Anti-join with aggregates\nEXPLAIN (COSTS OFF)\nSELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n",
+   "SELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n",
+   "\n-- lateral reference\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n",
+   "SELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n",
+   "SELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.a) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n",
+   "\n-- lateral reference in sample scan\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 JOIN LATERAL\n\t\t\t  (SELECT * FROM prt1 t2 TABLESAMPLE SYSTEM (t1.a) REPEATABLE(t1.b)) s\n\t\t\t  ON t1.a = s.a;\n",
+   "\n-- lateral reference in scan's restriction clauses\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n",
+   "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n",
+   "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n",
+   "\n-- bug with inadequate sort key representation\nSET enable_partitionwise_aggregate TO true;\n",
+   "SET enable_hashjoin TO false;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n",
+   "SELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n",
+   "\nRESET enable_partitionwise_aggregate;\n",
+   "RESET enable_hashjoin;\n",
+   "\n-- bug in freeing the SpecialJoinInfo of a child-join\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 JOIN prt1 t2 ON t1.a = t2.a WHERE t1.a IN (SELECT a FROM prt1 t3);\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "partition_join"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- PARTITION_JOIN\n-- Test partitionwise join between partitioned tables\n--\n-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join to true;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "--\n-- partitioned by a single column\n--\nCREATE TABLE prt1 (a int, b int, c varchar) PARTITION BY RANGE(a);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE prt1_p1 PARTITION OF prt1 FOR VALUES FROM (0) TO (250);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE TABLE prt1_p3 PARTITION OF prt1 FOR VALUES FROM (500) TO (600);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE prt1_p2 PARTITION OF prt1 FOR VALUES FROM (250) TO (500);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "INSERT INTO prt1 SELECT i, i % 25, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 2 = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE INDEX iprt1_p1_a on prt1_p1(a);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE INDEX iprt1_p2_a on prt1_p2(a);\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE INDEX iprt1_p3_a on prt1_p3(a);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "ANALYZE prt1;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE TABLE prt2 (a int, b int, c varchar) PARTITION BY RANGE(b);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "CREATE TABLE prt2_p1 PARTITION OF prt2 FOR VALUES FROM (0) TO (250);\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "CREATE TABLE prt2_p2 PARTITION OF prt2 FOR VALUES FROM (250) TO (500);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "CREATE TABLE prt2_p3 PARTITION OF prt2 FOR VALUES FROM (500) TO (600);\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "INSERT INTO prt2 SELECT i % 25, i, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 3 = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "CREATE INDEX iprt2_p1_b on prt2_p1(b);\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "CREATE INDEX iprt2_p2_b on prt2_p2(b);\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "CREATE INDEX iprt2_p3_b on prt2_p3(b);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "ANALYZE prt2;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- inner join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n                    QUERY PLAN                    \n--------------------------------------------------\n Sort\n   Sort Key: t1.a\n   ->  Append\n         ->  Hash Join\n               Hash Cond: (t2_1.b = t1_1.a)\n               ->  Seq Scan on prt2_p1 t2_1\n               ->  Hash\n                     ->  Seq Scan on prt1_p1 t1_1\n                           Filter: (b = 0)\n         ->  Hash Join\n               Hash Cond: (t2_2.b = t1_2.a)\n               ->  Seq Scan on prt2_p2 t2_2\n               ->  Hash\n                     ->  Seq Scan on prt1_p2 t1_2\n                           Filter: (b = 0)\n         ->  Hash Join\n               Hash Cond: (t2_3.b = t1_3.a)\n               ->  Seq Scan on prt2_p3 t2_3\n               ->  Hash\n                     ->  Seq Scan on prt1_p3 t1_3\n                           Filter: (b = 0)\n(21 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n  a  |  c   |  b  |  c   \n-----+------+-----+------\n   0 | 0000 |   0 | 0000\n 150 | 0150 | 150 | 0150\n 300 | 0300 | 300 | 0300\n 450 | 0450 | 450 | 0450\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "-- inner join with partially-redundant join clauses\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Sort\n   Sort Key: t1.a\n   ->  Append\n         ->  Merge Join\n               Merge Cond: (t1_1.a = t2_1.a)\n               ->  Index Scan using iprt1_p1_a on prt1_p1 t1_1\n               ->  Sort\n                     Sort Key: t2_1.b\n                     ->  Seq Scan on prt2_p1 t2_1\n                           Filter: (a = b)\n         ->  Hash Join\n               Hash Cond: (t1_2.a = t2_2.a)\n               ->  Seq Scan on prt1_p2 t1_2\n               ->  Hash\n                     ->  Seq Scan on prt2_p2 t2_2\n                           Filter: (a = b)\n         ->  Hash Join\n               Hash Cond: (t1_3.a = t2_3.a)\n               ->  Seq Scan on prt1_p3 t1_3\n               ->  Hash\n                     ->  Seq Scan on prt2_p3 t2_3\n                           Filter: (a = b)\n(22 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n a  |  c   | b  |  c   \n----+------+----+------\n  0 | 0000 |  0 | 0000\n  6 | 0006 |  6 | 0006\n 12 | 0012 | 12 | 0012\n 18 | 0018 | 18 | 0018\n 24 | 0024 | 24 | 0024\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- left outer join, 3-way\nEXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Aggregate\n   ->  Append\n         ->  Hash Left Join\n               Hash Cond: (t2_1.a = t3_1.a)\n               ->  Hash Left Join\n                     Hash Cond: (t1_1.a = t2_1.a)\n                     ->  Seq Scan on prt1_p1 t1_1\n                     ->  Hash\n                           ->  Seq Scan on prt1_p1 t2_1\n               ->  Hash\n                     ->  Seq Scan on prt1_p1 t3_1\n         ->  Hash Left Join\n               Hash Cond: (t2_2.a = t3_2.a)\n               ->  Hash Left Join\n                     Hash Cond: (t1_2.a = t2_2.a)\n                     ->  Seq Scan on prt1_p2 t1_2\n                     ->  Hash\n                           ->  Seq Scan on prt1_p2 t2_2\n               ->  Hash\n                     ->  Seq Scan on prt1_p2 t3_2\n         ->  Hash Left Join\n               Hash Cond: (t2_3.a = t3_3.a)\n               ->  Hash Left Join\n                     Hash Cond: (t1_3.a = t2_3.a)\n                     ->  Seq Scan on prt1_p3 t1_3\n                     ->  Hash\n                           ->  Seq Scan on prt1_p3 t2_3\n               ->  Hash\n                     ->  Seq Scan on prt1_p3 t3_3\n(29 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n count \n-------\n   300\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- left outer join, with whole-row reference; partitionwise join does not apply\nEXPLAIN (COSTS OFF)\nSELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n                    QUERY PLAN                    \n--------------------------------------------------\n Sort\n   Sort Key: t1.a, t2.b\n   ->  Hash Right Join\n         Hash Cond: (t2.b = t1.a)\n         ->  Append\n               ->  Seq Scan on prt2_p1 t2_1\n               ->  Seq Scan on prt2_p2 t2_2\n               ->  Seq Scan on prt2_p3 t2_3\n         ->  Hash\n               ->  Append\n                     ->  Seq Scan on prt1_p1 t1_1\n                           Filter: (b = 0)\n                     ->  Seq Scan on prt1_p2 t1_2\n                           Filter: (b = 0)\n                     ->  Seq Scan on prt1_p3 t1_3\n                           Filter: (b = 0)\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n      t1      |      t2      \n--------------+--------------\n (0,0,0000)   | (0,0,0000)\n (50,0,0050)  | \n (100,0,0100) | \n (150,0,0150) | (0,150,0150)\n (200,0,0200) | \n (250,0,0250) | \n (300,0,0300) | (0,300,0300)\n (350,0,0350) | \n (400,0,0400) | \n (450,0,0450) | (0,450,0450)\n (500,0,0500) | \n (550,0,0550) | \n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- right outer join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Sort\n   Sort Key: t1.a, t2.b\n   ->  Append\n         ->  Hash Right Join\n               Hash Cond: (t1_1.a = t2_1.b)\n               ->  Seq Scan on prt1_p1 t1_1\n               ->  Hash\n                     ->  Seq Scan on prt2_p1 t2_1\n                           Filter: (a = 0)\n         ->  Hash Right Join\n               Hash Cond: (t1_2.a = t2_2.b)\n               ->  Seq Scan on prt1_p2 t1_2\n               ->  Hash\n                     ->  Seq Scan on prt2_p2 t2_2\n                           Filter: (a = 0)\n         ->  Nested Loop Left Join\n               ->  Seq Scan on prt2_p3 t2_3\n                     Filter: (a = 0)\n               ->  Index Scan using iprt1_p3_a on prt1_p3 t1_3\n                     Index Cond: (a = t2_3.b)\n(20 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n  a  |  c   |  b  |  c   \n-----+------+-----+------\n   0 | 0000 |   0 | 0000\n 150 | 0150 | 150 | 0150\n 300 | 0300 | 300 | 0300\n 450 | 0450 | 450 | 0450\n     |      |  75 | 0075\n     |      | 225 | 0225\n     |      | 375 | 0375\n     |      | 525 | 0525\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- full outer join, with placeholder vars\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n                           QUERY PLAN                           \n----------------------------------------------------------------\n Sort\n   Sort Key: prt1.a, prt2.b\n   ->  Append\n         ->  Hash Full Join\n               Hash Cond: (prt1_1.a = prt2_1.b)\n               Filter: (((50) = prt1_1.a) OR ((75) = prt2_1.b))\n               ->  Seq Scan on prt1_p1 prt1_1\n                     Filter: (b = 0)\n               ->  Hash\n                     ->  Seq Scan on prt2_p1 prt2_1\n                           Filter: (a = 0)\n         ->  Hash Full Join\n               Hash Cond: (prt1_2.a = prt2_2.b)\n               Filter: (((50) = prt1_2.a) OR ((75) = prt2_2.b))\n               ->  Seq Scan on prt1_p2 prt1_2\n                     Filter: (b = 0)\n               ->  Hash\n                     ->  Seq Scan on prt2_p2 prt2_2\n                           Filter: (a = 0)\n         ->  Hash Full Join\n               Hash Cond: (prt1_3.a = prt2_3.b)\n               Filter: (((50) = prt1_3.a) OR ((75) = prt2_3.b))\n               ->  Seq Scan on prt1_p3 prt1_3\n                     Filter: (b = 0)\n               ->  Hash\n                     ->  Seq Scan on prt2_p3 prt2_3\n                           Filter: (a = 0)\n(27 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n a  |  c   | b  |  c   \n----+------+----+------\n 50 | 0050 |    | \n    |      | 75 | 0075\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- Join with pruned partitions from joining relations\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n                     QUERY PLAN                      \n-----------------------------------------------------\n Sort\n   Sort Key: t1.a\n   ->  Hash Join\n         Hash Cond: (t2.b = t1.a)\n         ->  Seq Scan on prt2_p2 t2\n               Filter: (b > 250)\n         ->  Hash\n               ->  Seq Scan on prt1_p2 t1\n                     Filter: ((a < 450) AND (b = 0))\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n  a  |  c   |  b  |  c   \n-----+------+-----+------\n 300 | 0300 | 300 | 0300\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Sort\n   Sort Key: prt1.a, prt2.b\n   ->  Hash Right Join\n         Hash Cond: (prt2.b = prt1.a)\n         ->  Append\n               ->  Seq Scan on prt2_p2 prt2_1\n                     Filter: (b > 250)\n               ->  Seq Scan on prt2_p3 prt2_2\n                     Filter: (b > 250)\n         ->  Hash\n               ->  Append\n                     ->  Seq Scan on prt1_p1 prt1_1\n                           Filter: ((a < 450) AND (b = 0))\n                     ->  Seq Scan on prt1_p2 prt1_2\n                           Filter: ((a < 450) AND (b = 0))\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n  a  |  c   |  b  |  c   \n-----+------+-----+------\n   0 | 0000 |     | \n  50 | 0050 |     | \n 100 | 0100 |     | \n 150 | 0150 |     | \n 200 | 0200 |     | \n 250 | 0250 |     | \n 300 | 0300 | 300 | 0300\n 350 | 0350 |     | \n 400 | 0400 |     | \n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n                     QUERY PLAN                     \n----------------------------------------------------\n Sort\n   Sort Key: prt1.a, prt2.b\n   ->  Hash Full Join\n         Hash Cond: (prt1.a = prt2.b)\n         Filter: ((prt1.b = 0) OR (prt2.a = 0))\n         ->  Append\n               ->  Seq Scan on prt1_p1 prt1_1\n                     Filter: (a < 450)\n               ->  Seq Scan on prt1_p2 prt1_2\n                     Filter: (a < 450)\n         ->  Hash\n               ->  Append\n                     ->  Seq Scan on prt2_p2 prt2_1\n                           Filter: (b > 250)\n                     ->  Seq Scan on prt2_p3 prt2_2\n                           Filter: (b > 250)\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n  a  |  c   |  b  |  c   \n-----+------+-----+------\n   0 | 0000 |     | \n  50 | 0050 |     | \n 100 | 0100 |     | \n 150 | 0150 |     | \n 200 | 0200 |     | \n 250 | 0250 |     | \n 300 | 0300 | 300 | 0300\n 350 | 0350 |     | \n 400 | 0400 |     | \n     |      | 375 | 0375\n     |      | 450 | 0450\n     |      | 525 | 0525\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- Semi-join\nEXPLAIN (COSTS OFF)\nSELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n                    QUERY PLAN                    \n--------------------------------------------------\n Sort\n   Sort Key: t1.a\n   ->  Append\n         ->  Hash Semi Join\n               Hash Cond: (t1_1.a = t2_1.b)\n               ->  Seq Scan on prt1_p1 t1_1\n                     Filter: (b = 0)\n               ->  Hash\n                     ->  Seq Scan on prt2_p1 t2_1\n                           Filter: (a = 0)\n         ->  Hash Semi Join\n               Hash Cond: (t1_2.a = t2_2.b)\n               ->  Seq Scan on prt1_p2 t1_2\n                     Filter: (b = 0)\n               ->  Hash\n                     ->  Seq Scan on prt2_p2 t2_2\n                           Filter: (a = 0)\n         ->  Nested Loop Semi Join\n               Join Filter: (t1_3.a = t2_3.b)\n               ->  Seq Scan on prt1_p3 t1_3\n                     Filter: (b = 0)\n               ->  Materialize\n                     ->  Seq Scan on prt2_p3 t2_3\n                           Filter: (a = 0)\n(24 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n  a  | b |  c   \n-----+---+------\n   0 | 0 | 0000\n 150 | 0 | 0150\n 300 | 0 | 0300\n 450 | 0 | 0450\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- Anti-join with aggregates\nEXPLAIN (COSTS OFF)\nSELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n                    QUERY PLAN                    \n--------------------------------------------------\n Aggregate\n   ->  Append\n         ->  Hash Anti Join\n               Hash Cond: (t1_1.a = t2_1.b)\n               ->  Seq Scan on prt1_p1 t1_1\n               ->  Hash\n                     ->  Seq Scan on prt2_p1 t2_1\n         ->  Hash Anti Join\n               Hash Cond: (t1_2.a = t2_2.b)\n               ->  Seq Scan on prt1_p2 t1_2\n               ->  Hash\n                     ->  Seq Scan on prt2_p2 t2_2\n         ->  Hash Anti Join\n               Hash Cond: (t1_3.a = t2_3.b)\n               ->  Seq Scan on prt1_p3 t1_3\n               ->  Hash\n                     ->  Seq Scan on prt2_p3 t2_3\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n  sum  |         avg          | sum  |         avg         \n-------+----------------------+------+---------------------\n 60000 | 300.0000000000000000 | 2400 | 12.0000000000000000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- lateral reference\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n                                QUERY PLAN                                \n--------------------------------------------------------------------------\n Sort\n   Sort Key: t1.a\n   ->  Append\n         ->  Nested Loop Left Join\n               ->  Seq Scan on prt1_p1 t1_1\n                     Filter: (b = 0)\n               ->  Nested Loop\n                     ->  Index Only Scan using iprt1_p1_a on prt1_p1 t2_1\n                           Index Cond: (a = t1_1.a)\n                     ->  Index Scan using iprt2_p1_b on prt2_p1 t3_1\n                           Index Cond: (b = t2_1.a)\n         ->  Nested Loop Left Join\n               ->  Seq Scan on prt1_p2 t1_2\n                     Filter: (b = 0)\n               ->  Nested Loop\n                     ->  Index Only Scan using iprt1_p2_a on prt1_p2 t2_2\n                           Index Cond: (a = t1_2.a)\n                     ->  Index Scan using iprt2_p2_b on prt2_p2 t3_2\n                           Index Cond: (b = t2_2.a)\n         ->  Nested Loop Left Join\n               ->  Seq Scan on prt1_p3 t1_3\n                     Filter: (b = 0)\n               ->  Nested Loop\n                     ->  Index Only Scan using iprt1_p3_a on prt1_p3 t2_3\n                           Index Cond: (a = t1_3.a)\n                     ->  Index Scan using iprt2_p3_b on prt2_p3 t3_3\n                           Index Cond: (b = t2_3.a)\n(27 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n  a  | b |  c   | t2a | t3a | least \n-----+---+------+-----+-----+-------\n   0 | 0 | 0000 |   0 |   0 |     0\n  50 | 0 | 0050 |     |     |      \n 100 | 0 | 0100 |     |     |      \n 150 | 0 | 0150 | 150 |   0 |   150\n 200 | 0 | 0200 |     |     |      \n 250 | 0 | 0250 |     |     |      \n 300 | 0 | 0300 | 300 |   0 |   300\n 350 | 0 | 0350 |     |     |      \n 400 | 0 | 0400 |     |     |      \n 450 | 0 | 0450 | 450 |   0 |   450\n 500 | 0 | 0500 |     |     |      \n 550 | 0 | 0550 |     |     |      \n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n                          QUERY PLAN                          \n--------------------------------------------------------------\n Sort\n   Sort Key: t1.a\n   ->  Hash Left Join\n         Hash Cond: ((t1.c)::text = (t2.c)::text)\n         Filter: ((t1.b + COALESCE(t2.b, 0)) = 0)\n         ->  Append\n               ->  Seq Scan on prt1_p1 t1_1\n               ->  Seq Scan on prt1_p2 t1_2\n               ->  Seq Scan on prt1_p3 t1_3\n         ->  Hash\n               ->  Append\n                     ->  Hash Join\n                           Hash Cond: (t2_1.a = t3_1.b)\n                           ->  Seq Scan on prt1_p1 t2_1\n                           ->  Hash\n                                 ->  Seq Scan on prt2_p1 t3_1\n                     ->  Hash Join\n                           Hash Cond: (t2_2.a = t3_2.b)\n                           ->  Seq Scan on prt1_p2 t2_2\n                           ->  Hash\n                                 ->  Seq Scan on prt2_p2 t3_2\n                     ->  Hash Join\n                           Hash Cond: (t2_3.a = t3_3.b)\n                           ->  Seq Scan on prt1_p3 t2_3\n                           ->  Hash\n                                 ->  Seq Scan on prt2_p3 t3_3\n(26 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "SELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.a) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n  a  | t2a | t2c  \n-----+-----+------\n   0 |   0 | 0000\n  50 |     | \n 100 |     | \n 150 | 150 | 0150\n 200 |     | \n 250 |     | \n 300 | 300 | 0300\n 350 |     | \n 400 |     | \n 450 | 450 | 0450\n 500 |     | \n 550 |     | \n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- lateral reference in sample scan\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 JOIN LATERAL\n\t\t\t  (SELECT * FROM prt1 t2 TABLESAMPLE SYSTEM (t1.a) REPEATABLE(t1.b)) s\n\t\t\t  ON t1.a = s.a;\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Append\n   ->  Nested Loop\n         ->  Seq Scan on prt1_p1 t1_1\n         ->  Sample Scan on prt1_p1 t2_1\n               Sampling: system (t1_1.a) REPEATABLE (t1_1.b)\n               Filter: (t1_1.a = a)\n   ->  Nested Loop\n         ->  Seq Scan on prt1_p2 t1_2\n         ->  Sample Scan on prt1_p2 t2_2\n               Sampling: system (t1_2.a) REPEATABLE (t1_2.b)\n               Filter: (t1_2.a = a)\n   ->  Nested Loop\n         ->  Seq Scan on prt1_p3 t1_3\n         ->  Sample Scan on prt1_p3 t2_3\n               Sampling: system (t1_3.a) REPEATABLE (t1_3.b)\n               Filter: (t1_3.a = a)\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "-- lateral reference in scan's restriction clauses\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Aggregate\n   ->  Append\n         ->  Nested Loop\n               ->  Seq Scan on prt1_p1 t1_1\n               ->  Index Scan using iprt2_p1_b on prt2_p1 t2_1\n                     Index Cond: (b = t1_1.a)\n                     Filter: (t1_1.b = a)\n         ->  Nested Loop\n               ->  Seq Scan on prt1_p2 t1_2\n               ->  Index Scan using iprt2_p2_b on prt2_p2 t2_2\n                     Index Cond: (b = t1_2.a)\n                     Filter: (t1_2.b = a)\n         ->  Nested Loop\n               ->  Seq Scan on prt1_p3 t1_3\n               ->  Index Scan using iprt2_p3_b on prt2_p3 t2_3\n                     Index Cond: (b = t1_3.a)\n                     Filter: (t1_3.b = a)\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n count \n-------\n   100\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n                             QUERY PLAN                             \n--------------------------------------------------------------------\n Aggregate\n   ->  Append\n         ->  Nested Loop\n               ->  Seq Scan on prt1_p1 t1_1\n               ->  Index Only Scan using iprt2_p1_b on prt2_p1 t2_1\n                     Index Cond: (b = t1_1.a)\n                     Filter: (b = t1_1.b)\n         ->  Nested Loop\n               ->  Seq Scan on prt1_p2 t1_2\n               ->  Index Only Scan using iprt2_p2_b on prt2_p2 t2_2\n                     Index Cond: (b = t1_2.a)\n                     Filter: (b = t1_2.b)\n         ->  Nested Loop\n               ->  Seq Scan on prt1_p3 t1_3\n               ->  Index Only Scan using iprt2_p3_b on prt2_p3 t2_3\n                     Index Cond: (b = t1_3.a)\n                     Filter: (b = t1_3.b)\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n count \n-------\n     5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- bug with inadequate sort key representation\nSET enable_partitionwise_aggregate TO true;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SET enable_hashjoin TO false;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n                                                   QUERY PLAN                                                    \n-----------------------------------------------------------------------------------------------------------------\n Group\n   Group Key: (COALESCE(prt1.a, p2.a)), (COALESCE(prt1.b, p2.b))\n   ->  Merge Append\n         Sort Key: (COALESCE(prt1.a, p2.a)), (COALESCE(prt1.b, p2.b))\n         ->  Group\n               Group Key: (COALESCE(prt1.a, p2.a)), (COALESCE(prt1.b, p2.b))\n               ->  Sort\n                     Sort Key: (COALESCE(prt1.a, p2.a)), (COALESCE(prt1.b, p2.b))\n                     ->  Merge Full Join\n                           Merge Cond: ((prt1.a = p2.a) AND (prt1.b = p2.b))\n                           Filter: ((COALESCE(prt1.a, p2.a) >= 490) AND (COALESCE(prt1.a, p2.a) <= 510))\n                           ->  Sort\n                                 Sort Key: prt1.a, prt1.b\n                                 ->  Seq Scan on prt1_p1 prt1\n                           ->  Sort\n                                 Sort Key: p2.a, p2.b\n                                 ->  Seq Scan on prt2_p1 p2\n         ->  Group\n               Group Key: (COALESCE(prt1_1.a, p2_1.a)), (COALESCE(prt1_1.b, p2_1.b))\n               ->  Sort\n                     Sort Key: (COALESCE(prt1_1.a, p2_1.a)), (COALESCE(prt1_1.b, p2_1.b))\n                     ->  Merge Full Join\n                           Merge Cond: ((prt1_1.a = p2_1.a) AND (prt1_1.b = p2_1.b))\n                           Filter: ((COALESCE(prt1_1.a, p2_1.a) >= 490) AND (COALESCE(prt1_1.a, p2_1.a) <= 510))\n                           ->  Sort\n                                 Sort Key: prt1_1.a, prt1_1.b\n                                 ->  Seq Scan on prt1_p2 prt1_1\n                           ->  Sort\n                                 Sort Key: p2_1.a, p2_1.b\n                                 ->  Seq Scan on prt2_p2 p2_1\n         ->  Group\n               Group Key: (COALESCE(prt1_2.a, p2_2.a)), (COALESCE(prt1_2.b, p2_2.b))\n               ->  Sort\n                     Sort Key: (COALESCE(prt1_2.a, p2_2.a)), (COALESCE(prt1_2.b, p2_2.b))\n                     ->  Merge Full Join\n                           Merge Cond: ((prt1_2.a = p2_2.a) AND (prt1_2.b = p2_2.b))\n                           Filter: ((COALESCE(prt1_2.a, p2_2.a) >= 490) AND (COALESCE(prt1_2.a, p2_2.a) <= 510))\n                           ->  Sort\n                                 Sort Key: prt1_2.a, prt1_2.b\n                                 ->  Seq Scan on prt1_p3 prt1_2\n                           ->  Sort\n                                 Sort Key: p2_2.a, p2_2.b\n                                 ->  Seq Scan on prt2_p3 p2_2\n(43 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n  a  | b  \n-----+----\n 490 | 15\n 492 | 17\n 494 | 19\n 495 | 20\n 496 | 21\n 498 | 23\n 500 |  0\n 501 |  1\n 502 |  2\n 504 |  4\n 506 |  6\n 507 |  7\n 508 |  8\n 510 | 10\n(14 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "RESET enable_partitionwise_aggregate;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "RESET enable_hashjoin;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- bug in freeing the SpecialJoinInfo of a child-join\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 JOIN prt1 t2 ON t1.a = t2.a WHERE t1.a IN (SELECT a FROM prt1 t3);\n                    QUERY PLAN                    \n--------------------------------------------------\n Append\n   ->  Hash Semi Join\n         Hash Cond: (t1_1.a = t3_1.a)\n         ->  Hash Join\n               Hash Cond: (t1_1.a = t2_1.a)\n               ->  Seq Scan on prt1_p1 t1_1\n               ->  Hash\n                     ->  Seq Scan on prt1_p1 t2_1\n         ->  Hash\n               ->  Seq Scan on prt1_p1 t3_1\n   ->  Hash Semi Join\n         Hash Cond: (t1_2.a = t3_2.a)\n         ->  Hash Join\n               Hash Cond: (t1_2.a = t2_2.a)\n               ->  Seq Scan on prt1_p2 t1_2\n               ->  Hash\n                     ->  Seq Scan on prt1_p2 t2_2\n         ->  Hash\n               ->  Seq Scan on prt1_p2 t3_2\n   ->  Hash Semi Join\n         Hash Cond: (t1_3.a = t3_3.a)\n         ->  Hash Join\n               Hash Cond: (t1_3.a = t2_3.a)\n               ->  Seq Scan on prt1_p3 t1_3\n               ->  Hash\n                     ->  Seq Scan on prt1_p3 t2_3\n         ->  Hash\n               ->  Seq Scan on prt1_p3 t3_3\n(28 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "c39392ebaeeff7dafbc255844bcc605aaef01d7d",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- PARTITION_JOIN\n-- Test partitionwise join between partitioned tables\n--\n\n-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join to true;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n--\n-- partitioned by a single column\n--\nCREATE TABLE prt1 (a int, b int, c varchar) PARTITION BY RANGE(a);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE TABLE prt1_p1 PARTITION OF prt1 FOR VALUES FROM (0) TO (250);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "CREATE TABLE prt1_p3 PARTITION OF prt1 FOR VALUES FROM (500) TO (600);\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE TABLE prt1_p2 PARTITION OF prt1 FOR VALUES FROM (250) TO (500);\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "INSERT INTO prt1 SELECT i, i % 25, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 2 = 0;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE INDEX iprt1_p1_a on prt1_p1(a);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "CREATE INDEX iprt1_p2_a on prt1_p2(a);\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE INDEX iprt1_p3_a on prt1_p3(a);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "ANALYZE prt1;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nCREATE TABLE prt2 (a int, b int, c varchar) PARTITION BY RANGE(b);\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "CREATE TABLE prt2_p1 PARTITION OF prt2 FOR VALUES FROM (0) TO (250);\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE TABLE prt2_p2 PARTITION OF prt2 FOR VALUES FROM (250) TO (500);\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "CREATE TABLE prt2_p3 PARTITION OF prt2 FOR VALUES FROM (500) TO (600);\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "INSERT INTO prt2 SELECT i % 25, i, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 3 = 0;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "CREATE INDEX iprt2_p1_b on prt2_p1(b);\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "CREATE INDEX iprt2_p2_b on prt2_p2(b);\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "CREATE INDEX iprt2_p3_b on prt2_p3(b);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "ANALYZE prt2;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- inner join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n-- inner join with partially-redundant join clauses\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- left outer join, 3-way\nEXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- left outer join, with whole-row reference; partitionwise join does not apply\nEXPLAIN (COSTS OFF)\nSELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- right outer join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- full outer join, with placeholder vars\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- Join with pruned partitions from joining relations\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- Semi-join\nEXPLAIN (COSTS OFF)\nSELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- Anti-join with aggregates\nEXPLAIN (COSTS OFF)\nSELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- lateral reference\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.a) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- lateral reference in sample scan\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 JOIN LATERAL\n\t\t\t  (SELECT * FROM prt1 t2 TABLESAMPLE SYSTEM (t1.a) REPEATABLE(t1.b)) s\n\t\t\t  ON t1.a = s.a;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- lateral reference in scan's restriction clauses\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- bug with inadequate sort key representation\nSET enable_partitionwise_aggregate TO true;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SET enable_hashjoin TO false;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nRESET enable_partitionwise_aggregate;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "RESET enable_hashjoin;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- bug in freeing the SpecialJoinInfo of a child-join\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 JOIN prt1 t2 ON t1.a = t2.a WHERE t1.a IN (SELECT a FROM prt1 t3);\n",
+   "offset": 145
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/partition_join.out\", \"first_judged_line\": 145, \"judged_steps\": [56], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 148], \"test_file\": \"src/test/regress/sql/partition_join.sql\", \"unechoed_steps\": []}"
+}

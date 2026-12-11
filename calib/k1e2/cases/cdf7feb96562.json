@@ -1,0 +1,1445 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-cdf7feb96562",
+ "source": {
+  "kind": "git",
+  "commit": "cdf7feb96562071f15ceb070272d7e84246d943d",
+  "date": "2025-09-13T16:55:51-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Amend recent fix for SIMILAR TO regex conversion.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- STRINGS\n-- Test various data entry syntaxes.\n--\n\n-- SQL string continuation syntax\n-- E021-03 character string literals\nSELECT 'first line'\n' - next line'\n\t' - third line'\n\tAS \"Three lines to one\";\n",
+   "\n-- illegal string continuation syntax\nSELECT 'first line'\n' - next line' /* this comment is not allowed here */\n' - third line'\n\tAS \"Illegal comment within continuation\";\n",
+   "\n-- Unicode escapes\nSET standard_conforming_strings TO on;\n",
+   "\nSELECT U&'d\\0061t\\+000061' AS U&\"d\\0061t\\+000061\";\n",
+   "SELECT U&'d!0061t\\+000061' UESCAPE '!' AS U&\"d*0061t\\+000061\" UESCAPE '*';\n",
+   "SELECT U&'a\\\\b' AS \"a\\b\";\n",
+   "\nSELECT U&' \\' UESCAPE '!' AS \"tricky\";\n",
+   "SELECT 'tricky' AS U&\"\\\" UESCAPE '!';\n",
+   "\nSELECT U&'wrong: \\061';\n",
+   "SELECT U&'wrong: \\+0061';\n",
+   "SELECT U&'wrong: +0061' UESCAPE +;\n",
+   "SELECT U&'wrong: +0061' UESCAPE '+';\n",
+   "\nSELECT U&'wrong: \\db99';\n",
+   "SELECT U&'wrong: \\db99xy';\n",
+   "SELECT U&'wrong: \\db99\\\\';\n",
+   "SELECT U&'wrong: \\db99\\0061';\n",
+   "SELECT U&'wrong: \\+00db99\\+000061';\n",
+   "SELECT U&'wrong: \\+2FFFFF';\n",
+   "\n-- while we're here, check the same cases in E-style literals\nSELECT E'd\\u0061t\\U00000061' AS \"data\";\n",
+   "SELECT E'a\\\\b' AS \"a\\b\";\n",
+   "SELECT E'wrong: \\u061';\n",
+   "SELECT E'wrong: \\U0061';\n",
+   "SELECT E'wrong: \\udb99';\n",
+   "SELECT E'wrong: \\udb99xy';\n",
+   "SELECT E'wrong: \\udb99\\\\';\n",
+   "SELECT E'wrong: \\udb99\\u0061';\n",
+   "SELECT E'wrong: \\U0000db99\\U00000061';\n",
+   "SELECT E'wrong: \\U002FFFFF';\n",
+   "\nSET standard_conforming_strings TO off;\n",
+   "\nSELECT U&'d\\0061t\\+000061' AS U&\"d\\0061t\\+000061\";\n",
+   "SELECT U&'d!0061t\\+000061' UESCAPE '!' AS U&\"d*0061t\\+000061\" UESCAPE '*';\n",
+   "\nSELECT U&' \\' UESCAPE '!' AS \"tricky\";\n",
+   "SELECT 'tricky' AS U&\"\\\" UESCAPE '!';\n",
+   "\nSELECT U&'wrong: \\061';\n",
+   "SELECT U&'wrong: \\+0061';\n",
+   "SELECT U&'wrong: +0061' UESCAPE '+';\n",
+   "\nRESET standard_conforming_strings;\n",
+   "\n-- bytea\nSET bytea_output TO hex;\n",
+   "SELECT E'\\\\xDeAdBeEf'::bytea;\n",
+   "SELECT E'\\\\x De Ad Be Ef '::bytea;\n",
+   "SELECT E'\\\\xDeAdBeE'::bytea;\n",
+   "SELECT E'\\\\xDeAdBeEx'::bytea;\n",
+   "SELECT E'\\\\xDe00BeEf'::bytea;\n",
+   "SELECT E'DeAdBeEf'::bytea;\n",
+   "SELECT E'De\\\\000dBeEf'::bytea;\n",
+   "SELECT E'De\\123dBeEf'::bytea;\n",
+   "SELECT E'De\\\\123dBeEf'::bytea;\n",
+   "SELECT E'De\\\\678dBeEf'::bytea;\n",
+   "SELECT E'DeAd\\\\\\\\BeEf'::bytea;\n",
+   "\nSELECT reverse(''::bytea);\n",
+   "SELECT reverse('\\xaa'::bytea);\n",
+   "SELECT reverse('\\xabcd'::bytea);\n",
+   "\nSET bytea_output TO escape;\n",
+   "SELECT E'\\\\xDeAdBeEf'::bytea;\n",
+   "SELECT E'\\\\x De Ad Be Ef '::bytea;\n",
+   "SELECT E'\\\\xDe00BeEf'::bytea;\n",
+   "SELECT E'DeAdBeEf'::bytea;\n",
+   "SELECT E'De\\\\000dBeEf'::bytea;\n",
+   "SELECT E'De\\\\123dBeEf'::bytea;\n",
+   "SELECT E'DeAd\\\\\\\\BeEf'::bytea;\n",
+   "\n-- Test non-error-throwing API too\nSELECT pg_input_is_valid(E'\\\\xDeAdBeE', 'bytea');\n",
+   "SELECT * FROM pg_input_error_info(E'\\\\xDeAdBeE', 'bytea');\n",
+   "SELECT * FROM pg_input_error_info(E'\\\\xDeAdBeEx', 'bytea');\n",
+   "SELECT * FROM pg_input_error_info(E'foo\\\\99bar', 'bytea');\n",
+   "\n--\n-- test conversions between various string types\n-- E021-10 implicit casting among the character data types\n--\n\nSELECT CAST(f1 AS text) AS \"text(char)\" FROM CHAR_TBL;\n",
+   "\nSELECT CAST(f1 AS text) AS \"text(varchar)\" FROM VARCHAR_TBL;\n",
+   "\nSELECT CAST(name 'namefield' AS text) AS \"text(name)\";\n",
+   "\n-- since this is an explicit cast, it should truncate w/o error:\nSELECT CAST(f1 AS char(10)) AS \"char(text)\" FROM TEXT_TBL;\n",
+   "-- note: implicit-cast case is tested in char.sql\n\nSELECT CAST(f1 AS char(20)) AS \"char(text)\" FROM TEXT_TBL;\n",
+   "\nSELECT CAST(f1 AS char(10)) AS \"char(varchar)\" FROM VARCHAR_TBL;\n",
+   "\nSELECT CAST(name 'namefield' AS char(10)) AS \"char(name)\";\n",
+   "\nSELECT CAST(f1 AS varchar) AS \"varchar(text)\" FROM TEXT_TBL;\n",
+   "\nSELECT CAST(f1 AS varchar) AS \"varchar(char)\" FROM CHAR_TBL;\n",
+   "\nSELECT CAST(name 'namefield' AS varchar) AS \"varchar(name)\";\n",
+   "\n--\n-- test SQL string functions\n-- E### and T### are feature reference numbers from SQL99\n--\n\n-- E021-09 trim function\nSELECT TRIM(BOTH FROM '  bunch o blanks  ') = 'bunch o blanks' AS \"bunch o blanks\";\n",
+   "\nSELECT TRIM(LEADING FROM '  bunch o blanks  ') = 'bunch o blanks  ' AS \"bunch o blanks  \";\n",
+   "\nSELECT TRIM(TRAILING FROM '  bunch o blanks  ') = '  bunch o blanks' AS \"  bunch o blanks\";\n",
+   "\nSELECT TRIM(BOTH 'x' FROM 'xxxxxsome Xsxxxxx') = 'some Xs' AS \"some Xs\";\n",
+   "\n-- E021-06 substring expression\nSELECT SUBSTRING('1234567890' FROM 3) = '34567890' AS \"34567890\";\n",
+   "\nSELECT SUBSTRING('1234567890' FROM 4 FOR 3) = '456' AS \"456\";\n",
+   "\n-- test overflow cases\nSELECT SUBSTRING('string' FROM 2 FOR 2147483646) AS \"tring\";\n",
+   "SELECT SUBSTRING('string' FROM -10 FOR 2147483646) AS \"string\";\n",
+   "SELECT SUBSTRING('string' FROM -10 FOR -2147483646) AS \"error\";\n",
+   "\n-- T581 regular expression substring (with SQL's bizarre regexp syntax)\nSELECT SUBSTRING('abcdefg' SIMILAR 'a#\"(b_d)#\"%' ESCAPE '#') AS \"bcd\";\n",
+   "-- obsolete SQL99 syntax\nSELECT SUBSTRING('abcdefg' FROM 'a#\"(b_d)#\"%' FOR '#') AS \"bcd\";\n",
+   "\n-- No match should return NULL\nSELECT SUBSTRING('abcdefg' SIMILAR '#\"(b_d)#\"%' ESCAPE '#') IS NULL AS \"True\";\n",
+   "\n-- Null inputs should return NULL\nSELECT SUBSTRING('abcdefg' SIMILAR '%' ESCAPE NULL) IS NULL AS \"True\";\n",
+   "SELECT SUBSTRING(NULL SIMILAR '%' ESCAPE '#') IS NULL AS \"True\";\n",
+   "SELECT SUBSTRING('abcdefg' SIMILAR NULL ESCAPE '#') IS NULL AS \"True\";\n",
+   "\n-- The first and last parts should act non-greedy\nSELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%#\"g' ESCAPE '#') AS \"bcdef\";\n",
+   "SELECT SUBSTRING('abcdefg' SIMILAR 'a*#\"%#\"g*' ESCAPE '#') AS \"abcdefg\";\n",
+   "\n-- Vertical bar in any part affects only that part\nSELECT SUBSTRING('abcdefg' SIMILAR 'a|b#\"%#\"g' ESCAPE '#') AS \"bcdef\";\n",
+   "SELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%#\"x|g' ESCAPE '#') AS \"bcdef\";\n",
+   "SELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%|ab#\"g' ESCAPE '#') AS \"bcdef\";\n",
+   "\n-- Can't have more than two part separators\nSELECT SUBSTRING('abcdefg' SIMILAR 'a*#\"%#\"g*#\"x' ESCAPE '#') AS \"error\";\n",
+   "\n-- Postgres extension: with 0 or 1 separator, assume parts 1 and 3 are empty\nSELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%g' ESCAPE '#') AS \"bcdefg\";\n",
+   "SELECT SUBSTRING('abcdefg' SIMILAR 'a%g' ESCAPE '#') AS \"abcdefg\";\n",
+   "\n-- substring() with just two arguments is not allowed by SQL spec;\n-- we accept it, but we interpret the pattern as a POSIX regexp not SQL\nSELECT SUBSTRING('abcdefg' FROM 'c.e') AS \"cde\";\n",
+   "\n-- With a parenthesized subexpression, return only what matches the subexpr\nSELECT SUBSTRING('abcdefg' FROM 'b(.*)f') AS \"cde\";\n",
+   "-- Check case where we have a match, but not a subexpression match\nSELECT SUBSTRING('foo' FROM 'foo(bar)?') IS NULL AS t;\n",
+   "\n-- Check behavior of SIMILAR TO, which uses largely the same regexp variant\nSELECT 'abcdefg' SIMILAR TO '_bcd%' AS true;\n",
+   "SELECT 'abcdefg' SIMILAR TO 'bcd%' AS false;\n",
+   "SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '#' AS false;\n",
+   "SELECT 'abcd%' SIMILAR TO '_bcd#%' ESCAPE '#' AS true;\n",
+   "-- Postgres uses '\\' as the default escape character, which is not per spec\nSELECT 'abcdefg' SIMILAR TO '_bcd\\%' AS false;\n",
+   "-- and an empty string to mean \"no escape\", which is also not per spec\nSELECT 'abcd\\efg' SIMILAR TO '_bcd\\%' ESCAPE '' AS true;\n",
+   "-- these behaviors are per spec, though:\nSELECT 'abcdefg' SIMILAR TO '_bcd%' ESCAPE NULL AS null;\n",
+   "SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '##' AS error;\n",
+   "\n-- Characters that should be left alone in character classes when a\n-- SIMILAR TO regexp pattern is converted to POSIX style.\n-- Underscore \"_\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '_[_[:alpha:]_]_';\n",
+   "-- Percentage \"%\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '%[%[:alnum:]%]%';\n",
+   "-- Dot \".\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '.[.[:alnum:].].';\n",
+   "-- Dollar \"$\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '$[$[:alnum:]$]$';\n",
+   "-- Opening parenthesis \"(\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '()[([:alnum:](]()';\n",
+   "-- Caret \"^\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '^[^[:alnum:]^[^^][[^^]][\\^][[\\^]]\\^]^';\n",
+   "-- Closing square bracket \"]\" at the beginning of character class\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[]%][^]%][^%]%';\n",
+   "-- Closing square bracket effective after two carets at the beginning\n-- of character class.\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[^^]^';\n",
+   "-- Closing square bracket after an escape sequence at the beginning of\n-- a character closes the character class\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[|a]%' ESCAPE '|';\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- STRINGS\n-- Test various data entry syntaxes.\n--\n-- SQL string continuation syntax\n-- E021-03 character string literals\nSELECT 'first line'\n' - next line'\n\t' - third line'\n\tAS \"Three lines to one\";\n         Three lines to one          \n-------------------------------------\n first line - next line - third line\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- illegal string continuation syntax\nSELECT 'first line'\n' - next line' /* this comment is not allowed here */\n' - third line'\n\tAS \"Illegal comment within continuation\";\nERROR:  syntax error at or near \"' - third line'\"\nLINE 3: ' - third line'\n        ^\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- Unicode escapes\nSET standard_conforming_strings TO on;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT U&'d\\0061t\\+000061' AS U&\"d\\0061t\\+000061\";\n data \n------\n data\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SELECT U&'d!0061t\\+000061' UESCAPE '!' AS U&\"d*0061t\\+000061\" UESCAPE '*';\n dat\\+000061 \n-------------\n dat\\+000061\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT U&'a\\\\b' AS \"a\\b\";\n a\\b \n-----\n a\\b\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT U&' \\' UESCAPE '!' AS \"tricky\";\n tricky \n--------\n  \\\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT 'tricky' AS U&\"\\\" UESCAPE '!';\n   \\    \n--------\n tricky\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT U&'wrong: \\061';\nERROR:  invalid Unicode escape\nLINE 1: SELECT U&'wrong: \\061';\n                         ^\nHINT:  Unicode escapes must be \\XXXX or \\+XXXXXX.\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SELECT U&'wrong: \\+0061';\nERROR:  invalid Unicode escape\nLINE 1: SELECT U&'wrong: \\+0061';\n                         ^\nHINT:  Unicode escapes must be \\XXXX or \\+XXXXXX.\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT U&'wrong: +0061' UESCAPE +;\nERROR:  UESCAPE must be followed by a simple string literal at or near \"+\"\nLINE 1: SELECT U&'wrong: +0061' UESCAPE +;\n                                        ^\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT U&'wrong: +0061' UESCAPE '+';\nERROR:  invalid Unicode escape character at or near \"'+'\"\nLINE 1: SELECT U&'wrong: +0061' UESCAPE '+';\n                                        ^\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT U&'wrong: \\db99';\nERROR:  invalid Unicode surrogate pair\nLINE 1: SELECT U&'wrong: \\db99';\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT U&'wrong: \\db99xy';\nERROR:  invalid Unicode surrogate pair\nLINE 1: SELECT U&'wrong: \\db99xy';\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT U&'wrong: \\db99\\\\';\nERROR:  invalid Unicode surrogate pair\nLINE 1: SELECT U&'wrong: \\db99\\\\';\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT U&'wrong: \\db99\\0061';\nERROR:  invalid Unicode surrogate pair\nLINE 1: SELECT U&'wrong: \\db99\\0061';\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT U&'wrong: \\+00db99\\+000061';\nERROR:  invalid Unicode surrogate pair\nLINE 1: SELECT U&'wrong: \\+00db99\\+000061';\n                                 ^\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT U&'wrong: \\+2FFFFF';\nERROR:  invalid Unicode escape value\nLINE 1: SELECT U&'wrong: \\+2FFFFF';\n                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- while we're here, check the same cases in E-style literals\nSELECT E'd\\u0061t\\U00000061' AS \"data\";\n data \n------\n data\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT E'a\\\\b' AS \"a\\b\";\n a\\b \n-----\n a\\b\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT E'wrong: \\u061';\nERROR:  invalid Unicode escape\nLINE 1: SELECT E'wrong: \\u061';\n                        ^\nHINT:  Unicode escapes must be \\uXXXX or \\UXXXXXXXX.\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT E'wrong: \\U0061';\nERROR:  invalid Unicode escape\nLINE 1: SELECT E'wrong: \\U0061';\n                        ^\nHINT:  Unicode escapes must be \\uXXXX or \\UXXXXXXXX.\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT E'wrong: \\udb99';\nERROR:  invalid Unicode surrogate pair at or near \"'\"\nLINE 1: SELECT E'wrong: \\udb99';\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT E'wrong: \\udb99xy';\nERROR:  invalid Unicode surrogate pair at or near \"x\"\nLINE 1: SELECT E'wrong: \\udb99xy';\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT E'wrong: \\udb99\\\\';\nERROR:  invalid Unicode surrogate pair at or near \"\\\"\nLINE 1: SELECT E'wrong: \\udb99\\\\';\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "SELECT E'wrong: \\udb99\\u0061';\nERROR:  invalid Unicode surrogate pair at or near \"\\u0061\"\nLINE 1: SELECT E'wrong: \\udb99\\u0061';\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT E'wrong: \\U0000db99\\U00000061';\nERROR:  invalid Unicode surrogate pair at or near \"\\U00000061\"\nLINE 1: SELECT E'wrong: \\U0000db99\\U00000061';\n                                  ^\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT E'wrong: \\U002FFFFF';\nERROR:  invalid Unicode escape value at or near \"\\U002FFFFF\"\nLINE 1: SELECT E'wrong: \\U002FFFFF';\n                        ^\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SET standard_conforming_strings TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT U&'d\\0061t\\+000061' AS U&\"d\\0061t\\+000061\";\nERROR:  unsafe use of string constant with Unicode escapes\nLINE 1: SELECT U&'d\\0061t\\+000061' AS U&\"d\\0061t\\+000061\";\n               ^\nDETAIL:  String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT U&'d!0061t\\+000061' UESCAPE '!' AS U&\"d*0061t\\+000061\" UESCAPE '*';\nERROR:  unsafe use of string constant with Unicode escapes\nLINE 1: SELECT U&'d!0061t\\+000061' UESCAPE '!' AS U&\"d*0061t\\+000061...\n               ^\nDETAIL:  String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT U&' \\' UESCAPE '!' AS \"tricky\";\nERROR:  unsafe use of string constant with Unicode escapes\nLINE 1: SELECT U&' \\' UESCAPE '!' AS \"tricky\";\n               ^\nDETAIL:  String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT 'tricky' AS U&\"\\\" UESCAPE '!';\n   \\    \n--------\n tricky\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT U&'wrong: \\061';\nERROR:  unsafe use of string constant with Unicode escapes\nLINE 1: SELECT U&'wrong: \\061';\n               ^\nDETAIL:  String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT U&'wrong: \\+0061';\nERROR:  unsafe use of string constant with Unicode escapes\nLINE 1: SELECT U&'wrong: \\+0061';\n               ^\nDETAIL:  String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "SELECT U&'wrong: +0061' UESCAPE '+';\nERROR:  unsafe use of string constant with Unicode escapes\nLINE 1: SELECT U&'wrong: +0061' UESCAPE '+';\n               ^\nDETAIL:  String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "RESET standard_conforming_strings;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- bytea\nSET bytea_output TO hex;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT E'\\\\xDeAdBeEf'::bytea;\n   bytea    \n------------\n \\xdeadbeef\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT E'\\\\x De Ad Be Ef '::bytea;\n   bytea    \n------------\n \\xdeadbeef\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT E'\\\\xDeAdBeE'::bytea;\nERROR:  invalid hexadecimal data: odd number of digits\nLINE 1: SELECT E'\\\\xDeAdBeE'::bytea;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "SELECT E'\\\\xDeAdBeEx'::bytea;\nERROR:  invalid hexadecimal digit: \"x\"\nLINE 1: SELECT E'\\\\xDeAdBeEx'::bytea;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SELECT E'\\\\xDe00BeEf'::bytea;\n   bytea    \n------------\n \\xde00beef\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "SELECT E'DeAdBeEf'::bytea;\n       bytea        \n--------------------\n \\x4465416442654566\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "SELECT E'De\\\\000dBeEf'::bytea;\n       bytea        \n--------------------\n \\x4465006442654566\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "SELECT E'De\\123dBeEf'::bytea;\n       bytea        \n--------------------\n \\x4465536442654566\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "SELECT E'De\\\\123dBeEf'::bytea;\n       bytea        \n--------------------\n \\x4465536442654566\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT E'De\\\\678dBeEf'::bytea;\nERROR:  invalid input syntax for type bytea\nLINE 1: SELECT E'De\\\\678dBeEf'::bytea;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SELECT E'DeAd\\\\\\\\BeEf'::bytea;\n        bytea         \n----------------------\n \\x446541645c42654566\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "SELECT reverse(''::bytea);\n reverse \n---------\n \\x\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT reverse('\\xaa'::bytea);\n reverse \n---------\n \\xaa\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT reverse('\\xabcd'::bytea);\n reverse \n---------\n \\xcdab\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "SET bytea_output TO escape;\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT E'\\\\xDeAdBeEf'::bytea;\n      bytea       \n------------------\n \\336\\255\\276\\357\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SELECT E'\\\\x De Ad Be Ef '::bytea;\n      bytea       \n------------------\n \\336\\255\\276\\357\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "SELECT E'\\\\xDe00BeEf'::bytea;\n      bytea       \n------------------\n \\336\\000\\276\\357\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "SELECT E'DeAdBeEf'::bytea;\n  bytea   \n----------\n DeAdBeEf\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "SELECT E'De\\\\000dBeEf'::bytea;\n    bytea    \n-------------\n De\\000dBeEf\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "SELECT E'De\\\\123dBeEf'::bytea;\n  bytea   \n----------\n DeSdBeEf\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "SELECT E'DeAd\\\\\\\\BeEf'::bytea;\n   bytea    \n------------\n DeAd\\\\BeEf\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- Test non-error-throwing API too\nSELECT pg_input_is_valid(E'\\\\xDeAdBeE', 'bytea');\n pg_input_is_valid \n-------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "SELECT * FROM pg_input_error_info(E'\\\\xDeAdBeE', 'bytea');\n                    message                     | detail | hint | sql_error_code \n------------------------------------------------+--------+------+----------------\n invalid hexadecimal data: odd number of digits |        |      | 22023\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SELECT * FROM pg_input_error_info(E'\\\\xDeAdBeEx', 'bytea');\n            message             | detail | hint | sql_error_code \n--------------------------------+--------+------+----------------\n invalid hexadecimal digit: \"x\" |        |      | 22023\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "SELECT * FROM pg_input_error_info(E'foo\\\\99bar', 'bytea');\n               message               | detail | hint | sql_error_code \n-------------------------------------+--------+------+----------------\n invalid input syntax for type bytea |        |      | 22P02\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "--\n-- test conversions between various string types\n-- E021-10 implicit casting among the character data types\n--\nSELECT CAST(f1 AS text) AS \"text(char)\" FROM CHAR_TBL;\n text(char) \n------------\n a\n ab\n abcd\n abcd\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "SELECT CAST(f1 AS text) AS \"text(varchar)\" FROM VARCHAR_TBL;\n text(varchar) \n---------------\n a\n ab\n abcd\n abcd\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "SELECT CAST(name 'namefield' AS text) AS \"text(name)\";\n text(name) \n------------\n namefield\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "-- since this is an explicit cast, it should truncate w/o error:\nSELECT CAST(f1 AS char(10)) AS \"char(text)\" FROM TEXT_TBL;\n char(text) \n------------\n doh!      \n hi de ho n\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "-- note: implicit-cast case is tested in char.sql\nSELECT CAST(f1 AS char(20)) AS \"char(text)\" FROM TEXT_TBL;\n      char(text)      \n----------------------\n doh!                \n hi de ho neighbor   \n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "SELECT CAST(f1 AS char(10)) AS \"char(varchar)\" FROM VARCHAR_TBL;\n char(varchar) \n---------------\n a         \n ab        \n abcd      \n abcd      \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "SELECT CAST(name 'namefield' AS char(10)) AS \"char(name)\";\n char(name) \n------------\n namefield \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "SELECT CAST(f1 AS varchar) AS \"varchar(text)\" FROM TEXT_TBL;\n   varchar(text)   \n-------------------\n doh!\n hi de ho neighbor\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "SELECT CAST(f1 AS varchar) AS \"varchar(char)\" FROM CHAR_TBL;\n varchar(char) \n---------------\n a\n ab\n abcd\n abcd\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "SELECT CAST(name 'namefield' AS varchar) AS \"varchar(name)\";\n varchar(name) \n---------------\n namefield\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "--\n-- test SQL string functions\n-- E### and T### are feature reference numbers from SQL99\n--\n-- E021-09 trim function\nSELECT TRIM(BOTH FROM '  bunch o blanks  ') = 'bunch o blanks' AS \"bunch o blanks\";\n bunch o blanks \n----------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "SELECT TRIM(LEADING FROM '  bunch o blanks  ') = 'bunch o blanks  ' AS \"bunch o blanks  \";\n bunch o blanks   \n------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "SELECT TRIM(TRAILING FROM '  bunch o blanks  ') = '  bunch o blanks' AS \"  bunch o blanks\";\n   bunch o blanks \n------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "SELECT TRIM(BOTH 'x' FROM 'xxxxxsome Xsxxxxx') = 'some Xs' AS \"some Xs\";\n some Xs \n---------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "-- E021-06 substring expression\nSELECT SUBSTRING('1234567890' FROM 3) = '34567890' AS \"34567890\";\n 34567890 \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "SELECT SUBSTRING('1234567890' FROM 4 FOR 3) = '456' AS \"456\";\n 456 \n-----\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "-- test overflow cases\nSELECT SUBSTRING('string' FROM 2 FOR 2147483646) AS \"tring\";\n tring \n-------\n tring\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "SELECT SUBSTRING('string' FROM -10 FOR 2147483646) AS \"string\";\n string \n--------\n string\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "SELECT SUBSTRING('string' FROM -10 FOR -2147483646) AS \"error\";\nERROR:  negative substring length not allowed\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "-- T581 regular expression substring (with SQL's bizarre regexp syntax)\nSELECT SUBSTRING('abcdefg' SIMILAR 'a#\"(b_d)#\"%' ESCAPE '#') AS \"bcd\";\n bcd \n-----\n bcd\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "-- obsolete SQL99 syntax\nSELECT SUBSTRING('abcdefg' FROM 'a#\"(b_d)#\"%' FOR '#') AS \"bcd\";\n bcd \n-----\n bcd\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "-- No match should return NULL\nSELECT SUBSTRING('abcdefg' SIMILAR '#\"(b_d)#\"%' ESCAPE '#') IS NULL AS \"True\";\n True \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "-- Null inputs should return NULL\nSELECT SUBSTRING('abcdefg' SIMILAR '%' ESCAPE NULL) IS NULL AS \"True\";\n True \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "SELECT SUBSTRING(NULL SIMILAR '%' ESCAPE '#') IS NULL AS \"True\";\n True \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "SELECT SUBSTRING('abcdefg' SIMILAR NULL ESCAPE '#') IS NULL AS \"True\";\n True \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "-- The first and last parts should act non-greedy\nSELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%#\"g' ESCAPE '#') AS \"bcdef\";\n bcdef \n-------\n bcdef\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "SELECT SUBSTRING('abcdefg' SIMILAR 'a*#\"%#\"g*' ESCAPE '#') AS \"abcdefg\";\n abcdefg \n---------\n abcdefg\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "-- Vertical bar in any part affects only that part\nSELECT SUBSTRING('abcdefg' SIMILAR 'a|b#\"%#\"g' ESCAPE '#') AS \"bcdef\";\n bcdef \n-------\n bcdef\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "SELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%#\"x|g' ESCAPE '#') AS \"bcdef\";\n bcdef \n-------\n bcdef\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "SELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%|ab#\"g' ESCAPE '#') AS \"bcdef\";\n bcdef \n-------\n bcdef\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "-- Can't have more than two part separators\nSELECT SUBSTRING('abcdefg' SIMILAR 'a*#\"%#\"g*#\"x' ESCAPE '#') AS \"error\";\nERROR:  SQL regular expression may not contain more than two escape-double-quote separators\nCONTEXT:  SQL function \"substring\" statement 1\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "-- Postgres extension: with 0 or 1 separator, assume parts 1 and 3 are empty\nSELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%g' ESCAPE '#') AS \"bcdefg\";\n bcdefg \n--------\n bcdefg\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "SELECT SUBSTRING('abcdefg' SIMILAR 'a%g' ESCAPE '#') AS \"abcdefg\";\n abcdefg \n---------\n abcdefg\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "-- substring() with just two arguments is not allowed by SQL spec;\n-- we accept it, but we interpret the pattern as a POSIX regexp not SQL\nSELECT SUBSTRING('abcdefg' FROM 'c.e') AS \"cde\";\n cde \n-----\n cde\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "-- With a parenthesized subexpression, return only what matches the subexpr\nSELECT SUBSTRING('abcdefg' FROM 'b(.*)f') AS \"cde\";\n cde \n-----\n cde\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "-- Check case where we have a match, but not a subexpression match\nSELECT SUBSTRING('foo' FROM 'foo(bar)?') IS NULL AS t;\n t \n---\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "-- Check behavior of SIMILAR TO, which uses largely the same regexp variant\nSELECT 'abcdefg' SIMILAR TO '_bcd%' AS true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "SELECT 'abcdefg' SIMILAR TO 'bcd%' AS false;\n false \n-------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '#' AS false;\n false \n-------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "SELECT 'abcd%' SIMILAR TO '_bcd#%' ESCAPE '#' AS true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "-- Postgres uses '\\' as the default escape character, which is not per spec\nSELECT 'abcdefg' SIMILAR TO '_bcd\\%' AS false;\n false \n-------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "-- and an empty string to mean \"no escape\", which is also not per spec\nSELECT 'abcd\\efg' SIMILAR TO '_bcd\\%' ESCAPE '' AS true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "-- these behaviors are per spec, though:\nSELECT 'abcdefg' SIMILAR TO '_bcd%' ESCAPE NULL AS null;\n null \n------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '##' AS error;\nERROR:  invalid escape string\nHINT:  Escape string must be empty or one character.\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "-- Characters that should be left alone in character classes when a\n-- SIMILAR TO regexp pattern is converted to POSIX style.\n-- Underscore \"_\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '_[_[:alpha:]_]_';\n                   QUERY PLAN                   \n------------------------------------------------\n Seq Scan on text_tbl\n   Filter: (f1 ~ '^(?:.[_[:alpha:]_].)$'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "-- Percentage \"%\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '%[%[:alnum:]%]%';\n                    QUERY PLAN                    \n--------------------------------------------------\n Seq Scan on text_tbl\n   Filter: (f1 ~ '^(?:.*[%[:alnum:]%].*)$'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "-- Dot \".\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '.[.[:alnum:].].';\n                    QUERY PLAN                    \n--------------------------------------------------\n Seq Scan on text_tbl\n   Filter: (f1 ~ '^(?:\\.[.[:alnum:].]\\.)$'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "-- Dollar \"$\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '$[$[:alnum:]$]$';\n                    QUERY PLAN                    \n--------------------------------------------------\n Seq Scan on text_tbl\n   Filter: (f1 ~ '^(?:\\$[$[:alnum:]$]\\$)$'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "-- Opening parenthesis \"(\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '()[([:alnum:](]()';\n                      QUERY PLAN                      \n------------------------------------------------------\n Seq Scan on text_tbl\n   Filter: (f1 ~ '^(?:(?:)[([:alnum:](](?:))$'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "-- Caret \"^\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '^[^[:alnum:]^[^^][[^^]][\\^][[\\^]]\\^]^';\n                               QUERY PLAN                               \n------------------------------------------------------------------------\n Seq Scan on text_tbl\n   Filter: (f1 ~ '^(?:\\^[^[:alnum:]^[^^][[^^]][\\^][[\\^]]\\^]\\^)$'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "-- Closing square bracket \"]\" at the beginning of character class\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[]%][^]%][^%]%';\n                   QUERY PLAN                   \n------------------------------------------------\n Seq Scan on text_tbl\n   Filter: (f1 ~ '^(?:[]%][^]%][^%].*)$'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "-- Closing square bracket effective after two carets at the beginning\n-- of character class.\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[^^]^';\n              QUERY PLAN               \n---------------------------------------\n Seq Scan on text_tbl\n   Filter: (f1 ~ '^(?:[^^]\\^)$'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "-- Closing square bracket after an escape sequence at the beginning of\n-- a character closes the character class\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[|a]%' ESCAPE '|';\n              QUERY PLAN               \n---------------------------------------\n Seq Scan on text_tbl\n   Filter: (f1 ~ '^(?:[\\a].*)$'::text)\n(2 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "cdf7feb96562071f15ceb070272d7e84246d943d",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/test_setup.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- STRINGS\n-- Test various data entry syntaxes.\n--\n\n-- SQL string continuation syntax\n-- E021-03 character string literals\nSELECT 'first line'\n' - next line'\n\t' - third line'\n\tAS \"Three lines to one\";\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- illegal string continuation syntax\nSELECT 'first line'\n' - next line' /* this comment is not allowed here */\n' - third line'\n\tAS \"Illegal comment within continuation\";\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- Unicode escapes\nSET standard_conforming_strings TO on;\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSELECT U&'d\\0061t\\+000061' AS U&\"d\\0061t\\+000061\";\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "SELECT U&'d!0061t\\+000061' UESCAPE '!' AS U&\"d*0061t\\+000061\" UESCAPE '*';\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT U&'a\\\\b' AS \"a\\b\";\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nSELECT U&' \\' UESCAPE '!' AS \"tricky\";\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SELECT 'tricky' AS U&\"\\\" UESCAPE '!';\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nSELECT U&'wrong: \\061';\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SELECT U&'wrong: \\+0061';\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT U&'wrong: +0061' UESCAPE +;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "SELECT U&'wrong: +0061' UESCAPE '+';\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nSELECT U&'wrong: \\db99';\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT U&'wrong: \\db99xy';\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT U&'wrong: \\db99\\\\';\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT U&'wrong: \\db99\\0061';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT U&'wrong: \\+00db99\\+000061';\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT U&'wrong: \\+2FFFFF';\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- while we're here, check the same cases in E-style literals\nSELECT E'd\\u0061t\\U00000061' AS \"data\";\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT E'a\\\\b' AS \"a\\b\";\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT E'wrong: \\u061';\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT E'wrong: \\U0061';\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT E'wrong: \\udb99';\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "SELECT E'wrong: \\udb99xy';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT E'wrong: \\udb99\\\\';\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT E'wrong: \\udb99\\u0061';\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT E'wrong: \\U0000db99\\U00000061';\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT E'wrong: \\U002FFFFF';\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSET standard_conforming_strings TO off;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT U&'d\\0061t\\+000061' AS U&\"d\\0061t\\+000061\";\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT U&'d!0061t\\+000061' UESCAPE '!' AS U&\"d*0061t\\+000061\" UESCAPE '*';\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nSELECT U&' \\' UESCAPE '!' AS \"tricky\";\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT 'tricky' AS U&\"\\\" UESCAPE '!';\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nSELECT U&'wrong: \\061';\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT U&'wrong: \\+0061';\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT U&'wrong: +0061' UESCAPE '+';\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nRESET standard_conforming_strings;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- bytea\nSET bytea_output TO hex;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SELECT E'\\\\xDeAdBeEf'::bytea;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT E'\\\\x De Ad Be Ef '::bytea;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SELECT E'\\\\xDeAdBeE'::bytea;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SELECT E'\\\\xDeAdBeEx'::bytea;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT E'\\\\xDe00BeEf'::bytea;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT E'DeAdBeEf'::bytea;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT E'De\\\\000dBeEf'::bytea;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT E'De\\123dBeEf'::bytea;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SELECT E'De\\\\123dBeEf'::bytea;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT E'De\\\\678dBeEf'::bytea;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT E'DeAd\\\\\\\\BeEf'::bytea;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nSELECT reverse(''::bytea);\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT reverse('\\xaa'::bytea);\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT reverse('\\xabcd'::bytea);\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nSET bytea_output TO escape;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT E'\\\\xDeAdBeEf'::bytea;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT E'\\\\x De Ad Be Ef '::bytea;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT E'\\\\xDe00BeEf'::bytea;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT E'DeAdBeEf'::bytea;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT E'De\\\\000dBeEf'::bytea;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT E'De\\\\123dBeEf'::bytea;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT E'DeAd\\\\\\\\BeEf'::bytea;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- Test non-error-throwing API too\nSELECT pg_input_is_valid(E'\\\\xDeAdBeE', 'bytea');\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT * FROM pg_input_error_info(E'\\\\xDeAdBeE', 'bytea');\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT * FROM pg_input_error_info(E'\\\\xDeAdBeEx', 'bytea');\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "SELECT * FROM pg_input_error_info(E'foo\\\\99bar', 'bytea');\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\n--\n-- test conversions between various string types\n-- E021-10 implicit casting among the character data types\n--\n\nSELECT CAST(f1 AS text) AS \"text(char)\" FROM CHAR_TBL;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\nSELECT CAST(f1 AS text) AS \"text(varchar)\" FROM VARCHAR_TBL;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nSELECT CAST(name 'namefield' AS text) AS \"text(name)\";\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\n-- since this is an explicit cast, it should truncate w/o error:\nSELECT CAST(f1 AS char(10)) AS \"char(text)\" FROM TEXT_TBL;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "-- note: implicit-cast case is tested in char.sql\n\nSELECT CAST(f1 AS char(20)) AS \"char(text)\" FROM TEXT_TBL;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nSELECT CAST(f1 AS char(10)) AS \"char(varchar)\" FROM VARCHAR_TBL;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nSELECT CAST(name 'namefield' AS char(10)) AS \"char(name)\";\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\nSELECT CAST(f1 AS varchar) AS \"varchar(text)\" FROM TEXT_TBL;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\nSELECT CAST(f1 AS varchar) AS \"varchar(char)\" FROM CHAR_TBL;\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nSELECT CAST(name 'namefield' AS varchar) AS \"varchar(name)\";\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\n--\n-- test SQL string functions\n-- E### and T### are feature reference numbers from SQL99\n--\n\n-- E021-09 trim function\nSELECT TRIM(BOTH FROM '  bunch o blanks  ') = 'bunch o blanks' AS \"bunch o blanks\";\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\nSELECT TRIM(LEADING FROM '  bunch o blanks  ') = 'bunch o blanks  ' AS \"bunch o blanks  \";\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\nSELECT TRIM(TRAILING FROM '  bunch o blanks  ') = '  bunch o blanks' AS \"  bunch o blanks\";\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nSELECT TRIM(BOTH 'x' FROM 'xxxxxsome Xsxxxxx') = 'some Xs' AS \"some Xs\";\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- E021-06 substring expression\nSELECT SUBSTRING('1234567890' FROM 3) = '34567890' AS \"34567890\";\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nSELECT SUBSTRING('1234567890' FROM 4 FOR 3) = '456' AS \"456\";\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n-- test overflow cases\nSELECT SUBSTRING('string' FROM 2 FOR 2147483646) AS \"tring\";\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "SELECT SUBSTRING('string' FROM -10 FOR 2147483646) AS \"string\";\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "SELECT SUBSTRING('string' FROM -10 FOR -2147483646) AS \"error\";\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\n-- T581 regular expression substring (with SQL's bizarre regexp syntax)\nSELECT SUBSTRING('abcdefg' SIMILAR 'a#\"(b_d)#\"%' ESCAPE '#') AS \"bcd\";\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "-- obsolete SQL99 syntax\nSELECT SUBSTRING('abcdefg' FROM 'a#\"(b_d)#\"%' FOR '#') AS \"bcd\";\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\n-- No match should return NULL\nSELECT SUBSTRING('abcdefg' SIMILAR '#\"(b_d)#\"%' ESCAPE '#') IS NULL AS \"True\";\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\n-- Null inputs should return NULL\nSELECT SUBSTRING('abcdefg' SIMILAR '%' ESCAPE NULL) IS NULL AS \"True\";\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "SELECT SUBSTRING(NULL SIMILAR '%' ESCAPE '#') IS NULL AS \"True\";\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "SELECT SUBSTRING('abcdefg' SIMILAR NULL ESCAPE '#') IS NULL AS \"True\";\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\n-- The first and last parts should act non-greedy\nSELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%#\"g' ESCAPE '#') AS \"bcdef\";\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SELECT SUBSTRING('abcdefg' SIMILAR 'a*#\"%#\"g*' ESCAPE '#') AS \"abcdefg\";\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\n-- Vertical bar in any part affects only that part\nSELECT SUBSTRING('abcdefg' SIMILAR 'a|b#\"%#\"g' ESCAPE '#') AS \"bcdef\";\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "SELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%#\"x|g' ESCAPE '#') AS \"bcdef\";\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "SELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%|ab#\"g' ESCAPE '#') AS \"bcdef\";\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\n-- Can't have more than two part separators\nSELECT SUBSTRING('abcdefg' SIMILAR 'a*#\"%#\"g*#\"x' ESCAPE '#') AS \"error\";\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\n-- Postgres extension: with 0 or 1 separator, assume parts 1 and 3 are empty\nSELECT SUBSTRING('abcdefg' SIMILAR 'a#\"%g' ESCAPE '#') AS \"bcdefg\";\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "SELECT SUBSTRING('abcdefg' SIMILAR 'a%g' ESCAPE '#') AS \"abcdefg\";\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "\n-- substring() with just two arguments is not allowed by SQL spec;\n-- we accept it, but we interpret the pattern as a POSIX regexp not SQL\nSELECT SUBSTRING('abcdefg' FROM 'c.e') AS \"cde\";\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\n-- With a parenthesized subexpression, return only what matches the subexpr\nSELECT SUBSTRING('abcdefg' FROM 'b(.*)f') AS \"cde\";\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "-- Check case where we have a match, but not a subexpression match\nSELECT SUBSTRING('foo' FROM 'foo(bar)?') IS NULL AS t;\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\n-- Check behavior of SIMILAR TO, which uses largely the same regexp variant\nSELECT 'abcdefg' SIMILAR TO '_bcd%' AS true;\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "SELECT 'abcdefg' SIMILAR TO 'bcd%' AS false;\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '#' AS false;\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "SELECT 'abcd%' SIMILAR TO '_bcd#%' ESCAPE '#' AS true;\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "-- Postgres uses '\\' as the default escape character, which is not per spec\nSELECT 'abcdefg' SIMILAR TO '_bcd\\%' AS false;\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "-- and an empty string to mean \"no escape\", which is also not per spec\nSELECT 'abcd\\efg' SIMILAR TO '_bcd\\%' ESCAPE '' AS true;\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "-- these behaviors are per spec, though:\nSELECT 'abcdefg' SIMILAR TO '_bcd%' ESCAPE NULL AS null;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '##' AS error;\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "\n-- Characters that should be left alone in character classes when a\n-- SIMILAR TO regexp pattern is converted to POSIX style.\n-- Underscore \"_\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '_[_[:alpha:]_]_';\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "-- Percentage \"%\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '%[%[:alnum:]%]%';\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "-- Dot \".\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '.[.[:alnum:].].';\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "-- Dollar \"$\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '$[$[:alnum:]$]$';\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "-- Opening parenthesis \"(\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '()[([:alnum:](]()';\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "-- Caret \"^\"\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '^[^[:alnum:]^[^^][[^^]][\\^][[\\^]]\\^]^';\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "-- Closing square bracket \"]\" at the beginning of character class\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[]%][^]%][^%]%';\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "-- Closing square bracket effective after two carets at the beginning\n-- of character class.\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[^^]^';\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "-- Closing square bracket after an escape sequence at the beginning of\n-- a character closes the character class\nEXPLAIN (COSTS OFF) SELECT * FROM TEXT_TBL WHERE f1 SIMILAR TO '[|a]%' ESCAPE '|';\n",
+   "offset": 221
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v2\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/strings.out\", \"first_judged_line\": 221, \"judged_steps\": [116], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"set\"], \"setup_files\": [\"src/test/regress/sql/test_setup.sql\"], \"steps_lines\": [1, 223], \"test_file\": \"src/test/regress/sql/strings.sql\", \"unechoed_steps\": []}"
+}

@@ -1,0 +1,1933 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-b0cc0a71e0a0",
+ "source": {
+  "kind": "git",
+  "commit": "b0cc0a71e0a0a760f54c72edb8cd000e4555442b",
+  "date": "2025-09-17T16:32:57-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Calculate agglevelsup correctly when Aggref contains a CTE.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Tests for common table expressions (WITH query, ... SELECT ...)\n--\n\n-- Basic WITH\nWITH q1(x,y) AS (SELECT 1,2)\nSELECT * FROM q1, q1 AS q2;\n",
+   "\n-- Multiple uses are evaluated only once\nSELECT count(*) FROM (\n  WITH q1(x) AS (SELECT random() FROM generate_series(1, 5))\n    SELECT * FROM q1\n  UNION\n    SELECT * FROM q1\n) ss;\n",
+   "\n-- WITH RECURSIVE\n\n-- sum of 1..100\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+   "\nWITH RECURSIVE t(n) AS (\n    SELECT (VALUES(1))\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 5\n)\nSELECT * FROM t;\n",
+   "\n-- UNION DISTINCT requires hashable type\nWITH RECURSIVE t(n) AS (\n    VALUES ('01'::varbit)\nUNION\n    SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit\n)\nSELECT n FROM t;\n",
+   "\n-- recursive view\nCREATE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 5;\n",
+   "\nSELECT * FROM nums;\n",
+   "\nCREATE OR REPLACE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 6;\n",
+   "\nSELECT * FROM nums;\n",
+   "\n-- This is an infinite loop with UNION ALL, but not with UNION\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT 10-n FROM t)\nSELECT * FROM t;\n",
+   "\n-- This'd be an infinite loop, but outside query reads only as much as needed\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n",
+   "\n-- UNION case should have same property\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n",
+   "\n-- Test behavior with an unknown-type literal in the WITH\nWITH q AS (SELECT 'foo' AS x)\nSELECT x, pg_typeof(x) FROM q;\n",
+   "\nWITH RECURSIVE t(n) AS (\n    SELECT 'foo'\nUNION ALL\n    SELECT n || ' bar' FROM t WHERE length(n) < 20\n)\nSELECT n, pg_typeof(n) FROM t;\n",
+   "\n-- In a perfect world, this would work and resolve the literal as int ...\n-- but for now, we have to be content with resolving to text too soon.\nWITH RECURSIVE t(n) AS (\n    SELECT '7'\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 10\n)\nSELECT n, pg_typeof(n) FROM t;\n",
+   "\n-- Deeply nested WITH caused a list-munging problem in v13\n-- Detection of cross-references and self-references\nWITH RECURSIVE w1(c1) AS\n (WITH w2(c2) AS\n  (WITH w3(c3) AS\n   (WITH w4(c4) AS\n    (WITH w5(c5) AS\n     (WITH RECURSIVE w6(c6) AS\n      (WITH w6(c6) AS\n       (WITH w8(c8) AS\n        (SELECT 1)\n        SELECT * FROM w8)\n       SELECT * FROM w6)\n      SELECT * FROM w6)\n     SELECT * FROM w5)\n    SELECT * FROM w4)\n   SELECT * FROM w3)\n  SELECT * FROM w2)\nSELECT * FROM w1;\n",
+   "-- Detection of invalid self-references\nWITH RECURSIVE outermost(x) AS (\n SELECT 1\n UNION (WITH innermost1 AS (\n  SELECT 2\n  UNION (WITH innermost2 AS (\n   SELECT 3\n   UNION (WITH innermost3 AS (\n    SELECT 4\n    UNION (WITH innermost4 AS (\n     SELECT 5\n     UNION (WITH innermost5 AS (\n      SELECT 6\n      UNION (WITH innermost6 AS\n       (SELECT 7)\n       SELECT * FROM innermost6))\n      SELECT * FROM innermost5))\n     SELECT * FROM innermost4))\n    SELECT * FROM innermost3))\n   SELECT * FROM innermost2))\n  SELECT * FROM outermost\n  UNION SELECT * FROM innermost1)\n )\n SELECT * FROM outermost ORDER BY 1;\n",
+   "\n--\n-- Some examples with a tree\n--\n-- department structure represented here is as follows:\n--\n-- ROOT-+->A-+->B-+->C\n--      |         |\n--      |         +->D-+->F\n--      +->E-+->G\n\nCREATE TEMP TABLE department (\n\tid INTEGER PRIMARY KEY,  -- department ID\n\tparent_department INTEGER REFERENCES department, -- upper department ID\n\tname TEXT -- department name\n);\n",
+   "\nINSERT INTO department VALUES (0, NULL, 'ROOT');\n",
+   "INSERT INTO department VALUES (1, 0, 'A');\n",
+   "INSERT INTO department VALUES (2, 1, 'B');\n",
+   "INSERT INTO department VALUES (3, 2, 'C');\n",
+   "INSERT INTO department VALUES (4, 2, 'D');\n",
+   "INSERT INTO department VALUES (5, 0, 'E');\n",
+   "INSERT INTO department VALUES (6, 4, 'F');\n",
+   "INSERT INTO department VALUES (7, 5, 'G');\n",
+   "\n\n-- extract all departments under 'A'. Result should be A, B, C, D and F\nWITH RECURSIVE subdepartment AS\n(\n\t-- non recursive term\n\tSELECT name as root_name, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.root_name, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "\n-- extract all departments under 'A' with \"level\" number\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "\n-- extract all departments under 'A' with \"level\" number.\n-- Only shows level 2 or more\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment WHERE level >= 2 ORDER BY name;\n",
+   "\n-- \"RECURSIVE\" is ignored if the query has no self-reference\nWITH RECURSIVE subdepartment AS\n(\n\t-- note lack of recursive UNION structure\n\tSELECT * FROM department WHERE name = 'A'\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "\n-- exercise the deduplication code of a UNION with mixed input slot types\nWITH RECURSIVE subdepartment AS\n(\n\t-- select all columns to prevent projection\n\tSELECT id, parent_department, name FROM department WHERE name = 'A'\n\n\tUNION\n\n\t-- joins do projection\n\tSELECT d.id, d.parent_department, d.name FROM department AS d\n\tINNER JOIN subdepartment AS sd ON d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "\n-- inside subqueries\nSELECT count(*) FROM (\n    WITH RECURSIVE t(n) AS (\n        SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 500\n    )\n    SELECT * FROM t) AS t WHERE n < (\n        SELECT count(*) FROM (\n            WITH RECURSIVE t(n) AS (\n                   SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100\n                )\n            SELECT * FROM t WHERE n < 50000\n         ) AS t WHERE n < 100);\n",
+   "\n-- use same CTE twice at different subquery levels\nWITH q1(x,y) AS (\n    SELECT hundred, sum(ten) FROM tenk1 GROUP BY hundred\n  )\nSELECT count(*) FROM q1 WHERE y > (SELECT sum(y)/100 FROM q1 qsub);\n",
+   "\n-- via a VIEW\nCREATE TEMPORARY VIEW vsubdepartment AS\n\tWITH RECURSIVE subdepartment AS\n\t(\n\t\t -- non recursive term\n\t\tSELECT * FROM department WHERE name = 'A'\n\t\tUNION ALL\n\t\t-- recursive term\n\t\tSELECT d.* FROM department AS d, subdepartment AS sd\n\t\t\tWHERE d.parent_department = sd.id\n\t)\n\tSELECT * FROM subdepartment;\n",
+   "\nSELECT * FROM vsubdepartment ORDER BY name;\n",
+   "\n-- Check reverse listing\nSELECT pg_get_viewdef('vsubdepartment'::regclass);\n",
+   "SELECT pg_get_viewdef('vsubdepartment'::regclass, true);\n",
+   "\n-- Another reverse-listing example\nCREATE VIEW sums_1_100 AS\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+   "\n\\d+ sums_1_100\n",
+   "\n-- corner case in which sub-WITH gets initialized first\nwith recursive q as (\n      select * from department\n    union all\n      (with x as (select * from q)\n       select * from x)\n    )\nselect * from q limit 24;\n",
+   "\nwith recursive q as (\n      select * from department\n    union all\n      (with recursive x as (\n           select * from department\n         union all\n           (select * from q union all select * from x)\n        )\n       select * from x)\n    )\nselect * from q limit 32;\n",
+   "\n-- recursive term has sub-UNION\nWITH RECURSIVE t(i,j) AS (\n\tVALUES (1,2)\n\tUNION ALL\n\tSELECT t2.i, t.j+1 FROM\n\t\t(SELECT 2 AS i UNION ALL SELECT 3 AS i) AS t2\n\t\tJOIN t ON (t2.i = t.i+1))\n\n\tSELECT * FROM t;\n",
+   "\n--\n-- different tree example\n--\nCREATE TEMPORARY TABLE tree(\n    id INTEGER PRIMARY KEY,\n    parent_id INTEGER REFERENCES tree(id)\n);\n",
+   "\nINSERT INTO tree\nVALUES (1, NULL), (2, 1), (3,1), (4,2), (5,2), (6,2), (7,3), (8,3),\n       (9,4), (10,4), (11,7), (12,7), (13,7), (14, 9), (15,11), (16,11);\n",
+   "\n--\n-- get all paths from \"second level\" nodes to leaf nodes\n--\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.*, t2.* FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tORDER BY t1.id, t2.id;\n",
+   "\n-- just count 'em\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, count(t2.*) FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tGROUP BY t1.id\n\tORDER BY t1.id;\n",
+   "\n-- this variant tickled a whole-row-variable bug in 8.4devel\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, t2.path, t2 FROM t AS t1 JOIN t AS t2 ON\n(t1.id=t2.id);\n",
+   "\nCREATE TEMP TABLE duplicates (a INT NOT NULL);\n",
+   "INSERT INTO duplicates VALUES(1), (1);\n",
+   "\n-- Try out a recursive UNION case where the non-recursive part's table slot\n-- uses TTSOpsBufferHeapTuple and contains duplicate rows.\nWITH RECURSIVE cte (a) as (\n\tSELECT a FROM duplicates\n\tUNION\n\tSELECT a FROM cte\n)\nSELECT a FROM cte;\n",
+   "\n-- test that column statistics from a materialized CTE are available\n-- to upper planner (otherwise, we'd get a stupider plan)\nexplain (costs off)\nwith x as materialized (select unique1 from tenk1 b)\nselect count(*) from tenk1 a\n  where unique1 in (select * from x);\n",
+   "\nexplain (costs off)\nwith x as materialized (insert into tenk1 default values returning unique1)\nselect count(*) from tenk1 a\n  where unique1 in (select * from x);\n",
+   "\n-- test that pathkeys from a materialized CTE are propagated up to the\n-- outer query\nexplain (costs off)\nwith x as materialized (select unique1 from tenk1 b order by unique1)\nselect count(*) from tenk1 a\n  where unique1 in (select * from x);\n",
+   "\n-- SEARCH clause\n\ncreate temp table graph0( f int, t int, label text );\n",
+   "\ninsert into graph0 values\n\t(1, 2, 'arc 1 -> 2'),\n\t(1, 3, 'arc 1 -> 3'),\n\t(2, 3, 'arc 2 -> 3'),\n\t(1, 4, 'arc 1 -> 4'),\n\t(4, 5, 'arc 4 -> 5');\n",
+   "\nexplain (verbose, costs off)\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion distinct\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "\nexplain (verbose, costs off)\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion distinct\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "\n-- a constant initial value causes issues for EXPLAIN\nexplain (verbose, costs off)\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search depth first by x set y\nselect * from test limit 5;\n",
+   "\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search depth first by x set y\nselect * from test limit 5;\n",
+   "\nexplain (verbose, costs off)\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search breadth first by x set y\nselect * from test limit 5;\n",
+   "\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search breadth first by x set y\nselect * from test limit 5;\n",
+   "\n-- various syntax errors\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by foo, tar set seq\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set label\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t, f set seq\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\t(select * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t)\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "\n-- check that we distinguish same CTE name used at different levels\n-- (this case could be supported, perhaps, but it isn't today)\nwith recursive x(col) as (\n\tselect 1\n\tunion\n\t(with x as (select * from x)\n\t select * from x)\n) search depth first by col set seq\nselect * from x;\n",
+   "\n-- test ruleutils and view expansion\ncreate temp view v_search as\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect f, t, label from search_graph;\n",
+   "\nselect pg_get_viewdef('v_search');\n",
+   "\nselect * from v_search;\n",
+   "\n--\n-- test cycle detection\n--\ncreate temp table graph( f int, t int, label text );\n",
+   "\ninsert into graph values\n\t(1, 2, 'arc 1 -> 2'),\n\t(1, 3, 'arc 1 -> 3'),\n\t(2, 3, 'arc 2 -> 3'),\n\t(1, 4, 'arc 1 -> 4'),\n\t(4, 5, 'arc 4 -> 5'),\n\t(5, 1, 'arc 5 -> 1');\n",
+   "\nwith recursive search_graph(f, t, label, is_cycle, path) as (\n\tselect *, false, array[row(g.f, g.t)] from graph g\n\tunion all\n\tselect g.*, row(g.f, g.t) = any(path), path || row(g.f, g.t)\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t and not is_cycle\n)\nselect * from search_graph;\n",
+   "\n-- UNION DISTINCT exercises row type hashing support\nwith recursive search_graph(f, t, label, is_cycle, path) as (\n\tselect *, false, array[row(g.f, g.t)] from graph g\n\tunion distinct\n\tselect g.*, row(g.f, g.t) = any(path), path || row(g.f, g.t)\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t and not is_cycle\n)\nselect * from search_graph;\n",
+   "\n-- ordering by the path column has same effect as SEARCH DEPTH FIRST\nwith recursive search_graph(f, t, label, is_cycle, path) as (\n\tselect *, false, array[row(g.f, g.t)] from graph g\n\tunion all\n\tselect g.*, row(g.f, g.t) = any(path), path || row(g.f, g.t)\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t and not is_cycle\n)\nselect * from search_graph order by path;\n",
+   "\n-- CYCLE clause\n\nexplain (verbose, costs off)\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle using path\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle using path\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion distinct\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to 'Y' default 'N' using path\nselect * from search_graph;\n",
+   "\nexplain (verbose, costs off)\nwith recursive test as (\n  select 0 as x\n  union all\n  select (x + 1) % 10\n  from test\n) cycle x set is_cycle using path\nselect * from test;\n",
+   "\nwith recursive test as (\n  select 0 as x\n  union all\n  select (x + 1) % 10\n  from test\n) cycle x set is_cycle using path\nselect * from test;\n",
+   "\nwith recursive test as (\n  select 0 as x\n  union all\n  select (x + 1) % 10\n  from test\n    where not is_cycle  -- redundant, but legal\n) cycle x set is_cycle using path\nselect * from test;\n",
+   "\n-- multiple CTEs\nwith recursive\ngraph(f, t, label) as (\n  values (1, 2, 'arc 1 -> 2'),\n         (1, 3, 'arc 1 -> 3'),\n         (2, 3, 'arc 2 -> 3'),\n         (1, 4, 'arc 1 -> 4'),\n         (4, 5, 'arc 4 -> 5'),\n         (5, 1, 'arc 5 -> 1')\n),\nsearch_graph(f, t, label) as (\n        select * from graph g\n        union all\n        select g.*\n        from graph g, search_graph sg\n        where g.f = sg.t\n) cycle f, t set is_cycle to true default false using path\nselect f, t, label from search_graph;\n",
+   "\n-- star expansion\nwith recursive a as (\n\tselect 1 as b\n\tunion all\n\tselect * from a\n) cycle b set c using p\nselect * from a;\n",
+   "\n-- search+cycle\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\n  cycle f, t set is_cycle using path\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\n  cycle f, t set is_cycle using path\nselect * from search_graph;\n",
+   "\n-- various syntax errors\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle foo, tar set is_cycle using path\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to true default 55 using path\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to point '(1,1)' default point '(0,0)' using path\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set label to true default false using path\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to true default false using label\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set foo to true default false using foo\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t, f set is_cycle to true default false using path\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set foo\n  cycle f, t set foo to true default false using path\nselect * from search_graph;\n",
+   "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set foo\n  cycle f, t set is_cycle to true default false using foo\nselect * from search_graph;\n",
+   "\n-- test ruleutils and view expansion\ncreate temp view v_cycle1 as\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle using path\nselect f, t, label from search_graph;\n",
+   "\ncreate temp view v_cycle2 as\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to 'Y' default 'N' using path\nselect f, t, label from search_graph;\n",
+   "\nselect pg_get_viewdef('v_cycle1');\n",
+   "select pg_get_viewdef('v_cycle2');\n",
+   "\nselect * from v_cycle1;\n",
+   "select * from v_cycle2;\n",
+   "\n--\n-- test multiple WITH queries\n--\nWITH RECURSIVE\n  y (id) AS (VALUES (1)),\n  x (id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM x WHERE id < 5)\nSELECT * FROM x;\n",
+   "\n-- forward reference OK\nWITH RECURSIVE\n    x(id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM x WHERE id < 5),\n    y(id) AS (values (1))\n SELECT * FROM x;\n",
+   "\nWITH RECURSIVE\n   x(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 5),\n   y(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM y WHERE id < 10)\n SELECT y.*, x.* FROM y LEFT JOIN x USING (id);\n",
+   "\nWITH RECURSIVE\n   x(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 5),\n   y(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 10)\n SELECT y.*, x.* FROM y LEFT JOIN x USING (id);\n",
+   "\nWITH RECURSIVE\n   x(id) AS\n     (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 3 ),\n   y(id) AS\n     (SELECT * FROM x UNION ALL SELECT * FROM x),\n   z(id) AS\n     (SELECT * FROM x UNION ALL SELECT id+1 FROM z WHERE id < 10)\n SELECT * FROM z;\n",
+   "\nWITH RECURSIVE\n   x(id) AS\n     (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 3 ),\n   y(id) AS\n     (SELECT * FROM x UNION ALL SELECT * FROM x),\n   z(id) AS\n     (SELECT * FROM y UNION ALL SELECT id+1 FROM z WHERE id < 10)\n SELECT * FROM z;\n",
+   "\n--\n-- Test WITH attached to a data-modifying statement\n--\n\nCREATE TEMPORARY TABLE y (a INTEGER);\n",
+   "INSERT INTO y SELECT generate_series(1, 10);\n",
+   "\nWITH t AS (\n\tSELECT a FROM y\n)\nINSERT INTO y\nSELECT a+20 FROM t RETURNING *;\n",
+   "\nSELECT * FROM y;\n",
+   "\nWITH t AS (\n\tSELECT a FROM y\n)\nUPDATE y SET a = y.a-10 FROM t WHERE y.a > 20 AND t.a = y.a RETURNING y.a;\n",
+   "\nSELECT * FROM y;\n",
+   "\nWITH RECURSIVE t(a) AS (\n\tSELECT 11\n\tUNION ALL\n\tSELECT a+1 FROM t WHERE a < 50\n)\nDELETE FROM y USING t WHERE t.a = y.a RETURNING y.a;\n",
+   "\nSELECT * FROM y;\n",
+   "\nDROP TABLE y;\n",
+   "\n--\n-- error cases\n--\n\nWITH x(n, b) AS (SELECT 1)\nSELECT * FROM x;\n",
+   "\n-- INTERSECT\nWITH RECURSIVE x(n) AS (SELECT 1 INTERSECT SELECT n+1 FROM x)\n\tSELECT * FROM x;\n",
+   "\nWITH RECURSIVE x(n) AS (SELECT 1 INTERSECT ALL SELECT n+1 FROM x)\n\tSELECT * FROM x;\n",
+   "\n-- EXCEPT\nWITH RECURSIVE x(n) AS (SELECT 1 EXCEPT SELECT n+1 FROM x)\n\tSELECT * FROM x;\n",
+   "\nWITH RECURSIVE x(n) AS (SELECT 1 EXCEPT ALL SELECT n+1 FROM x)\n\tSELECT * FROM x;\n",
+   "\n-- no non-recursive term\nWITH RECURSIVE x(n) AS (SELECT n FROM x)\n\tSELECT * FROM x;\n",
+   "\n-- recursive term in the left hand side (strictly speaking, should allow this)\nWITH RECURSIVE x(n) AS (SELECT n FROM x UNION ALL SELECT 1)\n\tSELECT * FROM x;\n",
+   "\n-- allow this, because we historically have\nWITH RECURSIVE x(n) AS (\n  WITH x1 AS (SELECT 1 AS n)\n    SELECT 0\n    UNION\n    SELECT * FROM x1)\n\tSELECT * FROM x;\n",
+   "\n-- but this should be rejected\nWITH RECURSIVE x(n) AS (\n  WITH x1 AS (SELECT 1 FROM x)\n    SELECT 0\n    UNION\n    SELECT * FROM x1)\n\tSELECT * FROM x;\n",
+   "\n-- and this too\nWITH RECURSIVE x(n) AS (\n  (WITH x1 AS (SELECT 1 FROM x) SELECT * FROM x1)\n  UNION\n  SELECT 0)\n\tSELECT * FROM x;\n",
+   "\n-- and this\nWITH RECURSIVE x(n) AS (\n  SELECT 0 UNION SELECT 1\n  ORDER BY (SELECT n FROM x))\n\tSELECT * FROM x;\n",
+   "\n-- and this\nWITH RECURSIVE x(n) AS (\n  WITH sub_cte AS (SELECT * FROM x)\n  DELETE FROM graph RETURNING f)\n\tSELECT * FROM x;\n",
+   "\n\nCREATE TEMPORARY TABLE y (a INTEGER);\n",
+   "INSERT INTO y SELECT generate_series(1, 10);\n",
+   "\n-- LEFT JOIN\n\nWITH RECURSIVE x(n) AS (SELECT a FROM y WHERE a = 1\n\tUNION ALL\n\tSELECT x.n+1 FROM y LEFT JOIN x ON x.n = y.a WHERE n < 10)\nSELECT * FROM x;\n",
+   "\n-- RIGHT JOIN\nWITH RECURSIVE x(n) AS (SELECT a FROM y WHERE a = 1\n\tUNION ALL\n\tSELECT x.n+1 FROM x RIGHT JOIN y ON x.n = y.a WHERE n < 10)\nSELECT * FROM x;\n",
+   "\n-- FULL JOIN\nWITH RECURSIVE x(n) AS (SELECT a FROM y WHERE a = 1\n\tUNION ALL\n\tSELECT x.n+1 FROM x FULL JOIN y ON x.n = y.a WHERE n < 10)\nSELECT * FROM x;\n",
+   "\n-- subquery\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x\n                          WHERE n IN (SELECT * FROM x))\n  SELECT * FROM x;\n",
+   "\n-- aggregate functions\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT count(*) FROM x)\n  SELECT * FROM x;\n",
+   "\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT sum(n) FROM x)\n  SELECT * FROM x;\n",
+   "\n-- ORDER BY\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x ORDER BY 1)\n  SELECT * FROM x;\n",
+   "\n-- LIMIT/OFFSET\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1)\n  SELECT * FROM x;\n",
+   "\n-- FOR UPDATE\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x FOR UPDATE)\n  SELECT * FROM x;\n",
+   "\n-- target list has a recursive query name\nWITH RECURSIVE x(id) AS (values (1)\n    UNION ALL\n    SELECT (SELECT * FROM x) FROM x WHERE id < 5\n) SELECT * FROM x;\n",
+   "\n-- mutual recursive query (not implemented)\nWITH RECURSIVE\n  x (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM y WHERE id < 5),\n  y (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 5)\nSELECT * FROM x;\n",
+   "\n-- non-linear recursion is not allowed\nWITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n       (SELECT i+1 FROM foo WHERE i < 10\n          UNION ALL\n       SELECT i+1 FROM foo WHERE i < 5)\n) SELECT * FROM foo;\n",
+   "\nWITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n\t   SELECT * FROM\n       (SELECT i+1 FROM foo WHERE i < 10\n          UNION ALL\n       SELECT i+1 FROM foo WHERE i < 5) AS t\n) SELECT * FROM foo;\n",
+   "\nWITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n       (SELECT i+1 FROM foo WHERE i < 10\n          EXCEPT\n       SELECT i+1 FROM foo WHERE i < 5)\n) SELECT * FROM foo;\n",
+   "\nWITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n       (SELECT i+1 FROM foo WHERE i < 10\n          INTERSECT\n       SELECT i+1 FROM foo WHERE i < 5)\n) SELECT * FROM foo;\n",
+   "\n-- Wrong type induced from non-recursive term\nWITH RECURSIVE foo(i) AS\n   (SELECT i FROM (VALUES(1),(2)) t(i)\n   UNION ALL\n   SELECT (i+1)::numeric(10,0) FROM foo WHERE i < 10)\nSELECT * FROM foo;\n",
+   "\n-- rejects different typmod, too (should we allow this?)\nWITH RECURSIVE foo(i) AS\n   (SELECT i::numeric(3,0) FROM (VALUES(1),(2)) t(i)\n   UNION ALL\n   SELECT (i+1)::numeric(10,0) FROM foo WHERE i < 10)\nSELECT * FROM foo;\n",
+   "\n-- disallow OLD/NEW reference in CTE\nCREATE TEMPORARY TABLE x (n integer);\n",
+   "CREATE RULE r2 AS ON UPDATE TO x DO INSTEAD\n    WITH t AS (SELECT OLD.*) UPDATE y SET a = t.n FROM t;\n",
+   "\n--\n-- test for bug #4902\n--\nwith cte(foo) as ( values(42) ) values((select foo from cte));\n",
+   "with cte(foo) as ( select 42 ) select * from ((select foo from cte)) q;\n",
+   "\n-- test CTE referencing an outer-level variable (to see that changed-parameter\n-- signaling still works properly after fixing this bug)\nselect ( with cte(foo) as ( values(f1) )\n         select (select foo from cte) )\nfrom int4_tbl;\n",
+   "\nselect ( with cte(foo) as ( values(f1) )\n          values((select foo from cte)) )\nfrom int4_tbl;\n",
+   "\n--\n-- test for bug #19055: interaction of WITH with aggregates\n--\n-- The reference to cte1 must determine the aggregate's level,\n-- even though it contains no Vars referencing cte1\nexplain (verbose, costs off)\nselect f1, (with cte1(x,y) as (select 1,2)\n            select count((select i4.f1 from cte1))) as ss\nfrom int4_tbl i4;\n",
+   "\nselect f1, (with cte1(x,y) as (select 1,2)\n            select count((select i4.f1 from cte1))) as ss\nfrom int4_tbl i4;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "with"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Tests for common table expressions (WITH query, ... SELECT ...)\n--\n-- Basic WITH\nWITH q1(x,y) AS (SELECT 1,2)\nSELECT * FROM q1, q1 AS q2;\n x | y | x | y \n---+---+---+---\n 1 | 2 | 1 | 2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- Multiple uses are evaluated only once\nSELECT count(*) FROM (\n  WITH q1(x) AS (SELECT random() FROM generate_series(1, 5))\n    SELECT * FROM q1\n  UNION\n    SELECT * FROM q1\n) ss;\n count \n-------\n     5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- WITH RECURSIVE\n-- sum of 1..100\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n sum  \n------\n 5050\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "WITH RECURSIVE t(n) AS (\n    SELECT (VALUES(1))\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 5\n)\nSELECT * FROM t;\n n \n---\n 1\n 2\n 3\n 4\n 5\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- UNION DISTINCT requires hashable type\nWITH RECURSIVE t(n) AS (\n    VALUES ('01'::varbit)\nUNION\n    SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit\n)\nSELECT n FROM t;\nERROR:  could not implement recursive UNION\nDETAIL:  All column datatypes must be hashable.\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- recursive view\nCREATE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 5;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT * FROM nums;\n n \n---\n 1\n 2\n 3\n 4\n 5\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE OR REPLACE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 6;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT * FROM nums;\n n \n---\n 1\n 2\n 3\n 4\n 5\n 6\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- This is an infinite loop with UNION ALL, but not with UNION\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT 10-n FROM t)\nSELECT * FROM t;\n n \n---\n 1\n 9\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- This'd be an infinite loop, but outside query reads only as much as needed\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n n  \n----\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n 10\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- UNION case should have same property\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n n  \n----\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n 10\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- Test behavior with an unknown-type literal in the WITH\nWITH q AS (SELECT 'foo' AS x)\nSELECT x, pg_typeof(x) FROM q;\n  x  | pg_typeof \n-----+-----------\n foo | text\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "WITH RECURSIVE t(n) AS (\n    SELECT 'foo'\nUNION ALL\n    SELECT n || ' bar' FROM t WHERE length(n) < 20\n)\nSELECT n, pg_typeof(n) FROM t;\n            n            | pg_typeof \n-------------------------+-----------\n foo                     | text\n foo bar                 | text\n foo bar bar             | text\n foo bar bar bar         | text\n foo bar bar bar bar     | text\n foo bar bar bar bar bar | text\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- In a perfect world, this would work and resolve the literal as int ...\n-- but for now, we have to be content with resolving to text too soon.\nWITH RECURSIVE t(n) AS (\n    SELECT '7'\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 10\n)\nSELECT n, pg_typeof(n) FROM t;\nERROR:  operator does not exist: text + integer\nLINE 4:     SELECT n+1 FROM t WHERE n < 10\n                    ^\nDETAIL:  No operator of that name accepts the given argument types.\nHINT:  You might need to add explicit type casts.\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- Deeply nested WITH caused a list-munging problem in v13\n-- Detection of cross-references and self-references\nWITH RECURSIVE w1(c1) AS\n (WITH w2(c2) AS\n  (WITH w3(c3) AS\n   (WITH w4(c4) AS\n    (WITH w5(c5) AS\n     (WITH RECURSIVE w6(c6) AS\n      (WITH w6(c6) AS\n       (WITH w8(c8) AS\n        (SELECT 1)\n        SELECT * FROM w8)\n       SELECT * FROM w6)\n      SELECT * FROM w6)\n     SELECT * FROM w5)\n    SELECT * FROM w4)\n   SELECT * FROM w3)\n  SELECT * FROM w2)\nSELECT * FROM w1;\n c1 \n----\n  1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- Detection of invalid self-references\nWITH RECURSIVE outermost(x) AS (\n SELECT 1\n UNION (WITH innermost1 AS (\n  SELECT 2\n  UNION (WITH innermost2 AS (\n   SELECT 3\n   UNION (WITH innermost3 AS (\n    SELECT 4\n    UNION (WITH innermost4 AS (\n     SELECT 5\n     UNION (WITH innermost5 AS (\n      SELECT 6\n      UNION (WITH innermost6 AS\n       (SELECT 7)\n       SELECT * FROM innermost6))\n      SELECT * FROM innermost5))\n     SELECT * FROM innermost4))\n    SELECT * FROM innermost3))\n   SELECT * FROM innermost2))\n  SELECT * FROM outermost\n  UNION SELECT * FROM innermost1)\n )\n SELECT * FROM outermost ORDER BY 1;\n x \n---\n 1\n 2\n 3\n 4\n 5\n 6\n 7\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "--\n-- Some examples with a tree\n--\n-- department structure represented here is as follows:\n--\n-- ROOT-+->A-+->B-+->C\n--      |         |\n--      |         +->D-+->F\n--      +->E-+->G\nCREATE TEMP TABLE department (\n\tid INTEGER PRIMARY KEY,  -- department ID\n\tparent_department INTEGER REFERENCES department, -- upper department ID\n\tname TEXT -- department name\n);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "INSERT INTO department VALUES (0, NULL, 'ROOT');\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "INSERT INTO department VALUES (1, 0, 'A');\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "INSERT INTO department VALUES (2, 1, 'B');\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "INSERT INTO department VALUES (3, 2, 'C');\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "INSERT INTO department VALUES (4, 2, 'D');\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "INSERT INTO department VALUES (5, 0, 'E');\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "INSERT INTO department VALUES (6, 4, 'F');\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "INSERT INTO department VALUES (7, 5, 'G');\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "-- extract all departments under 'A'. Result should be A, B, C, D and F\nWITH RECURSIVE subdepartment AS\n(\n\t-- non recursive term\n\tSELECT name as root_name, * FROM department WHERE name = 'A'\n\tUNION ALL\n\t-- recursive term\n\tSELECT sd.root_name, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n root_name | id | parent_department | name \n-----------+----+-------------------+------\n A         |  1 |                 0 | A\n A         |  2 |                 1 | B\n A         |  3 |                 2 | C\n A         |  4 |                 2 | D\n A         |  6 |                 4 | F\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- extract all departments under 'A' with \"level\" number\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\tUNION ALL\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n level | id | parent_department | name \n-------+----+-------------------+------\n     1 |  1 |                 0 | A\n     2 |  2 |                 1 | B\n     3 |  3 |                 2 | C\n     3 |  4 |                 2 | D\n     4 |  6 |                 4 | F\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "-- extract all departments under 'A' with \"level\" number.\n-- Only shows level 2 or more\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\tUNION ALL\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment WHERE level >= 2 ORDER BY name;\n level | id | parent_department | name \n-------+----+-------------------+------\n     2 |  2 |                 1 | B\n     3 |  3 |                 2 | C\n     3 |  4 |                 2 | D\n     4 |  6 |                 4 | F\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- \"RECURSIVE\" is ignored if the query has no self-reference\nWITH RECURSIVE subdepartment AS\n(\n\t-- note lack of recursive UNION structure\n\tSELECT * FROM department WHERE name = 'A'\n)\nSELECT * FROM subdepartment ORDER BY name;\n id | parent_department | name \n----+-------------------+------\n  1 |                 0 | A\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- exercise the deduplication code of a UNION with mixed input slot types\nWITH RECURSIVE subdepartment AS\n(\n\t-- select all columns to prevent projection\n\tSELECT id, parent_department, name FROM department WHERE name = 'A'\n\tUNION\n\t-- joins do projection\n\tSELECT d.id, d.parent_department, d.name FROM department AS d\n\tINNER JOIN subdepartment AS sd ON d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n id | parent_department | name \n----+-------------------+------\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  6 |                 4 | F\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- inside subqueries\nSELECT count(*) FROM (\n    WITH RECURSIVE t(n) AS (\n        SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 500\n    )\n    SELECT * FROM t) AS t WHERE n < (\n        SELECT count(*) FROM (\n            WITH RECURSIVE t(n) AS (\n                   SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100\n                )\n            SELECT * FROM t WHERE n < 50000\n         ) AS t WHERE n < 100);\n count \n-------\n    98\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- use same CTE twice at different subquery levels\nWITH q1(x,y) AS (\n    SELECT hundred, sum(ten) FROM tenk1 GROUP BY hundred\n  )\nSELECT count(*) FROM q1 WHERE y > (SELECT sum(y)/100 FROM q1 qsub);\n count \n-------\n    50\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- via a VIEW\nCREATE TEMPORARY VIEW vsubdepartment AS\n\tWITH RECURSIVE subdepartment AS\n\t(\n\t\t -- non recursive term\n\t\tSELECT * FROM department WHERE name = 'A'\n\t\tUNION ALL\n\t\t-- recursive term\n\t\tSELECT d.* FROM department AS d, subdepartment AS sd\n\t\t\tWHERE d.parent_department = sd.id\n\t)\n\tSELECT * FROM subdepartment;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT * FROM vsubdepartment ORDER BY name;\n id | parent_department | name \n----+-------------------+------\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  6 |                 4 | F\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- Check reverse listing\nSELECT pg_get_viewdef('vsubdepartment'::regclass);\n                pg_get_viewdef                 \n-----------------------------------------------\n  WITH RECURSIVE subdepartment AS (           +\n          SELECT department.id,               +\n             department.parent_department,    +\n             department.name                  +\n            FROM department                   +\n           WHERE (department.name = 'A'::text)+\n         UNION ALL                            +\n          SELECT d.id,                        +\n             d.parent_department,             +\n             d.name                           +\n            FROM department d,                +\n             subdepartment sd                 +\n           WHERE (d.parent_department = sd.id)+\n         )                                    +\n  SELECT id,                                  +\n     parent_department,                       +\n     name                                     +\n    FROM subdepartment;\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SELECT pg_get_viewdef('vsubdepartment'::regclass, true);\n               pg_get_viewdef                \n---------------------------------------------\n  WITH RECURSIVE subdepartment AS (         +\n          SELECT department.id,             +\n             department.parent_department,  +\n             department.name                +\n            FROM department                 +\n           WHERE department.name = 'A'::text+\n         UNION ALL                          +\n          SELECT d.id,                      +\n             d.parent_department,           +\n             d.name                         +\n            FROM department d,              +\n             subdepartment sd               +\n           WHERE d.parent_department = sd.id+\n         )                                  +\n  SELECT id,                                +\n     parent_department,                     +\n     name                                   +\n    FROM subdepartment;\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- Another reverse-listing example\nCREATE VIEW sums_1_100 AS\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "\\d+ sums_1_100\n                         View \"public.sums_1_100\"\n Column |  Type  | Collation | Nullable | Default | Storage | Description \n--------+--------+-----------+----------+---------+---------+-------------\n sum    | bigint |           |          |         | plain   | \nView definition:\n WITH RECURSIVE t(n) AS (\n         VALUES (1)\n        UNION ALL\n         SELECT t_1.n + 1\n           FROM t t_1\n          WHERE t_1.n < 100\n        )\n SELECT sum(n) AS sum\n   FROM t;\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- corner case in which sub-WITH gets initialized first\nwith recursive q as (\n      select * from department\n    union all\n      (with x as (select * from q)\n       select * from x)\n    )\nselect * from q limit 24;\n id | parent_department | name \n----+-------------------+------\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n(24 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "with recursive q as (\n      select * from department\n    union all\n      (with recursive x as (\n           select * from department\n         union all\n           (select * from q union all select * from x)\n        )\n       select * from x)\n    )\nselect * from q limit 32;\n id | parent_department | name \n----+-------------------+------\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n  0 |                   | ROOT\n  1 |                 0 | A\n  2 |                 1 | B\n  3 |                 2 | C\n  4 |                 2 | D\n  5 |                 0 | E\n  6 |                 4 | F\n  7 |                 5 | G\n(32 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- recursive term has sub-UNION\nWITH RECURSIVE t(i,j) AS (\n\tVALUES (1,2)\n\tUNION ALL\n\tSELECT t2.i, t.j+1 FROM\n\t\t(SELECT 2 AS i UNION ALL SELECT 3 AS i) AS t2\n\t\tJOIN t ON (t2.i = t.i+1))\n\tSELECT * FROM t;\n i | j \n---+---\n 1 | 2\n 2 | 3\n 3 | 4\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "--\n-- different tree example\n--\nCREATE TEMPORARY TABLE tree(\n    id INTEGER PRIMARY KEY,\n    parent_id INTEGER REFERENCES tree(id)\n);\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "INSERT INTO tree\nVALUES (1, NULL), (2, 1), (3,1), (4,2), (5,2), (6,2), (7,3), (8,3),\n       (9,4), (10,4), (11,7), (12,7), (13,7), (14, 9), (15,11), (16,11);\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "--\n-- get all paths from \"second level\" nodes to leaf nodes\n--\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.*, t2.* FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tORDER BY t1.id, t2.id;\n id | path | id |    path     \n----+------+----+-------------\n  2 | {2}  |  4 | {2,4}\n  2 | {2}  |  5 | {2,5}\n  2 | {2}  |  6 | {2,6}\n  2 | {2}  |  9 | {2,4,9}\n  2 | {2}  | 10 | {2,4,10}\n  2 | {2}  | 14 | {2,4,9,14}\n  3 | {3}  |  7 | {3,7}\n  3 | {3}  |  8 | {3,8}\n  3 | {3}  | 11 | {3,7,11}\n  3 | {3}  | 12 | {3,7,12}\n  3 | {3}  | 13 | {3,7,13}\n  3 | {3}  | 15 | {3,7,11,15}\n  3 | {3}  | 16 | {3,7,11,16}\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- just count 'em\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, count(t2.*) FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tGROUP BY t1.id\n\tORDER BY t1.id;\n id | count \n----+-------\n  2 |     6\n  3 |     7\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "-- this variant tickled a whole-row-variable bug in 8.4devel\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, t2.path, t2 FROM t AS t1 JOIN t AS t2 ON\n(t1.id=t2.id);\n id |    path     |         t2         \n----+-------------+--------------------\n  1 | {}          | (1,{})\n  2 | {2}         | (2,{2})\n  3 | {3}         | (3,{3})\n  4 | {2,4}       | (4,\"{2,4}\")\n  5 | {2,5}       | (5,\"{2,5}\")\n  6 | {2,6}       | (6,\"{2,6}\")\n  7 | {3,7}       | (7,\"{3,7}\")\n  8 | {3,8}       | (8,\"{3,8}\")\n  9 | {2,4,9}     | (9,\"{2,4,9}\")\n 10 | {2,4,10}    | (10,\"{2,4,10}\")\n 11 | {3,7,11}    | (11,\"{3,7,11}\")\n 12 | {3,7,12}    | (12,\"{3,7,12}\")\n 13 | {3,7,13}    | (13,\"{3,7,13}\")\n 14 | {2,4,9,14}  | (14,\"{2,4,9,14}\")\n 15 | {3,7,11,15} | (15,\"{3,7,11,15}\")\n 16 | {3,7,11,16} | (16,\"{3,7,11,16}\")\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "CREATE TEMP TABLE duplicates (a INT NOT NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "INSERT INTO duplicates VALUES(1), (1);\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- Try out a recursive UNION case where the non-recursive part's table slot\n-- uses TTSOpsBufferHeapTuple and contains duplicate rows.\nWITH RECURSIVE cte (a) as (\n\tSELECT a FROM duplicates\n\tUNION\n\tSELECT a FROM cte\n)\nSELECT a FROM cte;\n a \n---\n 1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- test that column statistics from a materialized CTE are available\n-- to upper planner (otherwise, we'd get a stupider plan)\nexplain (costs off)\nwith x as materialized (select unique1 from tenk1 b)\nselect count(*) from tenk1 a\n  where unique1 in (select * from x);\n                         QUERY PLAN                         \n------------------------------------------------------------\n Aggregate\n   CTE x\n     ->  Index Only Scan using tenk1_unique1 on tenk1 b\n   ->  Hash Semi Join\n         Hash Cond: (a.unique1 = x.unique1)\n         ->  Index Only Scan using tenk1_unique1 on tenk1 a\n         ->  Hash\n               ->  CTE Scan on x\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "explain (costs off)\nwith x as materialized (insert into tenk1 default values returning unique1)\nselect count(*) from tenk1 a\n  where unique1 in (select * from x);\n                         QUERY PLAN                         \n------------------------------------------------------------\n Aggregate\n   CTE x\n     ->  Insert on tenk1\n           ->  Result\n   ->  Nested Loop\n         ->  HashAggregate\n               Group Key: x.unique1\n               ->  CTE Scan on x\n         ->  Index Only Scan using tenk1_unique1 on tenk1 a\n               Index Cond: (unique1 = x.unique1)\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- test that pathkeys from a materialized CTE are propagated up to the\n-- outer query\nexplain (costs off)\nwith x as materialized (select unique1 from tenk1 b order by unique1)\nselect count(*) from tenk1 a\n  where unique1 in (select * from x);\n                         QUERY PLAN                         \n------------------------------------------------------------\n Aggregate\n   CTE x\n     ->  Index Only Scan using tenk1_unique1 on tenk1 b\n   ->  Merge Semi Join\n         Merge Cond: (a.unique1 = x.unique1)\n         ->  Index Only Scan using tenk1_unique1 on tenk1 a\n         ->  CTE Scan on x\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "-- SEARCH clause\ncreate temp table graph0( f int, t int, label text );\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "insert into graph0 values\n\t(1, 2, 'arc 1 -> 2'),\n\t(1, 3, 'arc 1 -> 3'),\n\t(2, 3, 'arc 2 -> 3'),\n\t(1, 4, 'arc 1 -> 4'),\n\t(4, 5, 'arc 4 -> 5');\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "explain (verbose, costs off)\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n                                          QUERY PLAN                                          \n----------------------------------------------------------------------------------------------\n Sort\n   Output: search_graph.f, search_graph.t, search_graph.label, search_graph.seq\n   Sort Key: search_graph.seq\n   CTE search_graph\n     ->  Recursive Union\n           ->  Seq Scan on pg_temp.graph0 g\n                 Output: g.f, g.t, g.label, ARRAY[ROW(g.f, g.t)]\n           ->  Merge Join\n                 Output: g_1.f, g_1.t, g_1.label, array_cat(sg.seq, ARRAY[ROW(g_1.f, g_1.t)])\n                 Merge Cond: (g_1.f = sg.t)\n                 ->  Sort\n                       Output: g_1.f, g_1.t, g_1.label\n                       Sort Key: g_1.f\n                       ->  Seq Scan on pg_temp.graph0 g_1\n                             Output: g_1.f, g_1.t, g_1.label\n                 ->  Sort\n                       Output: sg.seq, sg.t\n                       Sort Key: sg.t\n                       ->  WorkTable Scan on search_graph sg\n                             Output: sg.seq, sg.t\n   ->  CTE Scan on search_graph\n         Output: search_graph.f, search_graph.t, search_graph.label, search_graph.seq\n(22 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n f | t |   label    |        seq        \n---+---+------------+-------------------\n 1 | 2 | arc 1 -> 2 | {\"(1,2)\"}\n 2 | 3 | arc 2 -> 3 | {\"(1,2)\",\"(2,3)\"}\n 1 | 3 | arc 1 -> 3 | {\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | {\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | {\"(1,4)\",\"(4,5)\"}\n 2 | 3 | arc 2 -> 3 | {\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | {\"(4,5)\"}\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion distinct\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n f | t |   label    |        seq        \n---+---+------------+-------------------\n 1 | 2 | arc 1 -> 2 | {\"(1,2)\"}\n 2 | 3 | arc 2 -> 3 | {\"(1,2)\",\"(2,3)\"}\n 1 | 3 | arc 1 -> 3 | {\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | {\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | {\"(1,4)\",\"(4,5)\"}\n 2 | 3 | arc 2 -> 3 | {\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | {\"(4,5)\"}\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "explain (verbose, costs off)\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\nselect * from search_graph order by seq;\n                                           QUERY PLAN                                            \n-------------------------------------------------------------------------------------------------\n Sort\n   Output: search_graph.f, search_graph.t, search_graph.label, search_graph.seq\n   Sort Key: search_graph.seq\n   CTE search_graph\n     ->  Recursive Union\n           ->  Seq Scan on pg_temp.graph0 g\n                 Output: g.f, g.t, g.label, ROW('0'::bigint, g.f, g.t)\n           ->  Merge Join\n                 Output: g_1.f, g_1.t, g_1.label, ROW(int8inc((sg.seq).\"*DEPTH*\"), g_1.f, g_1.t)\n                 Merge Cond: (g_1.f = sg.t)\n                 ->  Sort\n                       Output: g_1.f, g_1.t, g_1.label\n                       Sort Key: g_1.f\n                       ->  Seq Scan on pg_temp.graph0 g_1\n                             Output: g_1.f, g_1.t, g_1.label\n                 ->  Sort\n                       Output: sg.seq, sg.t\n                       Sort Key: sg.t\n                       ->  WorkTable Scan on search_graph sg\n                             Output: sg.seq, sg.t\n   ->  CTE Scan on search_graph\n         Output: search_graph.f, search_graph.t, search_graph.label, search_graph.seq\n(22 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\nselect * from search_graph order by seq;\n f | t |   label    |   seq   \n---+---+------------+---------\n 1 | 2 | arc 1 -> 2 | (0,1,2)\n 1 | 3 | arc 1 -> 3 | (0,1,3)\n 1 | 4 | arc 1 -> 4 | (0,1,4)\n 2 | 3 | arc 2 -> 3 | (0,2,3)\n 4 | 5 | arc 4 -> 5 | (0,4,5)\n 2 | 3 | arc 2 -> 3 | (1,2,3)\n 4 | 5 | arc 4 -> 5 | (1,4,5)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion distinct\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\nselect * from search_graph order by seq;\n f | t |   label    |   seq   \n---+---+------------+---------\n 1 | 2 | arc 1 -> 2 | (0,1,2)\n 1 | 3 | arc 1 -> 3 | (0,1,3)\n 1 | 4 | arc 1 -> 4 | (0,1,4)\n 2 | 3 | arc 2 -> 3 | (0,2,3)\n 4 | 5 | arc 4 -> 5 | (0,4,5)\n 2 | 3 | arc 2 -> 3 | (1,2,3)\n 4 | 5 | arc 4 -> 5 | (1,4,5)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- a constant initial value causes issues for EXPLAIN\nexplain (verbose, costs off)\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search depth first by x set y\nselect * from test limit 5;\n                                       QUERY PLAN                                        \n-----------------------------------------------------------------------------------------\n Limit\n   Output: test.x, test.y\n   CTE test\n     ->  Recursive Union\n           ->  Result\n                 Output: 1, '{(1)}'::record[]\n           ->  WorkTable Scan on test test_1\n                 Output: (test_1.x + 1), array_cat(test_1.y, ARRAY[ROW((test_1.x + 1))])\n   ->  CTE Scan on test\n         Output: test.x, test.y\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "with recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search depth first by x set y\nselect * from test limit 5;\n x |           y           \n---+-----------------------\n 1 | {(1)}\n 2 | {(1),(2)}\n 3 | {(1),(2),(3)}\n 4 | {(1),(2),(3),(4)}\n 5 | {(1),(2),(3),(4),(5)}\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "explain (verbose, costs off)\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search breadth first by x set y\nselect * from test limit 5;\n                                         QUERY PLAN                                         \n--------------------------------------------------------------------------------------------\n Limit\n   Output: test.x, test.y\n   CTE test\n     ->  Recursive Union\n           ->  Result\n                 Output: 1, '(0,1)'::record\n           ->  WorkTable Scan on test test_1\n                 Output: (test_1.x + 1), ROW(int8inc((test_1.y).\"*DEPTH*\"), (test_1.x + 1))\n   ->  CTE Scan on test\n         Output: test.x, test.y\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "with recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search breadth first by x set y\nselect * from test limit 5;\n x |   y   \n---+-------\n 1 | (0,1)\n 2 | (1,2)\n 3 | (2,3)\n 4 | (3,4)\n 5 | (4,5)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- various syntax errors\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by foo, tar set seq\nselect * from search_graph;\nERROR:  search column \"foo\" not in WITH query column list\nLINE 7: ) search depth first by foo, tar set seq\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set label\nselect * from search_graph;\nERROR:  search sequence column name \"label\" already used in WITH query column list\nLINE 7: ) search depth first by f, t set label\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t, f set seq\nselect * from search_graph;\nERROR:  search column \"f\" specified more than once\nLINE 7: ) search depth first by f, t, f set seq\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\nERROR:  with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\t(select * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t)\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\nERROR:  with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "-- check that we distinguish same CTE name used at different levels\n-- (this case could be supported, perhaps, but it isn't today)\nwith recursive x(col) as (\n\tselect 1\n\tunion\n\t(with x as (select * from x)\n\t select * from x)\n) search depth first by col set seq\nselect * from x;\nERROR:  with a SEARCH or CYCLE clause, the recursive reference to WITH query \"x\" must be at the top level of its right-hand SELECT\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "-- test ruleutils and view expansion\ncreate temp view v_search as\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect f, t, label from search_graph;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "select pg_get_viewdef('v_search');\n                 pg_get_viewdef                 \n------------------------------------------------\n  WITH RECURSIVE search_graph(f, t, label) AS (+\n          SELECT g.f,                          +\n             g.t,                              +\n             g.label                           +\n            FROM graph0 g                      +\n         UNION ALL                             +\n          SELECT g.f,                          +\n             g.t,                              +\n             g.label                           +\n            FROM graph0 g,                     +\n             search_graph sg                   +\n           WHERE (g.f = sg.t)                  +\n         ) SEARCH DEPTH FIRST BY f, t SET seq  +\n  SELECT f,                                    +\n     t,                                        +\n     label                                     +\n    FROM search_graph;\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "select * from v_search;\n f | t |   label    \n---+---+------------\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 2 | 3 | arc 2 -> 3\n 1 | 4 | arc 1 -> 4\n 4 | 5 | arc 4 -> 5\n 2 | 3 | arc 2 -> 3\n 4 | 5 | arc 4 -> 5\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "--\n-- test cycle detection\n--\ncreate temp table graph( f int, t int, label text );\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "insert into graph values\n\t(1, 2, 'arc 1 -> 2'),\n\t(1, 3, 'arc 1 -> 3'),\n\t(2, 3, 'arc 2 -> 3'),\n\t(1, 4, 'arc 1 -> 4'),\n\t(4, 5, 'arc 4 -> 5'),\n\t(5, 1, 'arc 5 -> 1');\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "with recursive search_graph(f, t, label, is_cycle, path) as (\n\tselect *, false, array[row(g.f, g.t)] from graph g\n\tunion all\n\tselect g.*, row(g.f, g.t) = any(path), path || row(g.f, g.t)\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t and not is_cycle\n)\nselect * from search_graph;\n f | t |   label    | is_cycle |                   path                    \n---+---+------------+----------+-------------------------------------------\n 1 | 2 | arc 1 -> 2 | f        | {\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(1,3)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(2,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | t        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | t        | {\"(4,5)\",\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | t        | {\"(5,1)\",\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "-- UNION DISTINCT exercises row type hashing support\nwith recursive search_graph(f, t, label, is_cycle, path) as (\n\tselect *, false, array[row(g.f, g.t)] from graph g\n\tunion distinct\n\tselect g.*, row(g.f, g.t) = any(path), path || row(g.f, g.t)\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t and not is_cycle\n)\nselect * from search_graph;\n f | t |   label    | is_cycle |                   path                    \n---+---+------------+----------+-------------------------------------------\n 1 | 2 | arc 1 -> 2 | f        | {\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(1,3)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(2,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | t        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | t        | {\"(4,5)\",\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | t        | {\"(5,1)\",\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "-- ordering by the path column has same effect as SEARCH DEPTH FIRST\nwith recursive search_graph(f, t, label, is_cycle, path) as (\n\tselect *, false, array[row(g.f, g.t)] from graph g\n\tunion all\n\tselect g.*, row(g.f, g.t) = any(path), path || row(g.f, g.t)\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t and not is_cycle\n)\nselect * from search_graph order by path;\n f | t |   label    | is_cycle |                   path                    \n---+---+------------+----------+-------------------------------------------\n 1 | 2 | arc 1 -> 2 | f        | {\"(1,2)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(1,2)\",\"(2,3)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | t        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | t        | {\"(4,5)\",\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(5,1)\",\"(1,2)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(5,1)\",\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | t        | {\"(5,1)\",\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "-- CYCLE clause\nexplain (verbose, costs off)\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle using path\nselect * from search_graph;\n                                                                              QUERY PLAN                                                                               \n-----------------------------------------------------------------------------------------------------------------------------------------------------------------------\n CTE Scan on search_graph\n   Output: search_graph.f, search_graph.t, search_graph.label, search_graph.is_cycle, search_graph.path\n   CTE search_graph\n     ->  Recursive Union\n           ->  Seq Scan on pg_temp.graph g\n                 Output: g.f, g.t, g.label, false, ARRAY[ROW(g.f, g.t)]\n           ->  Merge Join\n                 Output: g_1.f, g_1.t, g_1.label, CASE WHEN (ROW(g_1.f, g_1.t) = ANY (sg.path)) THEN true ELSE false END, array_cat(sg.path, ARRAY[ROW(g_1.f, g_1.t)])\n                 Merge Cond: (g_1.f = sg.t)\n                 ->  Sort\n                       Output: g_1.f, g_1.t, g_1.label\n                       Sort Key: g_1.f\n                       ->  Seq Scan on pg_temp.graph g_1\n                             Output: g_1.f, g_1.t, g_1.label\n                 ->  Sort\n                       Output: sg.path, sg.t\n                       Sort Key: sg.t\n                       ->  WorkTable Scan on search_graph sg\n                             Output: sg.path, sg.t\n                             Filter: (NOT sg.is_cycle)\n(20 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle using path\nselect * from search_graph;\n f | t |   label    | is_cycle |                   path                    \n---+---+------------+----------+-------------------------------------------\n 1 | 2 | arc 1 -> 2 | f        | {\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(1,3)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(2,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | f        | {\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | f        | {\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | t        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | t        | {\"(4,5)\",\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | t        | {\"(5,1)\",\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 2 | 3 | arc 2 -> 3 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion distinct\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to 'Y' default 'N' using path\nselect * from search_graph;\n f | t |   label    | is_cycle |                   path                    \n---+---+------------+----------+-------------------------------------------\n 1 | 2 | arc 1 -> 2 | N        | {\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | N        | {\"(1,3)\"}\n 2 | 3 | arc 2 -> 3 | N        | {\"(2,3)\"}\n 1 | 4 | arc 1 -> 4 | N        | {\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | N        | {\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | N        | {\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | N        | {\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | N        | {\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | N        | {\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | N        | {\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | N        | {\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | N        | {\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | N        | {\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | N        | {\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | N        | {\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | N        | {\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | N        | {\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | N        | {\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | N        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | N        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | Y        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | N        | {\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | Y        | {\"(4,5)\",\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | Y        | {\"(5,1)\",\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 2 | 3 | arc 2 -> 3 | N        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "explain (verbose, costs off)\nwith recursive test as (\n  select 0 as x\n  union all\n  select (x + 1) % 10\n  from test\n) cycle x set is_cycle using path\nselect * from test;\n                                                                                          QUERY PLAN                                                                                           \n-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n CTE Scan on test\n   Output: test.x, test.is_cycle, test.path\n   CTE test\n     ->  Recursive Union\n           ->  Result\n                 Output: 0, false, '{(0)}'::record[]\n           ->  WorkTable Scan on test test_1\n                 Output: ((test_1.x + 1) % 10), CASE WHEN (ROW(((test_1.x + 1) % 10)) = ANY (test_1.path)) THEN true ELSE false END, array_cat(test_1.path, ARRAY[ROW(((test_1.x + 1) % 10))])\n                 Filter: (NOT test_1.is_cycle)\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "with recursive test as (\n  select 0 as x\n  union all\n  select (x + 1) % 10\n  from test\n) cycle x set is_cycle using path\nselect * from test;\n x | is_cycle |                     path                      \n---+----------+-----------------------------------------------\n 0 | f        | {(0)}\n 1 | f        | {(0),(1)}\n 2 | f        | {(0),(1),(2)}\n 3 | f        | {(0),(1),(2),(3)}\n 4 | f        | {(0),(1),(2),(3),(4)}\n 5 | f        | {(0),(1),(2),(3),(4),(5)}\n 6 | f        | {(0),(1),(2),(3),(4),(5),(6)}\n 7 | f        | {(0),(1),(2),(3),(4),(5),(6),(7)}\n 8 | f        | {(0),(1),(2),(3),(4),(5),(6),(7),(8)}\n 9 | f        | {(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)}\n 0 | t        | {(0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(0)}\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "with recursive test as (\n  select 0 as x\n  union all\n  select (x + 1) % 10\n  from test\n    where not is_cycle  -- redundant, but legal\n) cycle x set is_cycle using path\nselect * from test;\n x | is_cycle |                     path                      \n---+----------+-----------------------------------------------\n 0 | f        | {(0)}\n 1 | f        | {(0),(1)}\n 2 | f        | {(0),(1),(2)}\n 3 | f        | {(0),(1),(2),(3)}\n 4 | f        | {(0),(1),(2),(3),(4)}\n 5 | f        | {(0),(1),(2),(3),(4),(5)}\n 6 | f        | {(0),(1),(2),(3),(4),(5),(6)}\n 7 | f        | {(0),(1),(2),(3),(4),(5),(6),(7)}\n 8 | f        | {(0),(1),(2),(3),(4),(5),(6),(7),(8)}\n 9 | f        | {(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)}\n 0 | t        | {(0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(0)}\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "-- multiple CTEs\nwith recursive\ngraph(f, t, label) as (\n  values (1, 2, 'arc 1 -> 2'),\n         (1, 3, 'arc 1 -> 3'),\n         (2, 3, 'arc 2 -> 3'),\n         (1, 4, 'arc 1 -> 4'),\n         (4, 5, 'arc 4 -> 5'),\n         (5, 1, 'arc 5 -> 1')\n),\nsearch_graph(f, t, label) as (\n        select * from graph g\n        union all\n        select g.*\n        from graph g, search_graph sg\n        where g.f = sg.t\n) cycle f, t set is_cycle to true default false using path\nselect f, t, label from search_graph;\n f | t |   label    \n---+---+------------\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 2 | 3 | arc 2 -> 3\n 1 | 4 | arc 1 -> 4\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 2 | 3 | arc 2 -> 3\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 1 | 4 | arc 1 -> 4\n 1 | 3 | arc 1 -> 3\n 1 | 2 | arc 1 -> 2\n 5 | 1 | arc 5 -> 1\n 1 | 4 | arc 1 -> 4\n 1 | 3 | arc 1 -> 3\n 1 | 2 | arc 1 -> 2\n 4 | 5 | arc 4 -> 5\n 2 | 3 | arc 2 -> 3\n 1 | 4 | arc 1 -> 4\n 1 | 3 | arc 1 -> 3\n 1 | 2 | arc 1 -> 2\n 4 | 5 | arc 4 -> 5\n 2 | 3 | arc 2 -> 3\n 5 | 1 | arc 5 -> 1\n 2 | 3 | arc 2 -> 3\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "-- star expansion\nwith recursive a as (\n\tselect 1 as b\n\tunion all\n\tselect * from a\n) cycle b set c using p\nselect * from a;\n b | c |     p     \n---+---+-----------\n 1 | f | {(1)}\n 1 | t | {(1),(1)}\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "-- search+cycle\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\n  cycle f, t set is_cycle using path\nselect * from search_graph;\n f | t |   label    |                    seq                    | is_cycle |                   path                    \n---+---+------------+-------------------------------------------+----------+-------------------------------------------\n 1 | 2 | arc 1 -> 2 | {\"(1,2)\"}                                 | f        | {\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | {\"(1,3)\"}                                 | f        | {\"(1,3)\"}\n 2 | 3 | arc 2 -> 3 | {\"(2,3)\"}                                 | f        | {\"(2,3)\"}\n 1 | 4 | arc 1 -> 4 | {\"(1,4)\"}                                 | f        | {\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | {\"(4,5)\"}                                 | f        | {\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | {\"(5,1)\"}                                 | f        | {\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | {\"(5,1)\",\"(1,2)\"}                         | f        | {\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | {\"(5,1)\",\"(1,3)\"}                         | f        | {\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | {\"(5,1)\",\"(1,4)\"}                         | f        | {\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | {\"(1,2)\",\"(2,3)\"}                         | f        | {\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | {\"(1,4)\",\"(4,5)\"}                         | f        | {\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | {\"(4,5)\",\"(5,1)\"}                         | f        | {\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | {\"(4,5)\",\"(5,1)\",\"(1,2)\"}                 | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | {\"(4,5)\",\"(5,1)\",\"(1,3)\"}                 | f        | {\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | {\"(4,5)\",\"(5,1)\",\"(1,4)\"}                 | f        | {\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | {\"(5,1)\",\"(1,2)\",\"(2,3)\"}                 | f        | {\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | {\"(5,1)\",\"(1,4)\",\"(4,5)\"}                 | f        | {\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | {\"(1,4)\",\"(4,5)\",\"(5,1)\"}                 | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\"}         | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,3)\"}         | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,4)\"}         | t        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | {\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}         | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | {\"(4,5)\",\"(5,1)\",\"(1,4)\",\"(4,5)\"}         | t        | {\"(4,5)\",\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | {\"(5,1)\",\"(1,4)\",\"(4,5)\",\"(5,1)\"}         | t        | {\"(5,1)\",\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 2 | 3 | arc 2 -> 3 | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"} | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\n  cycle f, t set is_cycle using path\nselect * from search_graph;\n f | t |   label    |   seq   | is_cycle |                   path                    \n---+---+------------+---------+----------+-------------------------------------------\n 1 | 2 | arc 1 -> 2 | (0,1,2) | f        | {\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | (0,1,3) | f        | {\"(1,3)\"}\n 2 | 3 | arc 2 -> 3 | (0,2,3) | f        | {\"(2,3)\"}\n 1 | 4 | arc 1 -> 4 | (0,1,4) | f        | {\"(1,4)\"}\n 4 | 5 | arc 4 -> 5 | (0,4,5) | f        | {\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | (0,5,1) | f        | {\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | (1,1,2) | f        | {\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | (1,1,3) | f        | {\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | (1,1,4) | f        | {\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | (1,2,3) | f        | {\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | (1,4,5) | f        | {\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | (1,5,1) | f        | {\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | (2,1,2) | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | (2,1,3) | f        | {\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | (2,1,4) | f        | {\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | (2,2,3) | f        | {\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | (2,4,5) | f        | {\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | (2,5,1) | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 1 | 2 | arc 1 -> 2 | (3,1,2) | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\"}\n 1 | 3 | arc 1 -> 3 | (3,1,3) | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,3)\"}\n 1 | 4 | arc 1 -> 4 | (3,1,4) | t        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,4)\"}\n 2 | 3 | arc 2 -> 3 | (3,2,3) | f        | {\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n 4 | 5 | arc 4 -> 5 | (3,4,5) | t        | {\"(4,5)\",\"(5,1)\",\"(1,4)\",\"(4,5)\"}\n 5 | 1 | arc 5 -> 1 | (3,5,1) | t        | {\"(5,1)\",\"(1,4)\",\"(4,5)\",\"(5,1)\"}\n 2 | 3 | arc 2 -> 3 | (4,2,3) | f        | {\"(1,4)\",\"(4,5)\",\"(5,1)\",\"(1,2)\",\"(2,3)\"}\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "-- various syntax errors\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle foo, tar set is_cycle using path\nselect * from search_graph;\nERROR:  cycle column \"foo\" not in WITH query column list\nLINE 7: ) cycle foo, tar set is_cycle using path\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to true default 55 using path\nselect * from search_graph;\nERROR:  CYCLE types boolean and integer cannot be matched\nLINE 7: ) cycle f, t set is_cycle to true default 55 using path\n                                                  ^\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to point '(1,1)' default point '(0,0)' using path\nselect * from search_graph;\nERROR:  could not identify an equality operator for type point\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set label to true default false using path\nselect * from search_graph;\nERROR:  cycle mark column name \"label\" already used in WITH query column list\nLINE 7: ) cycle f, t set label to true default false using path\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to true default false using label\nselect * from search_graph;\nERROR:  cycle path column name \"label\" already used in WITH query column list\nLINE 7: ) cycle f, t set is_cycle to true default false using label\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set foo to true default false using foo\nselect * from search_graph;\nERROR:  cycle mark column name and cycle path column name are the same\nLINE 7: ) cycle f, t set foo to true default false using foo\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t, f set is_cycle to true default false using path\nselect * from search_graph;\nERROR:  cycle column \"f\" specified more than once\nLINE 7: ) cycle f, t, f set is_cycle to true default false using pat...\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set foo\n  cycle f, t set foo to true default false using path\nselect * from search_graph;\nERROR:  search sequence column name and cycle mark column name are the same\nLINE 7: ) search depth first by f, t set foo\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "with recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set foo\n  cycle f, t set is_cycle to true default false using foo\nselect * from search_graph;\nERROR:  search sequence column name and cycle path column name are the same\nLINE 7: ) search depth first by f, t set foo\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "-- test ruleutils and view expansion\ncreate temp view v_cycle1 as\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle using path\nselect f, t, label from search_graph;\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "create temp view v_cycle2 as\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to 'Y' default 'N' using path\nselect f, t, label from search_graph;\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "select pg_get_viewdef('v_cycle1');\n                 pg_get_viewdef                 \n------------------------------------------------\n  WITH RECURSIVE search_graph(f, t, label) AS (+\n          SELECT g.f,                          +\n             g.t,                              +\n             g.label                           +\n            FROM graph g                       +\n         UNION ALL                             +\n          SELECT g.f,                          +\n             g.t,                              +\n             g.label                           +\n            FROM graph g,                      +\n             search_graph sg                   +\n           WHERE (g.f = sg.t)                  +\n         ) CYCLE f, t SET is_cycle USING path  +\n  SELECT f,                                    +\n     t,                                        +\n     label                                     +\n    FROM search_graph;\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "select pg_get_viewdef('v_cycle2');\n                               pg_get_viewdef                                \n-----------------------------------------------------------------------------\n  WITH RECURSIVE search_graph(f, t, label) AS (                             +\n          SELECT g.f,                                                       +\n             g.t,                                                           +\n             g.label                                                        +\n            FROM graph g                                                    +\n         UNION ALL                                                          +\n          SELECT g.f,                                                       +\n             g.t,                                                           +\n             g.label                                                        +\n            FROM graph g,                                                   +\n             search_graph sg                                                +\n           WHERE (g.f = sg.t)                                               +\n         ) CYCLE f, t SET is_cycle TO 'Y'::text DEFAULT 'N'::text USING path+\n  SELECT f,                                                                 +\n     t,                                                                     +\n     label                                                                  +\n    FROM search_graph;\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "select * from v_cycle1;\n f | t |   label    \n---+---+------------\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 2 | 3 | arc 2 -> 3\n 1 | 4 | arc 1 -> 4\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 1 | 4 | arc 1 -> 4\n 2 | 3 | arc 2 -> 3\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 1 | 4 | arc 1 -> 4\n 2 | 3 | arc 2 -> 3\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 1 | 4 | arc 1 -> 4\n 2 | 3 | arc 2 -> 3\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 2 | 3 | arc 2 -> 3\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "select * from v_cycle2;\n f | t |   label    \n---+---+------------\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 2 | 3 | arc 2 -> 3\n 1 | 4 | arc 1 -> 4\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 1 | 4 | arc 1 -> 4\n 2 | 3 | arc 2 -> 3\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 1 | 4 | arc 1 -> 4\n 2 | 3 | arc 2 -> 3\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 1 | 2 | arc 1 -> 2\n 1 | 3 | arc 1 -> 3\n 1 | 4 | arc 1 -> 4\n 2 | 3 | arc 2 -> 3\n 4 | 5 | arc 4 -> 5\n 5 | 1 | arc 5 -> 1\n 2 | 3 | arc 2 -> 3\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "--\n-- test multiple WITH queries\n--\nWITH RECURSIVE\n  y (id) AS (VALUES (1)),\n  x (id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM x WHERE id < 5)\nSELECT * FROM x;\n id \n----\n  1\n  2\n  3\n  4\n  5\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "-- forward reference OK\nWITH RECURSIVE\n    x(id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM x WHERE id < 5),\n    y(id) AS (values (1))\n SELECT * FROM x;\n id \n----\n  1\n  2\n  3\n  4\n  5\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "WITH RECURSIVE\n   x(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 5),\n   y(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM y WHERE id < 10)\n SELECT y.*, x.* FROM y LEFT JOIN x USING (id);\n id | id \n----+----\n  1 |  1\n  2 |  2\n  3 |  3\n  4 |  4\n  5 |  5\n  6 |   \n  7 |   \n  8 |   \n  9 |   \n 10 |   \n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "WITH RECURSIVE\n   x(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 5),\n   y(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 10)\n SELECT y.*, x.* FROM y LEFT JOIN x USING (id);\n id | id \n----+----\n  1 |  1\n  2 |  2\n  3 |  3\n  4 |  4\n  5 |  5\n  6 |   \n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "WITH RECURSIVE\n   x(id) AS\n     (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 3 ),\n   y(id) AS\n     (SELECT * FROM x UNION ALL SELECT * FROM x),\n   z(id) AS\n     (SELECT * FROM x UNION ALL SELECT id+1 FROM z WHERE id < 10)\n SELECT * FROM z;\n id \n----\n  1\n  2\n  3\n  2\n  3\n  4\n  3\n  4\n  5\n  4\n  5\n  6\n  5\n  6\n  7\n  6\n  7\n  8\n  7\n  8\n  9\n  8\n  9\n 10\n  9\n 10\n 10\n(27 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "WITH RECURSIVE\n   x(id) AS\n     (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 3 ),\n   y(id) AS\n     (SELECT * FROM x UNION ALL SELECT * FROM x),\n   z(id) AS\n     (SELECT * FROM y UNION ALL SELECT id+1 FROM z WHERE id < 10)\n SELECT * FROM z;\n id \n----\n  1\n  2\n  3\n  1\n  2\n  3\n  2\n  3\n  4\n  2\n  3\n  4\n  3\n  4\n  5\n  3\n  4\n  5\n  4\n  5\n  6\n  4\n  5\n  6\n  5\n  6\n  7\n  5\n  6\n  7\n  6\n  7\n  8\n  6\n  7\n  8\n  7\n  8\n  9\n  7\n  8\n  9\n  8\n  9\n 10\n  8\n  9\n 10\n  9\n 10\n  9\n 10\n 10\n 10\n(54 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "--\n-- Test WITH attached to a data-modifying statement\n--\nCREATE TEMPORARY TABLE y (a INTEGER);\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "INSERT INTO y SELECT generate_series(1, 10);\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "WITH t AS (\n\tSELECT a FROM y\n)\nINSERT INTO y\nSELECT a+20 FROM t RETURNING *;\n a  \n----\n 21\n 22\n 23\n 24\n 25\n 26\n 27\n 28\n 29\n 30\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "SELECT * FROM y;\n a  \n----\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n 10\n 21\n 22\n 23\n 24\n 25\n 26\n 27\n 28\n 29\n 30\n(20 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "WITH t AS (\n\tSELECT a FROM y\n)\nUPDATE y SET a = y.a-10 FROM t WHERE y.a > 20 AND t.a = y.a RETURNING y.a;\n a  \n----\n 11\n 12\n 13\n 14\n 15\n 16\n 17\n 18\n 19\n 20\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "SELECT * FROM y;\n a  \n----\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n 10\n 11\n 12\n 13\n 14\n 15\n 16\n 17\n 18\n 19\n 20\n(20 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "WITH RECURSIVE t(a) AS (\n\tSELECT 11\n\tUNION ALL\n\tSELECT a+1 FROM t WHERE a < 50\n)\nDELETE FROM y USING t WHERE t.a = y.a RETURNING y.a;\n a  \n----\n 11\n 12\n 13\n 14\n 15\n 16\n 17\n 18\n 19\n 20\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "SELECT * FROM y;\n a  \n----\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n 10\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "DROP TABLE y;\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "--\n-- error cases\n--\nWITH x(n, b) AS (SELECT 1)\nSELECT * FROM x;\nERROR:  WITH query \"x\" has 1 columns available but 2 columns specified\nLINE 1: WITH x(n, b) AS (SELECT 1)\n             ^\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "-- INTERSECT\nWITH RECURSIVE x(n) AS (SELECT 1 INTERSECT SELECT n+1 FROM x)\n\tSELECT * FROM x;\nERROR:  recursive query \"x\" does not have the form non-recursive-term UNION [ALL] recursive-term\nLINE 1: WITH RECURSIVE x(n) AS (SELECT 1 INTERSECT SELECT n+1 FROM x...\n                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "WITH RECURSIVE x(n) AS (SELECT 1 INTERSECT ALL SELECT n+1 FROM x)\n\tSELECT * FROM x;\nERROR:  recursive query \"x\" does not have the form non-recursive-term UNION [ALL] recursive-term\nLINE 1: WITH RECURSIVE x(n) AS (SELECT 1 INTERSECT ALL SELECT n+1 FR...\n                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "-- EXCEPT\nWITH RECURSIVE x(n) AS (SELECT 1 EXCEPT SELECT n+1 FROM x)\n\tSELECT * FROM x;\nERROR:  recursive query \"x\" does not have the form non-recursive-term UNION [ALL] recursive-term\nLINE 1: WITH RECURSIVE x(n) AS (SELECT 1 EXCEPT SELECT n+1 FROM x)\n                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "WITH RECURSIVE x(n) AS (SELECT 1 EXCEPT ALL SELECT n+1 FROM x)\n\tSELECT * FROM x;\nERROR:  recursive query \"x\" does not have the form non-recursive-term UNION [ALL] recursive-term\nLINE 1: WITH RECURSIVE x(n) AS (SELECT 1 EXCEPT ALL SELECT n+1 FROM ...\n                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "-- no non-recursive term\nWITH RECURSIVE x(n) AS (SELECT n FROM x)\n\tSELECT * FROM x;\nERROR:  recursive query \"x\" does not have the form non-recursive-term UNION [ALL] recursive-term\nLINE 1: WITH RECURSIVE x(n) AS (SELECT n FROM x)\n                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "-- recursive term in the left hand side (strictly speaking, should allow this)\nWITH RECURSIVE x(n) AS (SELECT n FROM x UNION ALL SELECT 1)\n\tSELECT * FROM x;\nERROR:  recursive reference to query \"x\" must not appear within its non-recursive term\nLINE 1: WITH RECURSIVE x(n) AS (SELECT n FROM x UNION ALL SELECT 1)\n                                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "-- allow this, because we historically have\nWITH RECURSIVE x(n) AS (\n  WITH x1 AS (SELECT 1 AS n)\n    SELECT 0\n    UNION\n    SELECT * FROM x1)\n\tSELECT * FROM x;\n n \n---\n 0\n 1\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "-- but this should be rejected\nWITH RECURSIVE x(n) AS (\n  WITH x1 AS (SELECT 1 FROM x)\n    SELECT 0\n    UNION\n    SELECT * FROM x1)\n\tSELECT * FROM x;\nERROR:  recursive reference to query \"x\" must not appear within a subquery\nLINE 2:   WITH x1 AS (SELECT 1 FROM x)\n                                    ^\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "-- and this too\nWITH RECURSIVE x(n) AS (\n  (WITH x1 AS (SELECT 1 FROM x) SELECT * FROM x1)\n  UNION\n  SELECT 0)\n\tSELECT * FROM x;\nERROR:  recursive reference to query \"x\" must not appear within its non-recursive term\nLINE 2:   (WITH x1 AS (SELECT 1 FROM x) SELECT * FROM x1)\n                                     ^\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "-- and this\nWITH RECURSIVE x(n) AS (\n  SELECT 0 UNION SELECT 1\n  ORDER BY (SELECT n FROM x))\n\tSELECT * FROM x;\nERROR:  ORDER BY in a recursive query is not implemented\nLINE 3:   ORDER BY (SELECT n FROM x))\n                   ^\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "-- and this\nWITH RECURSIVE x(n) AS (\n  WITH sub_cte AS (SELECT * FROM x)\n  DELETE FROM graph RETURNING f)\n\tSELECT * FROM x;\nERROR:  recursive query \"x\" must not contain data-modifying statements\nLINE 1: WITH RECURSIVE x(n) AS (\n                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "CREATE TEMPORARY TABLE y (a INTEGER);\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "INSERT INTO y SELECT generate_series(1, 10);\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "-- LEFT JOIN\nWITH RECURSIVE x(n) AS (SELECT a FROM y WHERE a = 1\n\tUNION ALL\n\tSELECT x.n+1 FROM y LEFT JOIN x ON x.n = y.a WHERE n < 10)\nSELECT * FROM x;\nERROR:  recursive reference to query \"x\" must not appear within an outer join\nLINE 3:  SELECT x.n+1 FROM y LEFT JOIN x ON x.n = y.a WHERE n < 10)\n                                       ^\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "-- RIGHT JOIN\nWITH RECURSIVE x(n) AS (SELECT a FROM y WHERE a = 1\n\tUNION ALL\n\tSELECT x.n+1 FROM x RIGHT JOIN y ON x.n = y.a WHERE n < 10)\nSELECT * FROM x;\nERROR:  recursive reference to query \"x\" must not appear within an outer join\nLINE 3:  SELECT x.n+1 FROM x RIGHT JOIN y ON x.n = y.a WHERE n < 10)\n                           ^\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "-- FULL JOIN\nWITH RECURSIVE x(n) AS (SELECT a FROM y WHERE a = 1\n\tUNION ALL\n\tSELECT x.n+1 FROM x FULL JOIN y ON x.n = y.a WHERE n < 10)\nSELECT * FROM x;\nERROR:  recursive reference to query \"x\" must not appear within an outer join\nLINE 3:  SELECT x.n+1 FROM x FULL JOIN y ON x.n = y.a WHERE n < 10)\n                           ^\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "-- subquery\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x\n                          WHERE n IN (SELECT * FROM x))\n  SELECT * FROM x;\nERROR:  recursive reference to query \"x\" must not appear within a subquery\nLINE 2:                           WHERE n IN (SELECT * FROM x))\n                                                            ^\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "-- aggregate functions\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT count(*) FROM x)\n  SELECT * FROM x;\nERROR:  aggregate functions are not allowed in a recursive query's recursive term\nLINE 1: WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT count(*) F...\n                                                          ^\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT sum(n) FROM x)\n  SELECT * FROM x;\nERROR:  aggregate functions are not allowed in a recursive query's recursive term\nLINE 1: WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT sum(n) FRO...\n                                                          ^\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "-- ORDER BY\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x ORDER BY 1)\n  SELECT * FROM x;\nERROR:  ORDER BY in a recursive query is not implemented\nLINE 1: ...VE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x ORDER BY 1)\n                                                                     ^\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "-- LIMIT/OFFSET\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1)\n  SELECT * FROM x;\nERROR:  OFFSET in a recursive query is not implemented\nLINE 1: ... AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1)\n                                                                     ^\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "-- FOR UPDATE\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x FOR UPDATE)\n  SELECT * FROM x;\nERROR:  FOR UPDATE/SHARE in a recursive query is not implemented\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "-- target list has a recursive query name\nWITH RECURSIVE x(id) AS (values (1)\n    UNION ALL\n    SELECT (SELECT * FROM x) FROM x WHERE id < 5\n) SELECT * FROM x;\nERROR:  recursive reference to query \"x\" must not appear within a subquery\nLINE 3:     SELECT (SELECT * FROM x) FROM x WHERE id < 5\n                                  ^\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "-- mutual recursive query (not implemented)\nWITH RECURSIVE\n  x (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM y WHERE id < 5),\n  y (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 5)\nSELECT * FROM x;\nERROR:  mutual recursion between WITH items is not implemented\nLINE 2:   x (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM y WHERE id ...\n          ^\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "-- non-linear recursion is not allowed\nWITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n       (SELECT i+1 FROM foo WHERE i < 10\n          UNION ALL\n       SELECT i+1 FROM foo WHERE i < 5)\n) SELECT * FROM foo;\nERROR:  recursive reference to query \"foo\" must not appear more than once\nLINE 6:        SELECT i+1 FROM foo WHERE i < 5)\n                               ^\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "WITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n\t   SELECT * FROM\n       (SELECT i+1 FROM foo WHERE i < 10\n          UNION ALL\n       SELECT i+1 FROM foo WHERE i < 5) AS t\n) SELECT * FROM foo;\nERROR:  recursive reference to query \"foo\" must not appear more than once\nLINE 7:        SELECT i+1 FROM foo WHERE i < 5) AS t\n                               ^\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "WITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n       (SELECT i+1 FROM foo WHERE i < 10\n          EXCEPT\n       SELECT i+1 FROM foo WHERE i < 5)\n) SELECT * FROM foo;\nERROR:  recursive reference to query \"foo\" must not appear within EXCEPT\nLINE 6:        SELECT i+1 FROM foo WHERE i < 5)\n                               ^\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "WITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n       (SELECT i+1 FROM foo WHERE i < 10\n          INTERSECT\n       SELECT i+1 FROM foo WHERE i < 5)\n) SELECT * FROM foo;\nERROR:  recursive reference to query \"foo\" must not appear more than once\nLINE 6:        SELECT i+1 FROM foo WHERE i < 5)\n                               ^\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "-- Wrong type induced from non-recursive term\nWITH RECURSIVE foo(i) AS\n   (SELECT i FROM (VALUES(1),(2)) t(i)\n   UNION ALL\n   SELECT (i+1)::numeric(10,0) FROM foo WHERE i < 10)\nSELECT * FROM foo;\nERROR:  recursive query \"foo\" column 1 has type integer in non-recursive term but type numeric overall\nLINE 2:    (SELECT i FROM (VALUES(1),(2)) t(i)\n                   ^\nHINT:  Cast the output of the non-recursive term to the correct type.\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "-- rejects different typmod, too (should we allow this?)\nWITH RECURSIVE foo(i) AS\n   (SELECT i::numeric(3,0) FROM (VALUES(1),(2)) t(i)\n   UNION ALL\n   SELECT (i+1)::numeric(10,0) FROM foo WHERE i < 10)\nSELECT * FROM foo;\nERROR:  recursive query \"foo\" column 1 has type numeric(3,0) in non-recursive term but type numeric overall\nLINE 2:    (SELECT i::numeric(3,0) FROM (VALUES(1),(2)) t(i)\n                   ^\nHINT:  Cast the output of the non-recursive term to the correct type.\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "-- disallow OLD/NEW reference in CTE\nCREATE TEMPORARY TABLE x (n integer);\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "CREATE RULE r2 AS ON UPDATE TO x DO INSTEAD\n    WITH t AS (SELECT OLD.*) UPDATE y SET a = t.n FROM t;\nERROR:  cannot refer to OLD within WITH query\n",
+    "judged": false
+   },
+   {
+    "step": 152,
+    "expected": "--\n-- test for bug #4902\n--\nwith cte(foo) as ( values(42) ) values((select foo from cte));\n column1 \n---------\n      42\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 153,
+    "expected": "with cte(foo) as ( select 42 ) select * from ((select foo from cte)) q;\n foo \n-----\n  42\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "-- test CTE referencing an outer-level variable (to see that changed-parameter\n-- signaling still works properly after fixing this bug)\nselect ( with cte(foo) as ( values(f1) )\n         select (select foo from cte) )\nfrom int4_tbl;\n     foo     \n-------------\n           0\n      123456\n     -123456\n  2147483647\n -2147483647\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "select ( with cte(foo) as ( values(f1) )\n          values((select foo from cte)) )\nfrom int4_tbl;\n   column1   \n-------------\n           0\n      123456\n     -123456\n  2147483647\n -2147483647\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "--\n-- test for bug #19055: interaction of WITH with aggregates\n--\n-- The reference to cte1 must determine the aggregate's level,\n-- even though it contains no Vars referencing cte1\nexplain (verbose, costs off)\nselect f1, (with cte1(x,y) as (select 1,2)\n            select count((select i4.f1 from cte1))) as ss\nfrom int4_tbl i4;\n                 QUERY PLAN                 \n--------------------------------------------\n Seq Scan on public.int4_tbl i4\n   Output: i4.f1, (SubPlan 2)\n   SubPlan 2\n     ->  Aggregate\n           Output: count((InitPlan 1).col1)\n           InitPlan 1\n             ->  Result\n                   Output: i4.f1\n           ->  Result\n(9 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 157,
+    "expected": "select f1, (with cte1(x,y) as (select 1,2)\n            select count((select i4.f1 from cte1))) as ss\nfrom int4_tbl i4;\n     f1      | ss \n-------------+----\n           0 |  1\n      123456 |  1\n     -123456 |  1\n  2147483647 |  1\n -2147483647 |  1\n(5 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "b0cc0a71e0a0a760f54c72edb8cd000e4555442b",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Tests for common table expressions (WITH query, ... SELECT ...)\n--\n\n-- Basic WITH\nWITH q1(x,y) AS (SELECT 1,2)\nSELECT * FROM q1, q1 AS q2;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- Multiple uses are evaluated only once\nSELECT count(*) FROM (\n  WITH q1(x) AS (SELECT random() FROM generate_series(1, 5))\n    SELECT * FROM q1\n  UNION\n    SELECT * FROM q1\n) ss;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- WITH RECURSIVE\n\n-- sum of 1..100\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nWITH RECURSIVE t(n) AS (\n    SELECT (VALUES(1))\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 5\n)\nSELECT * FROM t;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- UNION DISTINCT requires hashable type\nWITH RECURSIVE t(n) AS (\n    VALUES ('01'::varbit)\nUNION\n    SELECT n || '10'::varbit FROM t WHERE n < '100'::varbit\n)\nSELECT n FROM t;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- recursive view\nCREATE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 5;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nSELECT * FROM nums;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nCREATE OR REPLACE RECURSIVE VIEW nums (n) AS\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM nums WHERE n < 6;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nSELECT * FROM nums;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- This is an infinite loop with UNION ALL, but not with UNION\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT 10-n FROM t)\nSELECT * FROM t;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- This'd be an infinite loop, but outside query reads only as much as needed\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- UNION case should have same property\nWITH RECURSIVE t(n) AS (\n    SELECT 1\nUNION\n    SELECT n+1 FROM t)\nSELECT * FROM t LIMIT 10;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- Test behavior with an unknown-type literal in the WITH\nWITH q AS (SELECT 'foo' AS x)\nSELECT x, pg_typeof(x) FROM q;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nWITH RECURSIVE t(n) AS (\n    SELECT 'foo'\nUNION ALL\n    SELECT n || ' bar' FROM t WHERE length(n) < 20\n)\nSELECT n, pg_typeof(n) FROM t;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- In a perfect world, this would work and resolve the literal as int ...\n-- but for now, we have to be content with resolving to text too soon.\nWITH RECURSIVE t(n) AS (\n    SELECT '7'\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 10\n)\nSELECT n, pg_typeof(n) FROM t;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- Deeply nested WITH caused a list-munging problem in v13\n-- Detection of cross-references and self-references\nWITH RECURSIVE w1(c1) AS\n (WITH w2(c2) AS\n  (WITH w3(c3) AS\n   (WITH w4(c4) AS\n    (WITH w5(c5) AS\n     (WITH RECURSIVE w6(c6) AS\n      (WITH w6(c6) AS\n       (WITH w8(c8) AS\n        (SELECT 1)\n        SELECT * FROM w8)\n       SELECT * FROM w6)\n      SELECT * FROM w6)\n     SELECT * FROM w5)\n    SELECT * FROM w4)\n   SELECT * FROM w3)\n  SELECT * FROM w2)\nSELECT * FROM w1;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "-- Detection of invalid self-references\nWITH RECURSIVE outermost(x) AS (\n SELECT 1\n UNION (WITH innermost1 AS (\n  SELECT 2\n  UNION (WITH innermost2 AS (\n   SELECT 3\n   UNION (WITH innermost3 AS (\n    SELECT 4\n    UNION (WITH innermost4 AS (\n     SELECT 5\n     UNION (WITH innermost5 AS (\n      SELECT 6\n      UNION (WITH innermost6 AS\n       (SELECT 7)\n       SELECT * FROM innermost6))\n      SELECT * FROM innermost5))\n     SELECT * FROM innermost4))\n    SELECT * FROM innermost3))\n   SELECT * FROM innermost2))\n  SELECT * FROM outermost\n  UNION SELECT * FROM innermost1)\n )\n SELECT * FROM outermost ORDER BY 1;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n--\n-- Some examples with a tree\n--\n-- department structure represented here is as follows:\n--\n-- ROOT-+->A-+->B-+->C\n--      |         |\n--      |         +->D-+->F\n--      +->E-+->G\n\nCREATE TEMP TABLE department (\n\tid INTEGER PRIMARY KEY,  -- department ID\n\tparent_department INTEGER REFERENCES department, -- upper department ID\n\tname TEXT -- department name\n);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nINSERT INTO department VALUES (0, NULL, 'ROOT');\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "INSERT INTO department VALUES (1, 0, 'A');\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "INSERT INTO department VALUES (2, 1, 'B');\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "INSERT INTO department VALUES (3, 2, 'C');\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "INSERT INTO department VALUES (4, 2, 'D');\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "INSERT INTO department VALUES (5, 0, 'E');\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "INSERT INTO department VALUES (6, 4, 'F');\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "INSERT INTO department VALUES (7, 5, 'G');\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n\n-- extract all departments under 'A'. Result should be A, B, C, D and F\nWITH RECURSIVE subdepartment AS\n(\n\t-- non recursive term\n\tSELECT name as root_name, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.root_name, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- extract all departments under 'A' with \"level\" number\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\n-- extract all departments under 'A' with \"level\" number.\n-- Only shows level 2 or more\nWITH RECURSIVE subdepartment(level, id, parent_department, name) AS\n(\n\t-- non recursive term\n\tSELECT 1, * FROM department WHERE name = 'A'\n\n\tUNION ALL\n\n\t-- recursive term\n\tSELECT sd.level + 1, d.* FROM department AS d, subdepartment AS sd\n\t\tWHERE d.parent_department = sd.id\n)\nSELECT * FROM subdepartment WHERE level >= 2 ORDER BY name;\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- \"RECURSIVE\" is ignored if the query has no self-reference\nWITH RECURSIVE subdepartment AS\n(\n\t-- note lack of recursive UNION structure\n\tSELECT * FROM department WHERE name = 'A'\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- exercise the deduplication code of a UNION with mixed input slot types\nWITH RECURSIVE subdepartment AS\n(\n\t-- select all columns to prevent projection\n\tSELECT id, parent_department, name FROM department WHERE name = 'A'\n\n\tUNION\n\n\t-- joins do projection\n\tSELECT d.id, d.parent_department, d.name FROM department AS d\n\tINNER JOIN subdepartment AS sd ON d.parent_department = sd.id\n)\nSELECT * FROM subdepartment ORDER BY name;\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- inside subqueries\nSELECT count(*) FROM (\n    WITH RECURSIVE t(n) AS (\n        SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 500\n    )\n    SELECT * FROM t) AS t WHERE n < (\n        SELECT count(*) FROM (\n            WITH RECURSIVE t(n) AS (\n                   SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100\n                )\n            SELECT * FROM t WHERE n < 50000\n         ) AS t WHERE n < 100);\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- use same CTE twice at different subquery levels\nWITH q1(x,y) AS (\n    SELECT hundred, sum(ten) FROM tenk1 GROUP BY hundred\n  )\nSELECT count(*) FROM q1 WHERE y > (SELECT sum(y)/100 FROM q1 qsub);\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- via a VIEW\nCREATE TEMPORARY VIEW vsubdepartment AS\n\tWITH RECURSIVE subdepartment AS\n\t(\n\t\t -- non recursive term\n\t\tSELECT * FROM department WHERE name = 'A'\n\t\tUNION ALL\n\t\t-- recursive term\n\t\tSELECT d.* FROM department AS d, subdepartment AS sd\n\t\t\tWHERE d.parent_department = sd.id\n\t)\n\tSELECT * FROM subdepartment;\n",
+   "offset": 251
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nSELECT * FROM vsubdepartment ORDER BY name;\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- Check reverse listing\nSELECT pg_get_viewdef('vsubdepartment'::regclass);\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "SELECT pg_get_viewdef('vsubdepartment'::regclass, true);\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- Another reverse-listing example\nCREATE VIEW sums_1_100 AS\nWITH RECURSIVE t(n) AS (\n    VALUES (1)\nUNION ALL\n    SELECT n+1 FROM t WHERE n < 100\n)\nSELECT sum(n) FROM t;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n\\d+ sums_1_100\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- corner case in which sub-WITH gets initialized first\nwith recursive q as (\n      select * from department\n    union all\n      (with x as (select * from q)\n       select * from x)\n    )\nselect * from q limit 24;\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nwith recursive q as (\n      select * from department\n    union all\n      (with recursive x as (\n           select * from department\n         union all\n           (select * from q union all select * from x)\n        )\n       select * from x)\n    )\nselect * from q limit 32;\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- recursive term has sub-UNION\nWITH RECURSIVE t(i,j) AS (\n\tVALUES (1,2)\n\tUNION ALL\n\tSELECT t2.i, t.j+1 FROM\n\t\t(SELECT 2 AS i UNION ALL SELECT 3 AS i) AS t2\n\t\tJOIN t ON (t2.i = t.i+1))\n\n\tSELECT * FROM t;\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n--\n-- different tree example\n--\nCREATE TEMPORARY TABLE tree(\n    id INTEGER PRIMARY KEY,\n    parent_id INTEGER REFERENCES tree(id)\n);\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nINSERT INTO tree\nVALUES (1, NULL), (2, 1), (3,1), (4,2), (5,2), (6,2), (7,3), (8,3),\n       (9,4), (10,4), (11,7), (12,7), (13,7), (14, 9), (15,11), (16,11);\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n--\n-- get all paths from \"second level\" nodes to leaf nodes\n--\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.*, t2.* FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tORDER BY t1.id, t2.id;\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- just count 'em\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, count(t2.*) FROM t AS t1 JOIN t AS t2 ON\n\t(t1.path[1] = t2.path[1] AND\n\tarray_upper(t1.path,1) = 1 AND\n\tarray_upper(t2.path,1) > 1)\n\tGROUP BY t1.id\n\tORDER BY t1.id;\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- this variant tickled a whole-row-variable bug in 8.4devel\nWITH RECURSIVE t(id, path) AS (\n    VALUES(1,ARRAY[]::integer[])\nUNION ALL\n    SELECT tree.id, t.path || tree.id\n    FROM tree JOIN t ON (tree.parent_id = t.id)\n)\nSELECT t1.id, t2.path, t2 FROM t AS t1 JOIN t AS t2 ON\n(t1.id=t2.id);\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nCREATE TEMP TABLE duplicates (a INT NOT NULL);\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "INSERT INTO duplicates VALUES(1), (1);\n",
+   "offset": 365
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- Try out a recursive UNION case where the non-recursive part's table slot\n-- uses TTSOpsBufferHeapTuple and contains duplicate rows.\nWITH RECURSIVE cte (a) as (\n\tSELECT a FROM duplicates\n\tUNION\n\tSELECT a FROM cte\n)\nSELECT a FROM cte;\n",
+   "offset": 366
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- test that column statistics from a materialized CTE are available\n-- to upper planner (otherwise, we'd get a stupider plan)\nexplain (costs off)\nwith x as materialized (select unique1 from tenk1 b)\nselect count(*) from tenk1 a\n  where unique1 in (select * from x);\n",
+   "offset": 375
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\nexplain (costs off)\nwith x as materialized (insert into tenk1 default values returning unique1)\nselect count(*) from tenk1 a\n  where unique1 in (select * from x);\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- test that pathkeys from a materialized CTE are propagated up to the\n-- outer query\nexplain (costs off)\nwith x as materialized (select unique1 from tenk1 b order by unique1)\nselect count(*) from tenk1 a\n  where unique1 in (select * from x);\n",
+   "offset": 387
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\n-- SEARCH clause\n\ncreate temp table graph0( f int, t int, label text );\n",
+   "offset": 394
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\ninsert into graph0 values\n\t(1, 2, 'arc 1 -> 2'),\n\t(1, 3, 'arc 1 -> 3'),\n\t(2, 3, 'arc 2 -> 3'),\n\t(1, 4, 'arc 1 -> 4'),\n\t(4, 5, 'arc 4 -> 5');\n",
+   "offset": 398
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nexplain (verbose, costs off)\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "offset": 405
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "offset": 415
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion distinct\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "offset": 424
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nexplain (verbose, costs off)\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "offset": 433
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "offset": 443
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion distinct\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "offset": 452
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- a constant initial value causes issues for EXPLAIN\nexplain (verbose, costs off)\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search depth first by x set y\nselect * from test limit 5;\n",
+   "offset": 461
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search depth first by x set y\nselect * from test limit 5;\n",
+   "offset": 471
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nexplain (verbose, costs off)\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search breadth first by x set y\nselect * from test limit 5;\n",
+   "offset": 479
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nwith recursive test as (\n  select 1 as x\n  union all\n  select x + 1\n  from test\n) search breadth first by x set y\nselect * from test limit 5;\n",
+   "offset": 488
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- various syntax errors\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by foo, tar set seq\nselect * from search_graph;\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set label\nselect * from search_graph;\n",
+   "offset": 506
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t, f set seq\nselect * from search_graph;\n",
+   "offset": 515
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "offset": 524
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\t(select * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t)\n) search depth first by f, t set seq\nselect * from search_graph order by seq;\n",
+   "offset": 535
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n-- check that we distinguish same CTE name used at different levels\n-- (this case could be supported, perhaps, but it isn't today)\nwith recursive x(col) as (\n\tselect 1\n\tunion\n\t(with x as (select * from x)\n\t select * from x)\n) search depth first by col set seq\nselect * from x;\n",
+   "offset": 546
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- test ruleutils and view expansion\ncreate temp view v_search as\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph0 g\n\tunion all\n\tselect g.*\n\tfrom graph0 g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\nselect f, t, label from search_graph;\n",
+   "offset": 556
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\nselect pg_get_viewdef('v_search');\n",
+   "offset": 567
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nselect * from v_search;\n",
+   "offset": 569
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\n--\n-- test cycle detection\n--\ncreate temp table graph( f int, t int, label text );\n",
+   "offset": 571
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\ninsert into graph values\n\t(1, 2, 'arc 1 -> 2'),\n\t(1, 3, 'arc 1 -> 3'),\n\t(2, 3, 'arc 2 -> 3'),\n\t(1, 4, 'arc 1 -> 4'),\n\t(4, 5, 'arc 4 -> 5'),\n\t(5, 1, 'arc 5 -> 1');\n",
+   "offset": 576
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\nwith recursive search_graph(f, t, label, is_cycle, path) as (\n\tselect *, false, array[row(g.f, g.t)] from graph g\n\tunion all\n\tselect g.*, row(g.f, g.t) = any(path), path || row(g.f, g.t)\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t and not is_cycle\n)\nselect * from search_graph;\n",
+   "offset": 584
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n-- UNION DISTINCT exercises row type hashing support\nwith recursive search_graph(f, t, label, is_cycle, path) as (\n\tselect *, false, array[row(g.f, g.t)] from graph g\n\tunion distinct\n\tselect g.*, row(g.f, g.t) = any(path), path || row(g.f, g.t)\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t and not is_cycle\n)\nselect * from search_graph;\n",
+   "offset": 593
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- ordering by the path column has same effect as SEARCH DEPTH FIRST\nwith recursive search_graph(f, t, label, is_cycle, path) as (\n\tselect *, false, array[row(g.f, g.t)] from graph g\n\tunion all\n\tselect g.*, row(g.f, g.t) = any(path), path || row(g.f, g.t)\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t and not is_cycle\n)\nselect * from search_graph order by path;\n",
+   "offset": 603
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\n-- CYCLE clause\n\nexplain (verbose, costs off)\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle using path\nselect * from search_graph;\n",
+   "offset": 613
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle using path\nselect * from search_graph;\n",
+   "offset": 625
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion distinct\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to 'Y' default 'N' using path\nselect * from search_graph;\n",
+   "offset": 634
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nexplain (verbose, costs off)\nwith recursive test as (\n  select 0 as x\n  union all\n  select (x + 1) % 10\n  from test\n) cycle x set is_cycle using path\nselect * from test;\n",
+   "offset": 643
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\nwith recursive test as (\n  select 0 as x\n  union all\n  select (x + 1) % 10\n  from test\n) cycle x set is_cycle using path\nselect * from test;\n",
+   "offset": 652
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\nwith recursive test as (\n  select 0 as x\n  union all\n  select (x + 1) % 10\n  from test\n    where not is_cycle  -- redundant, but legal\n) cycle x set is_cycle using path\nselect * from test;\n",
+   "offset": 660
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\n-- multiple CTEs\nwith recursive\ngraph(f, t, label) as (\n  values (1, 2, 'arc 1 -> 2'),\n         (1, 3, 'arc 1 -> 3'),\n         (2, 3, 'arc 2 -> 3'),\n         (1, 4, 'arc 1 -> 4'),\n         (4, 5, 'arc 4 -> 5'),\n         (5, 1, 'arc 5 -> 1')\n),\nsearch_graph(f, t, label) as (\n        select * from graph g\n        union all\n        select g.*\n        from graph g, search_graph sg\n        where g.f = sg.t\n) cycle f, t set is_cycle to true default false using path\nselect f, t, label from search_graph;\n",
+   "offset": 669
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\n-- star expansion\nwith recursive a as (\n\tselect 1 as b\n\tunion all\n\tselect * from a\n) cycle b set c using p\nselect * from a;\n",
+   "offset": 688
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\n-- search+cycle\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set seq\n  cycle f, t set is_cycle using path\nselect * from search_graph;\n",
+   "offset": 696
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search breadth first by f, t set seq\n  cycle f, t set is_cycle using path\nselect * from search_graph;\n",
+   "offset": 707
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\n-- various syntax errors\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle foo, tar set is_cycle using path\nselect * from search_graph;\n",
+   "offset": 717
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to true default 55 using path\nselect * from search_graph;\n",
+   "offset": 727
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to point '(1,1)' default point '(0,0)' using path\nselect * from search_graph;\n",
+   "offset": 736
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set label to true default false using path\nselect * from search_graph;\n",
+   "offset": 745
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to true default false using label\nselect * from search_graph;\n",
+   "offset": 754
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set foo to true default false using foo\nselect * from search_graph;\n",
+   "offset": 763
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t, f set is_cycle to true default false using path\nselect * from search_graph;\n",
+   "offset": 772
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set foo\n  cycle f, t set foo to true default false using path\nselect * from search_graph;\n",
+   "offset": 781
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) search depth first by f, t set foo\n  cycle f, t set is_cycle to true default false using foo\nselect * from search_graph;\n",
+   "offset": 791
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\n-- test ruleutils and view expansion\ncreate temp view v_cycle1 as\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle using path\nselect f, t, label from search_graph;\n",
+   "offset": 801
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\ncreate temp view v_cycle2 as\nwith recursive search_graph(f, t, label) as (\n\tselect * from graph g\n\tunion all\n\tselect g.*\n\tfrom graph g, search_graph sg\n\twhere g.f = sg.t\n) cycle f, t set is_cycle to 'Y' default 'N' using path\nselect f, t, label from search_graph;\n",
+   "offset": 812
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nselect pg_get_viewdef('v_cycle1');\n",
+   "offset": 822
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "select pg_get_viewdef('v_cycle2');\n",
+   "offset": 824
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\nselect * from v_cycle1;\n",
+   "offset": 825
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "select * from v_cycle2;\n",
+   "offset": 827
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\n--\n-- test multiple WITH queries\n--\nWITH RECURSIVE\n  y (id) AS (VALUES (1)),\n  x (id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM x WHERE id < 5)\nSELECT * FROM x;\n",
+   "offset": 828
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "\n-- forward reference OK\nWITH RECURSIVE\n    x(id) AS (SELECT * FROM y UNION ALL SELECT id+1 FROM x WHERE id < 5),\n    y(id) AS (values (1))\n SELECT * FROM x;\n",
+   "offset": 836
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "\nWITH RECURSIVE\n   x(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 5),\n   y(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM y WHERE id < 10)\n SELECT y.*, x.* FROM y LEFT JOIN x USING (id);\n",
+   "offset": 842
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "\nWITH RECURSIVE\n   x(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 5),\n   y(id) AS\n     (VALUES (1) UNION ALL SELECT id+1 FROM x WHERE id < 10)\n SELECT y.*, x.* FROM y LEFT JOIN x USING (id);\n",
+   "offset": 849
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "\nWITH RECURSIVE\n   x(id) AS\n     (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 3 ),\n   y(id) AS\n     (SELECT * FROM x UNION ALL SELECT * FROM x),\n   z(id) AS\n     (SELECT * FROM x UNION ALL SELECT id+1 FROM z WHERE id < 10)\n SELECT * FROM z;\n",
+   "offset": 856
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\nWITH RECURSIVE\n   x(id) AS\n     (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 3 ),\n   y(id) AS\n     (SELECT * FROM x UNION ALL SELECT * FROM x),\n   z(id) AS\n     (SELECT * FROM y UNION ALL SELECT id+1 FROM z WHERE id < 10)\n SELECT * FROM z;\n",
+   "offset": 865
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "\n--\n-- Test WITH attached to a data-modifying statement\n--\n\nCREATE TEMPORARY TABLE y (a INTEGER);\n",
+   "offset": 874
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "INSERT INTO y SELECT generate_series(1, 10);\n",
+   "offset": 880
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "\nWITH t AS (\n\tSELECT a FROM y\n)\nINSERT INTO y\nSELECT a+20 FROM t RETURNING *;\n",
+   "offset": 881
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\nSELECT * FROM y;\n",
+   "offset": 887
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "\nWITH t AS (\n\tSELECT a FROM y\n)\nUPDATE y SET a = y.a-10 FROM t WHERE y.a > 20 AND t.a = y.a RETURNING y.a;\n",
+   "offset": 889
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "\nSELECT * FROM y;\n",
+   "offset": 894
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\nWITH RECURSIVE t(a) AS (\n\tSELECT 11\n\tUNION ALL\n\tSELECT a+1 FROM t WHERE a < 50\n)\nDELETE FROM y USING t WHERE t.a = y.a RETURNING y.a;\n",
+   "offset": 896
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "\nSELECT * FROM y;\n",
+   "offset": 903
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\nDROP TABLE y;\n",
+   "offset": 905
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\n--\n-- error cases\n--\n\nWITH x(n, b) AS (SELECT 1)\nSELECT * FROM x;\n",
+   "offset": 907
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\n-- INTERSECT\nWITH RECURSIVE x(n) AS (SELECT 1 INTERSECT SELECT n+1 FROM x)\n\tSELECT * FROM x;\n",
+   "offset": 914
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "\nWITH RECURSIVE x(n) AS (SELECT 1 INTERSECT ALL SELECT n+1 FROM x)\n\tSELECT * FROM x;\n",
+   "offset": 918
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "\n-- EXCEPT\nWITH RECURSIVE x(n) AS (SELECT 1 EXCEPT SELECT n+1 FROM x)\n\tSELECT * FROM x;\n",
+   "offset": 921
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\nWITH RECURSIVE x(n) AS (SELECT 1 EXCEPT ALL SELECT n+1 FROM x)\n\tSELECT * FROM x;\n",
+   "offset": 925
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\n-- no non-recursive term\nWITH RECURSIVE x(n) AS (SELECT n FROM x)\n\tSELECT * FROM x;\n",
+   "offset": 928
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "\n-- recursive term in the left hand side (strictly speaking, should allow this)\nWITH RECURSIVE x(n) AS (SELECT n FROM x UNION ALL SELECT 1)\n\tSELECT * FROM x;\n",
+   "offset": 932
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\n-- allow this, because we historically have\nWITH RECURSIVE x(n) AS (\n  WITH x1 AS (SELECT 1 AS n)\n    SELECT 0\n    UNION\n    SELECT * FROM x1)\n\tSELECT * FROM x;\n",
+   "offset": 936
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\n-- but this should be rejected\nWITH RECURSIVE x(n) AS (\n  WITH x1 AS (SELECT 1 FROM x)\n    SELECT 0\n    UNION\n    SELECT * FROM x1)\n\tSELECT * FROM x;\n",
+   "offset": 944
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\n-- and this too\nWITH RECURSIVE x(n) AS (\n  (WITH x1 AS (SELECT 1 FROM x) SELECT * FROM x1)\n  UNION\n  SELECT 0)\n\tSELECT * FROM x;\n",
+   "offset": 952
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "\n-- and this\nWITH RECURSIVE x(n) AS (\n  SELECT 0 UNION SELECT 1\n  ORDER BY (SELECT n FROM x))\n\tSELECT * FROM x;\n",
+   "offset": 959
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\n-- and this\nWITH RECURSIVE x(n) AS (\n  WITH sub_cte AS (SELECT * FROM x)\n  DELETE FROM graph RETURNING f)\n\tSELECT * FROM x;\n",
+   "offset": 965
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "\n\nCREATE TEMPORARY TABLE y (a INTEGER);\n",
+   "offset": 971
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "INSERT INTO y SELECT generate_series(1, 10);\n",
+   "offset": 974
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "\n-- LEFT JOIN\n\nWITH RECURSIVE x(n) AS (SELECT a FROM y WHERE a = 1\n\tUNION ALL\n\tSELECT x.n+1 FROM y LEFT JOIN x ON x.n = y.a WHERE n < 10)\nSELECT * FROM x;\n",
+   "offset": 975
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\n-- RIGHT JOIN\nWITH RECURSIVE x(n) AS (SELECT a FROM y WHERE a = 1\n\tUNION ALL\n\tSELECT x.n+1 FROM x RIGHT JOIN y ON x.n = y.a WHERE n < 10)\nSELECT * FROM x;\n",
+   "offset": 982
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "\n-- FULL JOIN\nWITH RECURSIVE x(n) AS (SELECT a FROM y WHERE a = 1\n\tUNION ALL\n\tSELECT x.n+1 FROM x FULL JOIN y ON x.n = y.a WHERE n < 10)\nSELECT * FROM x;\n",
+   "offset": 988
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\n-- subquery\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x\n                          WHERE n IN (SELECT * FROM x))\n  SELECT * FROM x;\n",
+   "offset": 994
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "\n-- aggregate functions\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT count(*) FROM x)\n  SELECT * FROM x;\n",
+   "offset": 999
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT sum(n) FROM x)\n  SELECT * FROM x;\n",
+   "offset": 1003
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "\n-- ORDER BY\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x ORDER BY 1)\n  SELECT * FROM x;\n",
+   "offset": 1006
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "\n-- LIMIT/OFFSET\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1)\n  SELECT * FROM x;\n",
+   "offset": 1010
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "\n-- FOR UPDATE\nWITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x FOR UPDATE)\n  SELECT * FROM x;\n",
+   "offset": 1014
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\n-- target list has a recursive query name\nWITH RECURSIVE x(id) AS (values (1)\n    UNION ALL\n    SELECT (SELECT * FROM x) FROM x WHERE id < 5\n) SELECT * FROM x;\n",
+   "offset": 1018
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "\n-- mutual recursive query (not implemented)\nWITH RECURSIVE\n  x (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM y WHERE id < 5),\n  y (id) AS (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 5)\nSELECT * FROM x;\n",
+   "offset": 1024
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\n-- non-linear recursion is not allowed\nWITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n       (SELECT i+1 FROM foo WHERE i < 10\n          UNION ALL\n       SELECT i+1 FROM foo WHERE i < 5)\n) SELECT * FROM foo;\n",
+   "offset": 1030
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "\nWITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n\t   SELECT * FROM\n       (SELECT i+1 FROM foo WHERE i < 10\n          UNION ALL\n       SELECT i+1 FROM foo WHERE i < 5) AS t\n) SELECT * FROM foo;\n",
+   "offset": 1039
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\nWITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n       (SELECT i+1 FROM foo WHERE i < 10\n          EXCEPT\n       SELECT i+1 FROM foo WHERE i < 5)\n) SELECT * FROM foo;\n",
+   "offset": 1048
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "\nWITH RECURSIVE foo(i) AS\n    (values (1)\n    UNION ALL\n       (SELECT i+1 FROM foo WHERE i < 10\n          INTERSECT\n       SELECT i+1 FROM foo WHERE i < 5)\n) SELECT * FROM foo;\n",
+   "offset": 1056
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "\n-- Wrong type induced from non-recursive term\nWITH RECURSIVE foo(i) AS\n   (SELECT i FROM (VALUES(1),(2)) t(i)\n   UNION ALL\n   SELECT (i+1)::numeric(10,0) FROM foo WHERE i < 10)\nSELECT * FROM foo;\n",
+   "offset": 1064
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "\n-- rejects different typmod, too (should we allow this?)\nWITH RECURSIVE foo(i) AS\n   (SELECT i::numeric(3,0) FROM (VALUES(1),(2)) t(i)\n   UNION ALL\n   SELECT (i+1)::numeric(10,0) FROM foo WHERE i < 10)\nSELECT * FROM foo;\n",
+   "offset": 1071
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "\n-- disallow OLD/NEW reference in CTE\nCREATE TEMPORARY TABLE x (n integer);\n",
+   "offset": 1078
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "CREATE RULE r2 AS ON UPDATE TO x DO INSTEAD\n    WITH t AS (SELECT OLD.*) UPDATE y SET a = t.n FROM t;\n",
+   "offset": 1081
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "\n--\n-- test for bug #4902\n--\nwith cte(foo) as ( values(42) ) values((select foo from cte));\n",
+   "offset": 1083
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "with cte(foo) as ( select 42 ) select * from ((select foo from cte)) q;\n",
+   "offset": 1088
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "\n-- test CTE referencing an outer-level variable (to see that changed-parameter\n-- signaling still works properly after fixing this bug)\nselect ( with cte(foo) as ( values(f1) )\n         select (select foo from cte) )\nfrom int4_tbl;\n",
+   "offset": 1089
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "\nselect ( with cte(foo) as ( values(f1) )\n          values((select foo from cte)) )\nfrom int4_tbl;\n",
+   "offset": 1095
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "\n--\n-- test for bug #19055: interaction of WITH with aggregates\n--\n-- The reference to cte1 must determine the aggregate's level,\n-- even though it contains no Vars referencing cte1\nexplain (verbose, costs off)\nselect f1, (with cte1(x,y) as (select 1,2)\n            select count((select i4.f1 from cte1))) as ss\nfrom int4_tbl i4;\n",
+   "offset": 1099
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "\nselect f1, (with cte1(x,y) as (select 1,2)\n            select count((select i4.f1 from cte1))) as ss\nfrom int4_tbl i4;\n",
+   "offset": 1109
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/with.out\", \"first_judged_line\": 1099, \"judged_steps\": [156, 157], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 1112], \"test_file\": \"src/test/regress/sql/with.sql\", \"unechoed_steps\": []}"
+}

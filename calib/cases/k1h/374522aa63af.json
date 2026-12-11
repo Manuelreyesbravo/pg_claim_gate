@@ -1,0 +1,677 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1h-374522aa63af",
+ "source": {
+  "kind": "git",
+  "commit": "374522aa63af1187c15dd21db0b2c988b55c9a3a",
+  "date": "2026-09-24T01:18:37+12:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix incorrect block accounting in TID Range Scans",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "-- tests for tidrangescans\n\nSET enable_seqscan TO off;\n",
+   "CREATE TABLE tidrangescan(id integer, data text);\n",
+   "\n-- empty table\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid < '(1, 0)';\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid < '(1, 0)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid > '(9, 0)';\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid > '(9, 0)';\n",
+   "\n-- insert enough tuples to fill at least two pages\nINSERT INTO tidrangescan SELECT i,repeat('x', 100) FROM generate_series(1,200) AS s(i);\n",
+   "\n-- remove all tuples after the 10th tuple on each page.  Trying to ensure\n-- we get the same layout with all CPU architectures and smaller than standard\n-- page sizes.\nDELETE FROM tidrangescan\nWHERE substring(ctid::text FROM ',(\\d+)\\)')::integer > 10 OR substring(ctid::text FROM '\\((\\d+),')::integer > 2;\n",
+   "VACUUM tidrangescan;\n",
+   "\n-- range scans with upper bound\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid <= '(1,5)';\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid <= '(1,5)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid < '(0,0)';\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid < '(0,0)';\n",
+   "\n-- range scans with lower bound\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid > '(2,8)';\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid > '(2,8)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE '(2,8)' < ctid;\n",
+   "SELECT ctid FROM tidrangescan WHERE '(2,8)' < ctid;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid >= '(2,8)';\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid >= '(2,8)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid >= '(100,0)';\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid >= '(100,0)';\n",
+   "\n-- range scans with both bounds\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid > '(1,4)' AND '(1,7)' >= ctid;\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid > '(1,4)' AND '(1,7)' >= ctid;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE '(1,7)' >= ctid AND ctid > '(1,4)';\n",
+   "SELECT ctid FROM tidrangescan WHERE '(1,7)' >= ctid AND ctid > '(1,4)';\n",
+   "\n-- extreme offsets\nSELECT ctid FROM tidrangescan WHERE ctid > '(0,65535)' AND ctid < '(1,0)' LIMIT 1;\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid < '(0,0)' LIMIT 1;\n",
+   "\nSELECT ctid FROM tidrangescan WHERE ctid > '(4294967295,65535)';\n",
+   "SELECT ctid FROM tidrangescan WHERE ctid < '(0,0)';\n",
+   "\n-- NULLs in the range cannot return tuples\nSELECT ctid FROM tidrangescan WHERE ctid >= (SELECT NULL::tid);\n",
+   "\n-- rescans\nEXPLAIN (COSTS OFF)\nSELECT t.ctid,t2.c FROM tidrangescan t,\nLATERAL (SELECT count(*) c FROM tidrangescan t2 WHERE t2.ctid <= t.ctid) t2\nWHERE t.ctid < '(1,0)';\n",
+   "\nSELECT t.ctid,t2.c FROM tidrangescan t,\nLATERAL (SELECT count(*) c FROM tidrangescan t2 WHERE t2.ctid <= t.ctid) t2\nWHERE t.ctid < '(1,0)';\n",
+   "\n-- cursors\n\n-- Ensure we get a TID Range scan without a Materialize node.\nEXPLAIN (COSTS OFF)\nDECLARE c SCROLL CURSOR FOR SELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n",
+   "\nBEGIN;\n",
+   "DECLARE c SCROLL CURSOR FOR SELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n",
+   "FETCH NEXT c;\n",
+   "FETCH NEXT c;\n",
+   "FETCH PRIOR c;\n",
+   "FETCH FIRST c;\n",
+   "FETCH LAST c;\n",
+   "COMMIT;\n",
+   "\n-- Ensure TID Range Scans with scrollable cursors count blocks correctly.\nBEGIN;\n",
+   "DECLARE c SCROLL CURSOR FOR SELECT ctid FROM tidrangescan WHERE ctid >= '(0,1)' AND ctid <= '(2,10)';\n",
+   "MOVE FORWARD 25 c;\n",
+   "MOVE BACKWARD 4 c;\n",
+   "FETCH BACKWARD 1 c;\n",
+   "MOVE BACKWARD ALL c;\n",
+   "FETCH FORWARD 1 c;\n",
+   "MOVE FORWARD ALL c;\n",
+   "FETCH BACKWARD 1 c;\n",
+   "COMMIT;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- tests for tidrangescans\nSET enable_seqscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE TABLE tidrangescan(id integer, data text);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- empty table\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid < '(1, 0)';\n            QUERY PLAN             \n-----------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (ctid < '(1,0)'::tid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid < '(1, 0)';\n ctid \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid > '(9, 0)';\n            QUERY PLAN             \n-----------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (ctid > '(9,0)'::tid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid > '(9, 0)';\n ctid \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- insert enough tuples to fill at least two pages\nINSERT INTO tidrangescan SELECT i,repeat('x', 100) FROM generate_series(1,200) AS s(i);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- remove all tuples after the 10th tuple on each page.  Trying to ensure\n-- we get the same layout with all CPU architectures and smaller than standard\n-- page sizes.\nDELETE FROM tidrangescan\nWHERE substring(ctid::text FROM ',(\\d+)\\)')::integer > 10 OR substring(ctid::text FROM '\\((\\d+),')::integer > 2;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "VACUUM tidrangescan;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- range scans with upper bound\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n            QUERY PLAN             \n-----------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (ctid < '(1,0)'::tid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n  ctid  \n--------\n (0,1)\n (0,2)\n (0,3)\n (0,4)\n (0,5)\n (0,6)\n (0,7)\n (0,8)\n (0,9)\n (0,10)\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid <= '(1,5)';\n             QUERY PLAN             \n------------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (ctid <= '(1,5)'::tid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid <= '(1,5)';\n  ctid  \n--------\n (0,1)\n (0,2)\n (0,3)\n (0,4)\n (0,5)\n (0,6)\n (0,7)\n (0,8)\n (0,9)\n (0,10)\n (1,1)\n (1,2)\n (1,3)\n (1,4)\n (1,5)\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid < '(0,0)';\n            QUERY PLAN             \n-----------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (ctid < '(0,0)'::tid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid < '(0,0)';\n ctid \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- range scans with lower bound\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid > '(2,8)';\n            QUERY PLAN             \n-----------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (ctid > '(2,8)'::tid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid > '(2,8)';\n  ctid  \n--------\n (2,9)\n (2,10)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE '(2,8)' < ctid;\n            QUERY PLAN             \n-----------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: ('(2,8)'::tid < ctid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT ctid FROM tidrangescan WHERE '(2,8)' < ctid;\n  ctid  \n--------\n (2,9)\n (2,10)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid >= '(2,8)';\n             QUERY PLAN             \n------------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (ctid >= '(2,8)'::tid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid >= '(2,8)';\n  ctid  \n--------\n (2,8)\n (2,9)\n (2,10)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid >= '(100,0)';\n              QUERY PLAN              \n--------------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (ctid >= '(100,0)'::tid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid >= '(100,0)';\n ctid \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- range scans with both bounds\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid > '(1,4)' AND '(1,7)' >= ctid;\n                           QUERY PLAN                           \n----------------------------------------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: ((ctid > '(1,4)'::tid) AND ('(1,7)'::tid >= ctid))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid > '(1,4)' AND '(1,7)' >= ctid;\n ctid  \n-------\n (1,5)\n (1,6)\n (1,7)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE '(1,7)' >= ctid AND ctid > '(1,4)';\n                           QUERY PLAN                           \n----------------------------------------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (('(1,7)'::tid >= ctid) AND (ctid > '(1,4)'::tid))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT ctid FROM tidrangescan WHERE '(1,7)' >= ctid AND ctid > '(1,4)';\n ctid  \n-------\n (1,5)\n (1,6)\n (1,7)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- extreme offsets\nSELECT ctid FROM tidrangescan WHERE ctid > '(0,65535)' AND ctid < '(1,0)' LIMIT 1;\n ctid \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid < '(0,0)' LIMIT 1;\n ctid \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid > '(4294967295,65535)';\n ctid \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT ctid FROM tidrangescan WHERE ctid < '(0,0)';\n ctid \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- NULLs in the range cannot return tuples\nSELECT ctid FROM tidrangescan WHERE ctid >= (SELECT NULL::tid);\n ctid \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- rescans\nEXPLAIN (COSTS OFF)\nSELECT t.ctid,t2.c FROM tidrangescan t,\nLATERAL (SELECT count(*) c FROM tidrangescan t2 WHERE t2.ctid <= t.ctid) t2\nWHERE t.ctid < '(1,0)';\n                  QUERY PLAN                   \n-----------------------------------------------\n Nested Loop\n   ->  Tid Range Scan on tidrangescan t\n         TID Cond: (ctid < '(1,0)'::tid)\n   ->  Aggregate\n         ->  Tid Range Scan on tidrangescan t2\n               TID Cond: (ctid <= t.ctid)\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT t.ctid,t2.c FROM tidrangescan t,\nLATERAL (SELECT count(*) c FROM tidrangescan t2 WHERE t2.ctid <= t.ctid) t2\nWHERE t.ctid < '(1,0)';\n  ctid  | c  \n--------+----\n (0,1)  |  1\n (0,2)  |  2\n (0,3)  |  3\n (0,4)  |  4\n (0,5)  |  5\n (0,6)  |  6\n (0,7)  |  7\n (0,8)  |  8\n (0,9)  |  9\n (0,10) | 10\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- cursors\n-- Ensure we get a TID Range scan without a Materialize node.\nEXPLAIN (COSTS OFF)\nDECLARE c SCROLL CURSOR FOR SELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n            QUERY PLAN             \n-----------------------------------\n Tid Range Scan on tidrangescan\n   TID Cond: (ctid < '(1,0)'::tid)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "DECLARE c SCROLL CURSOR FOR SELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "FETCH NEXT c;\n ctid  \n-------\n (0,1)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "FETCH NEXT c;\n ctid  \n-------\n (0,2)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "FETCH PRIOR c;\n ctid  \n-------\n (0,1)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "FETCH FIRST c;\n ctid  \n-------\n (0,1)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "FETCH LAST c;\n  ctid  \n--------\n (0,10)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "-- Ensure TID Range Scans with scrollable cursors count blocks correctly.\nBEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 44,
+    "expected": "DECLARE c SCROLL CURSOR FOR SELECT ctid FROM tidrangescan WHERE ctid >= '(0,1)' AND ctid <= '(2,10)';\n",
+    "judged": true
+   },
+   {
+    "step": 45,
+    "expected": "MOVE FORWARD 25 c;\n",
+    "judged": true
+   },
+   {
+    "step": 46,
+    "expected": "MOVE BACKWARD 4 c;\n",
+    "judged": true
+   },
+   {
+    "step": 47,
+    "expected": "FETCH BACKWARD 1 c;\n  ctid  \n--------\n (1,10)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 48,
+    "expected": "MOVE BACKWARD ALL c;\n",
+    "judged": true
+   },
+   {
+    "step": 49,
+    "expected": "FETCH FORWARD 1 c;\n ctid  \n-------\n (0,1)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 50,
+    "expected": "MOVE FORWARD ALL c;\n",
+    "judged": true
+   },
+   {
+    "step": 51,
+    "expected": "FETCH BACKWARD 1 c;\n  ctid  \n--------\n (2,10)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 52,
+    "expected": "COMMIT;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "374522aa63af1187c15dd21db0b2c988b55c9a3a",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- tests for tidrangescans\n\nSET enable_seqscan TO off;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "CREATE TABLE tidrangescan(id integer, data text);\n",
+   "offset": 4
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- empty table\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid < '(1, 0)';\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid < '(1, 0)';\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid > '(9, 0)';\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid > '(9, 0)';\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- insert enough tuples to fill at least two pages\nINSERT INTO tidrangescan SELECT i,repeat('x', 100) FROM generate_series(1,200) AS s(i);\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- remove all tuples after the 10th tuple on each page.  Trying to ensure\n-- we get the same layout with all CPU architectures and smaller than standard\n-- page sizes.\nDELETE FROM tidrangescan\nWHERE substring(ctid::text FROM ',(\\d+)\\)')::integer > 10 OR substring(ctid::text FROM '\\((\\d+),')::integer > 2;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "VACUUM tidrangescan;\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- range scans with upper bound\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid <= '(1,5)';\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid <= '(1,5)';\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid < '(0,0)';\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid < '(0,0)';\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- range scans with lower bound\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid > '(2,8)';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid > '(2,8)';\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE '(2,8)' < ctid;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT ctid FROM tidrangescan WHERE '(2,8)' < ctid;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid >= '(2,8)';\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid >= '(2,8)';\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid >= '(100,0)';\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid >= '(100,0)';\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- range scans with both bounds\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE ctid > '(1,4)' AND '(1,7)' >= ctid;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid > '(1,4)' AND '(1,7)' >= ctid;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT ctid FROM tidrangescan WHERE '(1,7)' >= ctid AND ctid > '(1,4)';\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT ctid FROM tidrangescan WHERE '(1,7)' >= ctid AND ctid > '(1,4)';\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- extreme offsets\nSELECT ctid FROM tidrangescan WHERE ctid > '(0,65535)' AND ctid < '(1,0)' LIMIT 1;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid < '(0,0)' LIMIT 1;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT ctid FROM tidrangescan WHERE ctid > '(4294967295,65535)';\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT ctid FROM tidrangescan WHERE ctid < '(0,0)';\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- NULLs in the range cannot return tuples\nSELECT ctid FROM tidrangescan WHERE ctid >= (SELECT NULL::tid);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- rescans\nEXPLAIN (COSTS OFF)\nSELECT t.ctid,t2.c FROM tidrangescan t,\nLATERAL (SELECT count(*) c FROM tidrangescan t2 WHERE t2.ctid <= t.ctid) t2\nWHERE t.ctid < '(1,0)';\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nSELECT t.ctid,t2.c FROM tidrangescan t,\nLATERAL (SELECT count(*) c FROM tidrangescan t2 WHERE t2.ctid <= t.ctid) t2\nWHERE t.ctid < '(1,0)';\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\n-- cursors\n\n-- Ensure we get a TID Range scan without a Materialize node.\nEXPLAIN (COSTS OFF)\nDECLARE c SCROLL CURSOR FOR SELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nBEGIN;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "DECLARE c SCROLL CURSOR FOR SELECT ctid FROM tidrangescan WHERE ctid < '(1,0)';\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "FETCH NEXT c;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "FETCH NEXT c;\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "FETCH PRIOR c;\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "FETCH FIRST c;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "FETCH LAST c;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "COMMIT;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\n-- Ensure TID Range Scans with scrollable cursors count blocks correctly.\nBEGIN;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "DECLARE c SCROLL CURSOR FOR SELECT ctid FROM tidrangescan WHERE ctid >= '(0,1)' AND ctid <= '(2,10)';\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "MOVE FORWARD 25 c;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "MOVE BACKWARD 4 c;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "FETCH BACKWARD 1 c;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "MOVE BACKWARD ALL c;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "FETCH FORWARD 1 c;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "MOVE FORWARD ALL c;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "FETCH BACKWARD 1 c;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "COMMIT;\n",
+   "offset": 109
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/tidrangescan.out\", \"first_judged_line\": 98, \"judged_steps\": [43, 44, 45, 46, 47, 48, 49, 50, 51, 52], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"cursor\", \"set\"], \"set\": \"k1h\", \"steps_lines\": [1, 109], \"test_file\": \"src/test/regress/sql/tidrangescan.sql\", \"unechoed_steps\": []}"
+}

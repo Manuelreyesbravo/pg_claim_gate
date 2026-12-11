@@ -1,0 +1,68 @@
+diff --git a/src/backend/commands/subscriptioncmds.c b/src/backend/commands/subscriptioncmds.c
+index 0018880ea320ff72ee0496fe3cda4221b492f3bb..8e8db08bd93008cfae4db071b42f4cc4a77911a2 100644
+--- a/src/backend/commands/subscriptioncmds.c
++++ b/src/backend/commands/subscriptioncmds.c
+@@ -2993,25 +2993,15 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
+ 					   get_database_name(MyDatabaseId));
+ 
+ 	/*
+-	 * If the subscription uses a server, check that the new owner has USAGE
+-	 * privileges on the server and that a user mapping exists. Note: does not
+-	 * re-check the resulting connection string.
++	 * The privileges will be checked before the connection is actually used,
++	 * so it does not need to be done here. Avoid unnecessary risk of errors
++	 * here, which could interfere with restore.
++	 *
++	 * However, it is convenient to check if a user mapping exists, and raise
++	 * a WARNING if not.
+ 	 */
+ 	if (OidIsValid(form->subserver))
+-	{
+-		ForeignServer *server = GetForeignServer(form->subserver);
+-
+-		aclresult = object_aclcheck(ForeignServerRelationId, server->serverid, newOwnerId, ACL_USAGE);
+-		if (aclresult != ACLCHECK_OK)
+-			ereport(ERROR,
+-					errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+-					errmsg("new subscription owner \"%s\" does not have permission on foreign server \"%s\"",
+-						   GetUserNameFromId(newOwnerId, false),
+-						   server->servername));
+-
+-		/* make sure a user mapping exists */
+-		GetUserMapping(newOwnerId, server->serverid);
+-	}
++		GetUserMappingExtended(newOwnerId, form->subserver, WARNING);
+ 
+ 	form->subowner = newOwnerId;
+ 	CatalogTupleUpdate(rel, &tup->t_self, tup);
+diff --git a/src/test/regress/expected/subscription.out b/src/test/regress/expected/subscription.out
+index 1068bd72378c5c6a8dc0e1412b2fc237a96bbef4..fbb2751c678d8f7c2e47aaaedf3a440f583ec082 100644
+--- a/src/test/regress/expected/subscription.out
++++ b/src/test/regress/expected/subscription.out
+@@ -191,6 +191,11 @@ RESET SESSION AUTHORIZATION;
+ DROP SERVER test_server CASCADE;
+ ERROR:  cannot drop server test_server because subscription regress_testsub6 depends on it
+ HINT:  Drop subscription regress_testsub6 first.
++-- ok, USAGE privilege on server not checked for OWNER TO, but warn
++-- about user mapping
++ALTER SUBSCRIPTION regress_testsub6 OWNER TO regress_subscription_user2;
++WARNING:  user mapping not found for user "regress_subscription_user2", server "test_server"
++ALTER SUBSCRIPTION regress_testsub6 OWNER TO regress_subscription_user3;
+ REVOKE USAGE ON FOREIGN SERVER test_server FROM regress_subscription_user3;
+ SET SESSION AUTHORIZATION regress_subscription_user3;
+ -- ok, lacks USAGE on test_server, but replacing connection anyway
+diff --git a/src/test/regress/sql/subscription.sql b/src/test/regress/sql/subscription.sql
+index ce85444a47957204f785aaeac894f767f7870979..cfeebaf93029f68bb4fe21bea7113d4088fa7bf5 100644
+--- a/src/test/regress/sql/subscription.sql
++++ b/src/test/regress/sql/subscription.sql
+@@ -136,6 +136,10 @@ RESET SESSION AUTHORIZATION;
+ -- fail, subscription depends on the server and cannot be dropped by CASCADE
+ DROP SERVER test_server CASCADE;
+ 
++-- ok, USAGE privilege on server not checked for OWNER TO, but warn
++-- about user mapping
++ALTER SUBSCRIPTION regress_testsub6 OWNER TO regress_subscription_user2;
++ALTER SUBSCRIPTION regress_testsub6 OWNER TO regress_subscription_user3;
+ REVOKE USAGE ON FOREIGN SERVER test_server FROM regress_subscription_user3;
+ SET SESSION AUTHORIZATION regress_subscription_user3;
+ 

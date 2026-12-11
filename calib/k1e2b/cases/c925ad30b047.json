@@ -1,0 +1,781 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-c925ad30b047",
+ "source": {
+  "kind": "git",
+  "commit": "c925ad30b047ec1388247539e86729d584c34b8d",
+  "date": "2025-12-09T16:56:26+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix const-simplification for index expressions and predicate",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Tests for predicate handling\n--\n\n--\n-- Test that restrictions that are always true are ignored, and that are always\n-- false are replaced with constant-FALSE\n--\n-- Currently we only check for NullTest quals and OR clauses that include\n-- NullTest quals.  We may extend it in the future.\n--\nCREATE TABLE pred_tab (a int NOT NULL, b int, c int NOT NULL);\n",
+   "\n--\n-- Test restriction clauses\n--\n\n-- Ensure the IS_NOT_NULL qual is ignored when the column is non-nullable\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NOT NULL;\n",
+   "\n-- Ensure the IS_NOT_NULL qual is not ignored on a nullable column\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NOT NULL;\n",
+   "\n-- Ensure the IS_NULL qual is reduced to constant-FALSE for non-nullable\n-- columns\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NULL;\n",
+   "\n-- Ensure the IS_NULL qual is not reduced to constant-FALSE on nullable\n-- columns\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NULL;\n",
+   "\n--\n-- Tests for OR clauses in restriction clauses\n--\n\n-- Ensure the OR clause is ignored when an OR branch is always true\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NOT NULL OR t.b = 1;\n",
+   "\n-- Ensure the OR clause is not ignored for NullTests that can't be proven\n-- always true\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NOT NULL OR t.a = 1;\n",
+   "\n-- Ensure the OR clause is reduced to constant-FALSE when all branches are\n-- provably false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NULL OR t.c IS NULL;\n",
+   "\n-- Ensure the OR clause is not reduced to constant-FALSE when not all branches\n-- are provably false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NULL OR t.c IS NULL;\n",
+   "\n--\n-- Test join clauses\n--\n\n-- Ensure the IS_NOT_NULL qual is ignored, since a) it's on a NOT NULL column,\n-- and b) its Var is not nullable by any outer joins\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a IS NOT NULL;\n",
+   "\n-- Ensure the IS_NOT_NULL qual is not ignored when columns are made nullable\n-- by an outer join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    FULL JOIN pred_tab t2 ON t1.a = t2.a\n    LEFT JOIN pred_tab t3 ON t2.a IS NOT NULL;\n",
+   "\n-- Ensure the IS_NULL qual is reduced to constant-FALSE, since a) it's on a NOT\n-- NULL column, and b) its Var is not nullable by any outer joins\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a IS NULL;\n",
+   "\n-- Ensure the IS_NULL qual is not reduced to constant-FALSE when the column is\n-- nullable by an outer join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a = 1\n    LEFT JOIN pred_tab t3 ON t2.a IS NULL;\n",
+   "\n--\n-- Tests for OR clauses in join clauses\n--\n\n-- Ensure the OR clause is ignored when an OR branch is provably always true\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a IS NOT NULL OR t2.b = 1;\n",
+   "\n-- Ensure the NullTest is not ignored when the column is nullable by an outer\n-- join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    FULL JOIN pred_tab t2 ON t1.a = t2.a\n    LEFT JOIN pred_tab t3 ON t2.a IS NOT NULL OR t2.b = 1;\n",
+   "\n-- Ensure the OR clause is reduced to constant-FALSE when all OR branches are\n-- provably false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON (t1.a IS NULL OR t1.c IS NULL);\n",
+   "\n-- Ensure the OR clause is not reduced to constant-FALSE when a column is\n-- made nullable from an outer join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a = 1\n    LEFT JOIN pred_tab t3 ON t2.a IS NULL OR t2.c IS NULL;\n",
+   "\n--\n-- Tests for NullTest reduction in EXISTS sublink\n--\n\n-- Ensure the IS_NOT_NULL qual is ignored\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON EXISTS\n        (SELECT 1 FROM pred_tab t3, pred_tab t4, pred_tab t5, pred_tab t6\n         WHERE t1.a = t3.a AND t6.a IS NOT NULL);\n",
+   "\n-- Ensure the IS_NULL qual is reduced to constant-FALSE\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON EXISTS\n        (SELECT 1 FROM pred_tab t3, pred_tab t4, pred_tab t5, pred_tab t6\n         WHERE t1.a = t3.a AND t6.a IS NULL);\n",
+   "\nDROP TABLE pred_tab;\n",
+   "\n-- Validate we handle IS NULL and IS NOT NULL quals correctly with inheritance\n-- parents.\nCREATE TABLE pred_parent (a int);\n",
+   "CREATE TABLE pred_child () INHERITS (pred_parent);\n",
+   "ALTER TABLE ONLY pred_parent ALTER a SET NOT NULL;\n",
+   "\n-- Ensure that the scan on pred_child contains the IS NOT NULL qual.\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NOT NULL;\n",
+   "\n-- Ensure we only scan pred_child and not pred_parent\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NULL;\n",
+   "\nALTER TABLE pred_parent ALTER a DROP NOT NULL;\n",
+   "ALTER TABLE pred_child ALTER a SET NOT NULL;\n",
+   "\n-- Ensure the IS NOT NULL qual is removed from the pred_child scan.\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NOT NULL;\n",
+   "\n-- Ensure we only scan pred_parent and not pred_child\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NULL;\n",
+   "\nDROP TABLE pred_parent, pred_child;\n",
+   "\n-- Validate we do not reduce a clone clause to a constant true or false\nCREATE TABLE pred_tab (a int, b int);\n",
+   "CREATE TABLE pred_tab_notnull (a int, b int NOT NULL);\n",
+   "\nINSERT INTO pred_tab VALUES (1, 1);\n",
+   "INSERT INTO pred_tab VALUES (2, 2);\n",
+   "\nINSERT INTO pred_tab_notnull VALUES (2, 2);\n",
+   "INSERT INTO pred_tab_notnull VALUES (3, 3);\n",
+   "\nANALYZE pred_tab;\n",
+   "ANALYZE pred_tab_notnull;\n",
+   "\n-- Ensure the IS_NOT_NULL qual is not reduced to constant true and removed\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NOT NULL;\n",
+   "\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NOT NULL;\n",
+   "\n-- Ensure the IS_NULL qual is not reduced to constant false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NULL AND t3.a IS NOT NULL;\n",
+   "\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NULL AND t3.a IS NOT NULL;\n",
+   "\nDROP TABLE pred_tab;\n",
+   "DROP TABLE pred_tab_notnull;\n",
+   "\n-- Validate that NullTest quals in constraint expressions are reduced correctly\nCREATE TABLE pred_tab1 (a int NOT NULL, b int,\n\tCONSTRAINT check_tab1 CHECK (a IS NULL OR b > 2));\n",
+   "CREATE TABLE pred_tab2 (a int, b int,\n\tCONSTRAINT check_a CHECK (a IS NOT NULL));\n",
+   "\nSET constraint_exclusion TO ON;\n",
+   "\n-- Ensure that we get a dummy plan\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab1, pred_tab2 WHERE pred_tab2.a IS NULL;\n",
+   "\n-- Ensure that we get a dummy plan\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab2, pred_tab1 WHERE pred_tab1.a IS NULL OR pred_tab1.b < 2;\n",
+   "\nRESET constraint_exclusion;\n",
+   "DROP TABLE pred_tab1;\n",
+   "DROP TABLE pred_tab2;\n",
+   "\n-- Validate that NullTest quals in index expressions and predicate are reduced correctly\nCREATE TABLE pred_tab (a int, b int NOT NULL, c int NOT NULL);\n",
+   "INSERT INTO pred_tab SELECT i, i, i FROM generate_series(1, 1000) i;\n",
+   "CREATE INDEX pred_tab_exprs_idx ON pred_tab ((a < 5 AND b IS NOT NULL AND c IS NOT NULL));\n",
+   "CREATE INDEX pred_tab_pred_idx ON pred_tab (a) WHERE b IS NOT NULL AND c IS NOT NULL;\n",
+   "ANALYZE pred_tab;\n",
+   "\n-- Ensure that index pred_tab_exprs_idx is used\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab WHERE (a < 5 AND b IS NOT NULL AND c IS NOT NULL) IS TRUE;\n",
+   "SELECT * FROM pred_tab WHERE (a < 5 AND b IS NOT NULL AND c IS NOT NULL) IS TRUE;\n",
+   "\n-- Ensure that index pred_tab_pred_idx is used\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab WHERE a < 3 AND b IS NOT NULL AND c IS NOT NULL;\n",
+   "SELECT * FROM pred_tab WHERE a < 3 AND b IS NOT NULL AND c IS NOT NULL;\n",
+   "\nDROP TABLE pred_tab;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "predicate"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Tests for predicate handling\n--\n--\n-- Test that restrictions that are always true are ignored, and that are always\n-- false are replaced with constant-FALSE\n--\n-- Currently we only check for NullTest quals and OR clauses that include\n-- NullTest quals.  We may extend it in the future.\n--\nCREATE TABLE pred_tab (a int NOT NULL, b int, c int NOT NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "--\n-- Test restriction clauses\n--\n-- Ensure the IS_NOT_NULL qual is ignored when the column is non-nullable\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NOT NULL;\n       QUERY PLAN       \n------------------------\n Seq Scan on pred_tab t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- Ensure the IS_NOT_NULL qual is not ignored on a nullable column\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NOT NULL;\n        QUERY PLAN         \n---------------------------\n Seq Scan on pred_tab t\n   Filter: (b IS NOT NULL)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- Ensure the IS_NULL qual is reduced to constant-FALSE for non-nullable\n-- columns\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NULL;\n        QUERY PLAN        \n--------------------------\n Result\n   Replaces: Scan on t\n   One-Time Filter: false\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- Ensure the IS_NULL qual is not reduced to constant-FALSE on nullable\n-- columns\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NULL;\n       QUERY PLAN       \n------------------------\n Seq Scan on pred_tab t\n   Filter: (b IS NULL)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "--\n-- Tests for OR clauses in restriction clauses\n--\n-- Ensure the OR clause is ignored when an OR branch is always true\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NOT NULL OR t.b = 1;\n       QUERY PLAN       \n------------------------\n Seq Scan on pred_tab t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- Ensure the OR clause is not ignored for NullTests that can't be proven\n-- always true\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NOT NULL OR t.a = 1;\n               QUERY PLAN               \n----------------------------------------\n Seq Scan on pred_tab t\n   Filter: ((b IS NOT NULL) OR (a = 1))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- Ensure the OR clause is reduced to constant-FALSE when all branches are\n-- provably false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NULL OR t.c IS NULL;\n        QUERY PLAN        \n--------------------------\n Result\n   Replaces: Scan on t\n   One-Time Filter: false\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- Ensure the OR clause is not reduced to constant-FALSE when not all branches\n-- are provably false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NULL OR t.c IS NULL;\n       QUERY PLAN       \n------------------------\n Seq Scan on pred_tab t\n   Filter: (b IS NULL)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "--\n-- Test join clauses\n--\n-- Ensure the IS_NOT_NULL qual is ignored, since a) it's on a NOT NULL column,\n-- and b) its Var is not nullable by any outer joins\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a IS NOT NULL;\n             QUERY PLAN              \n-------------------------------------\n Nested Loop Left Join\n   ->  Seq Scan on pred_tab t1\n   ->  Materialize\n         ->  Seq Scan on pred_tab t2\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- Ensure the IS_NOT_NULL qual is not ignored when columns are made nullable\n-- by an outer join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    FULL JOIN pred_tab t2 ON t1.a = t2.a\n    LEFT JOIN pred_tab t3 ON t2.a IS NOT NULL;\n                QUERY PLAN                 \n-------------------------------------------\n Nested Loop Left Join\n   Join Filter: (t2.a IS NOT NULL)\n   ->  Merge Full Join\n         Merge Cond: (t1.a = t2.a)\n         ->  Sort\n               Sort Key: t1.a\n               ->  Seq Scan on pred_tab t1\n         ->  Sort\n               Sort Key: t2.a\n               ->  Seq Scan on pred_tab t2\n   ->  Materialize\n         ->  Seq Scan on pred_tab t3\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- Ensure the IS_NULL qual is reduced to constant-FALSE, since a) it's on a NOT\n-- NULL column, and b) its Var is not nullable by any outer joins\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a IS NULL;\n           QUERY PLAN           \n--------------------------------\n Nested Loop Left Join\n   Join Filter: false\n   ->  Seq Scan on pred_tab t1\n   ->  Result\n         Replaces: Scan on t2\n         One-Time Filter: false\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- Ensure the IS_NULL qual is not reduced to constant-FALSE when the column is\n-- nullable by an outer join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a = 1\n    LEFT JOIN pred_tab t3 ON t2.a IS NULL;\n                QUERY PLAN                 \n-------------------------------------------\n Nested Loop Left Join\n   Join Filter: (t2.a IS NULL)\n   ->  Nested Loop Left Join\n         Join Filter: (t1.a = 1)\n         ->  Seq Scan on pred_tab t1\n         ->  Materialize\n               ->  Seq Scan on pred_tab t2\n   ->  Materialize\n         ->  Seq Scan on pred_tab t3\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "--\n-- Tests for OR clauses in join clauses\n--\n-- Ensure the OR clause is ignored when an OR branch is provably always true\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a IS NOT NULL OR t2.b = 1;\n             QUERY PLAN              \n-------------------------------------\n Nested Loop Left Join\n   ->  Seq Scan on pred_tab t1\n   ->  Materialize\n         ->  Seq Scan on pred_tab t2\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- Ensure the NullTest is not ignored when the column is nullable by an outer\n-- join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    FULL JOIN pred_tab t2 ON t1.a = t2.a\n    LEFT JOIN pred_tab t3 ON t2.a IS NOT NULL OR t2.b = 1;\n                    QUERY PLAN                     \n---------------------------------------------------\n Nested Loop Left Join\n   Join Filter: ((t2.a IS NOT NULL) OR (t2.b = 1))\n   ->  Merge Full Join\n         Merge Cond: (t1.a = t2.a)\n         ->  Sort\n               Sort Key: t1.a\n               ->  Seq Scan on pred_tab t1\n         ->  Sort\n               Sort Key: t2.a\n               ->  Seq Scan on pred_tab t2\n   ->  Materialize\n         ->  Seq Scan on pred_tab t3\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- Ensure the OR clause is reduced to constant-FALSE when all OR branches are\n-- provably false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON (t1.a IS NULL OR t1.c IS NULL);\n           QUERY PLAN           \n--------------------------------\n Nested Loop Left Join\n   Join Filter: false\n   ->  Seq Scan on pred_tab t1\n   ->  Result\n         Replaces: Scan on t2\n         One-Time Filter: false\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- Ensure the OR clause is not reduced to constant-FALSE when a column is\n-- made nullable from an outer join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a = 1\n    LEFT JOIN pred_tab t3 ON t2.a IS NULL OR t2.c IS NULL;\n                    QUERY PLAN                     \n---------------------------------------------------\n Nested Loop Left Join\n   Join Filter: ((t2.a IS NULL) OR (t2.c IS NULL))\n   ->  Nested Loop Left Join\n         Join Filter: (t1.a = 1)\n         ->  Seq Scan on pred_tab t1\n         ->  Materialize\n               ->  Seq Scan on pred_tab t2\n   ->  Materialize\n         ->  Seq Scan on pred_tab t3\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "--\n-- Tests for NullTest reduction in EXISTS sublink\n--\n-- Ensure the IS_NOT_NULL qual is ignored\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON EXISTS\n        (SELECT 1 FROM pred_tab t3, pred_tab t4, pred_tab t5, pred_tab t6\n         WHERE t1.a = t3.a AND t6.a IS NOT NULL);\n                       QUERY PLAN                        \n---------------------------------------------------------\n Nested Loop Left Join\n   Join Filter: EXISTS(SubPlan exists_1)\n   ->  Seq Scan on pred_tab t1\n   ->  Materialize\n         ->  Seq Scan on pred_tab t2\n   SubPlan exists_1\n     ->  Nested Loop\n           ->  Nested Loop\n                 ->  Nested Loop\n                       ->  Seq Scan on pred_tab t4\n                       ->  Materialize\n                             ->  Seq Scan on pred_tab t3\n                                   Filter: (t1.a = a)\n                 ->  Materialize\n                       ->  Seq Scan on pred_tab t5\n           ->  Materialize\n                 ->  Seq Scan on pred_tab t6\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- Ensure the IS_NULL qual is reduced to constant-FALSE\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON EXISTS\n        (SELECT 1 FROM pred_tab t3, pred_tab t4, pred_tab t5, pred_tab t6\n         WHERE t1.a = t3.a AND t6.a IS NULL);\n                 QUERY PLAN                 \n--------------------------------------------\n Nested Loop Left Join\n   Join Filter: (InitPlan exists_1).col1\n   InitPlan exists_1\n     ->  Result\n           Replaces: Join on t3, t4, t5, t6\n           One-Time Filter: false\n   ->  Seq Scan on pred_tab t1\n   ->  Materialize\n         ->  Seq Scan on pred_tab t2\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "DROP TABLE pred_tab;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- Validate we handle IS NULL and IS NOT NULL quals correctly with inheritance\n-- parents.\nCREATE TABLE pred_parent (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "CREATE TABLE pred_child () INHERITS (pred_parent);\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "ALTER TABLE ONLY pred_parent ALTER a SET NOT NULL;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- Ensure that the scan on pred_child contains the IS NOT NULL qual.\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NOT NULL;\n                 QUERY PLAN                  \n---------------------------------------------\n Append\n   ->  Seq Scan on pred_parent pred_parent_1\n   ->  Seq Scan on pred_child pred_parent_2\n         Filter: (a IS NOT NULL)\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- Ensure we only scan pred_child and not pred_parent\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NULL;\n             QUERY PLAN             \n------------------------------------\n Seq Scan on pred_child pred_parent\n   Filter: (a IS NULL)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "ALTER TABLE pred_parent ALTER a DROP NOT NULL;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "ALTER TABLE pred_child ALTER a SET NOT NULL;\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- Ensure the IS NOT NULL qual is removed from the pred_child scan.\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NOT NULL;\n                 QUERY PLAN                  \n---------------------------------------------\n Append\n   ->  Seq Scan on pred_parent pred_parent_1\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on pred_child pred_parent_2\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "-- Ensure we only scan pred_parent and not pred_child\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NULL;\n       QUERY PLAN        \n-------------------------\n Seq Scan on pred_parent\n   Filter: (a IS NULL)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "DROP TABLE pred_parent, pred_child;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- Validate we do not reduce a clone clause to a constant true or false\nCREATE TABLE pred_tab (a int, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "CREATE TABLE pred_tab_notnull (a int, b int NOT NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "INSERT INTO pred_tab VALUES (1, 1);\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO pred_tab VALUES (2, 2);\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "INSERT INTO pred_tab_notnull VALUES (2, 2);\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "INSERT INTO pred_tab_notnull VALUES (3, 3);\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "ANALYZE pred_tab;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "ANALYZE pred_tab_notnull;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- Ensure the IS_NOT_NULL qual is not reduced to constant true and removed\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NOT NULL;\n                          QUERY PLAN                           \n---------------------------------------------------------------\n Nested Loop Left Join\n   ->  Seq Scan on pred_tab t1\n   ->  Materialize\n         ->  Nested Loop Left Join\n               Join Filter: (t3.b IS NOT NULL)\n               ->  Nested Loop Left Join\n                     Join Filter: (t2.a = t3.a)\n                     ->  Seq Scan on pred_tab t2\n                     ->  Materialize\n                           ->  Seq Scan on pred_tab_notnull t3\n               ->  Materialize\n                     ->  Seq Scan on pred_tab t4\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NOT NULL;\n a | b | a | b | a | b | a | b \n---+---+---+---+---+---+---+---\n 1 | 1 | 1 | 1 |   |   |   |  \n 1 | 1 | 2 | 2 | 2 | 2 | 1 | 1\n 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2\n 2 | 2 | 1 | 1 |   |   |   |  \n 2 | 2 | 2 | 2 | 2 | 2 | 1 | 1\n 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "-- Ensure the IS_NULL qual is not reduced to constant false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NULL AND t3.a IS NOT NULL;\n                             QUERY PLAN                             \n--------------------------------------------------------------------\n Nested Loop Left Join\n   ->  Seq Scan on pred_tab t1\n   ->  Materialize\n         ->  Nested Loop Left Join\n               Join Filter: ((t3.b IS NULL) AND (t3.a IS NOT NULL))\n               ->  Nested Loop Left Join\n                     Join Filter: (t2.a = t3.a)\n                     ->  Seq Scan on pred_tab t2\n                     ->  Materialize\n                           ->  Seq Scan on pred_tab_notnull t3\n               ->  Materialize\n                     ->  Seq Scan on pred_tab t4\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "SELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NULL AND t3.a IS NOT NULL;\n a | b | a | b | a | b | a | b \n---+---+---+---+---+---+---+---\n 1 | 1 | 1 | 1 |   |   |   |  \n 1 | 1 | 2 | 2 | 2 | 2 |   |  \n 2 | 2 | 1 | 1 |   |   |   |  \n 2 | 2 | 2 | 2 | 2 | 2 |   |  \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "DROP TABLE pred_tab;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "DROP TABLE pred_tab_notnull;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- Validate that NullTest quals in constraint expressions are reduced correctly\nCREATE TABLE pred_tab1 (a int NOT NULL, b int,\n\tCONSTRAINT check_tab1 CHECK (a IS NULL OR b > 2));\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "CREATE TABLE pred_tab2 (a int, b int,\n\tCONSTRAINT check_a CHECK (a IS NOT NULL));\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "SET constraint_exclusion TO ON;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "-- Ensure that we get a dummy plan\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab1, pred_tab2 WHERE pred_tab2.a IS NULL;\n                QUERY PLAN                \n------------------------------------------\n Result\n   Replaces: Join on pred_tab1, pred_tab2\n   One-Time Filter: false\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "-- Ensure that we get a dummy plan\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab2, pred_tab1 WHERE pred_tab1.a IS NULL OR pred_tab1.b < 2;\n                QUERY PLAN                \n------------------------------------------\n Result\n   Replaces: Join on pred_tab2, pred_tab1\n   One-Time Filter: false\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "RESET constraint_exclusion;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "DROP TABLE pred_tab1;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "DROP TABLE pred_tab2;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- Validate that NullTest quals in index expressions and predicate are reduced correctly\nCREATE TABLE pred_tab (a int, b int NOT NULL, c int NOT NULL);\n",
+    "judged": true
+   },
+   {
+    "step": 53,
+    "expected": "INSERT INTO pred_tab SELECT i, i, i FROM generate_series(1, 1000) i;\n",
+    "judged": true
+   },
+   {
+    "step": 54,
+    "expected": "CREATE INDEX pred_tab_exprs_idx ON pred_tab ((a < 5 AND b IS NOT NULL AND c IS NOT NULL));\n",
+    "judged": true
+   },
+   {
+    "step": 55,
+    "expected": "CREATE INDEX pred_tab_pred_idx ON pred_tab (a) WHERE b IS NOT NULL AND c IS NOT NULL;\n",
+    "judged": true
+   },
+   {
+    "step": 56,
+    "expected": "ANALYZE pred_tab;\n",
+    "judged": true
+   },
+   {
+    "step": 57,
+    "expected": "-- Ensure that index pred_tab_exprs_idx is used\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab WHERE (a < 5 AND b IS NOT NULL AND c IS NOT NULL) IS TRUE;\n                   QUERY PLAN                    \n-------------------------------------------------\n Index Scan using pred_tab_exprs_idx on pred_tab\n   Index Cond: ((a < 5) = true)\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 58,
+    "expected": "SELECT * FROM pred_tab WHERE (a < 5 AND b IS NOT NULL AND c IS NOT NULL) IS TRUE;\n a | b | c \n---+---+---\n 1 | 1 | 1\n 2 | 2 | 2\n 3 | 3 | 3\n 4 | 4 | 4\n(4 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 59,
+    "expected": "-- Ensure that index pred_tab_pred_idx is used\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab WHERE a < 3 AND b IS NOT NULL AND c IS NOT NULL;\n                   QUERY PLAN                   \n------------------------------------------------\n Index Scan using pred_tab_pred_idx on pred_tab\n   Index Cond: (a < 3)\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 60,
+    "expected": "SELECT * FROM pred_tab WHERE a < 3 AND b IS NOT NULL AND c IS NOT NULL;\n a | b | c \n---+---+---\n 1 | 1 | 1\n 2 | 2 | 2\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 61,
+    "expected": "DROP TABLE pred_tab;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "c925ad30b047ec1388247539e86729d584c34b8d",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Tests for predicate handling\n--\n\n--\n-- Test that restrictions that are always true are ignored, and that are always\n-- false are replaced with constant-FALSE\n--\n-- Currently we only check for NullTest quals and OR clauses that include\n-- NullTest quals.  We may extend it in the future.\n--\nCREATE TABLE pred_tab (a int NOT NULL, b int, c int NOT NULL);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n--\n-- Test restriction clauses\n--\n\n-- Ensure the IS_NOT_NULL qual is ignored when the column is non-nullable\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NOT NULL;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- Ensure the IS_NOT_NULL qual is not ignored on a nullable column\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NOT NULL;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- Ensure the IS_NULL qual is reduced to constant-FALSE for non-nullable\n-- columns\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NULL;\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- Ensure the IS_NULL qual is not reduced to constant-FALSE on nullable\n-- columns\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NULL;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n--\n-- Tests for OR clauses in restriction clauses\n--\n\n-- Ensure the OR clause is ignored when an OR branch is always true\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NOT NULL OR t.b = 1;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- Ensure the OR clause is not ignored for NullTests that can't be proven\n-- always true\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NOT NULL OR t.a = 1;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- Ensure the OR clause is reduced to constant-FALSE when all branches are\n-- provably false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.a IS NULL OR t.c IS NULL;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- Ensure the OR clause is not reduced to constant-FALSE when not all branches\n-- are provably false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t WHERE t.b IS NULL OR t.c IS NULL;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n--\n-- Test join clauses\n--\n\n-- Ensure the IS_NOT_NULL qual is ignored, since a) it's on a NOT NULL column,\n-- and b) its Var is not nullable by any outer joins\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a IS NOT NULL;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- Ensure the IS_NOT_NULL qual is not ignored when columns are made nullable\n-- by an outer join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    FULL JOIN pred_tab t2 ON t1.a = t2.a\n    LEFT JOIN pred_tab t3 ON t2.a IS NOT NULL;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- Ensure the IS_NULL qual is reduced to constant-FALSE, since a) it's on a NOT\n-- NULL column, and b) its Var is not nullable by any outer joins\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a IS NULL;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- Ensure the IS_NULL qual is not reduced to constant-FALSE when the column is\n-- nullable by an outer join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a = 1\n    LEFT JOIN pred_tab t3 ON t2.a IS NULL;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n--\n-- Tests for OR clauses in join clauses\n--\n\n-- Ensure the OR clause is ignored when an OR branch is provably always true\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a IS NOT NULL OR t2.b = 1;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- Ensure the NullTest is not ignored when the column is nullable by an outer\n-- join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    FULL JOIN pred_tab t2 ON t1.a = t2.a\n    LEFT JOIN pred_tab t3 ON t2.a IS NOT NULL OR t2.b = 1;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- Ensure the OR clause is reduced to constant-FALSE when all OR branches are\n-- provably false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON (t1.a IS NULL OR t1.c IS NULL);\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\n-- Ensure the OR clause is not reduced to constant-FALSE when a column is\n-- made nullable from an outer join\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON t1.a = 1\n    LEFT JOIN pred_tab t3 ON t2.a IS NULL OR t2.c IS NULL;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n--\n-- Tests for NullTest reduction in EXISTS sublink\n--\n\n-- Ensure the IS_NOT_NULL qual is ignored\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON EXISTS\n        (SELECT 1 FROM pred_tab t3, pred_tab t4, pred_tab t5, pred_tab t6\n         WHERE t1.a = t3.a AND t6.a IS NOT NULL);\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- Ensure the IS_NULL qual is reduced to constant-FALSE\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON EXISTS\n        (SELECT 1 FROM pred_tab t3, pred_tab t4, pred_tab t5, pred_tab t6\n         WHERE t1.a = t3.a AND t6.a IS NULL);\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\nDROP TABLE pred_tab;\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\n-- Validate we handle IS NULL and IS NOT NULL quals correctly with inheritance\n-- parents.\nCREATE TABLE pred_parent (a int);\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "CREATE TABLE pred_child () INHERITS (pred_parent);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "ALTER TABLE ONLY pred_parent ALTER a SET NOT NULL;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- Ensure that the scan on pred_child contains the IS NOT NULL qual.\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NOT NULL;\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n-- Ensure we only scan pred_child and not pred_parent\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NULL;\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nALTER TABLE pred_parent ALTER a DROP NOT NULL;\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "ALTER TABLE pred_child ALTER a SET NOT NULL;\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- Ensure the IS NOT NULL qual is removed from the pred_child scan.\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NOT NULL;\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\n-- Ensure we only scan pred_parent and not pred_child\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_parent WHERE a IS NULL;\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nDROP TABLE pred_parent, pred_child;\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- Validate we do not reduce a clone clause to a constant true or false\nCREATE TABLE pred_tab (a int, b int);\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "CREATE TABLE pred_tab_notnull (a int, b int NOT NULL);\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nINSERT INTO pred_tab VALUES (1, 1);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "INSERT INTO pred_tab VALUES (2, 2);\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nINSERT INTO pred_tab_notnull VALUES (2, 2);\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "INSERT INTO pred_tab_notnull VALUES (3, 3);\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nANALYZE pred_tab;\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "ANALYZE pred_tab_notnull;\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- Ensure the IS_NOT_NULL qual is not reduced to constant true and removed\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NOT NULL;\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NOT NULL;\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n-- Ensure the IS_NULL qual is not reduced to constant false\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NULL AND t3.a IS NOT NULL;\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nSELECT * FROM pred_tab t1\n    LEFT JOIN pred_tab t2 ON TRUE\n    LEFT JOIN pred_tab_notnull t3 ON t2.a = t3.a\n    LEFT JOIN pred_tab t4 ON t3.b IS NULL AND t3.a IS NOT NULL;\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nDROP TABLE pred_tab;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "DROP TABLE pred_tab_notnull;\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- Validate that NullTest quals in constraint expressions are reduced correctly\nCREATE TABLE pred_tab1 (a int NOT NULL, b int,\n\tCONSTRAINT check_tab1 CHECK (a IS NULL OR b > 2));\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "CREATE TABLE pred_tab2 (a int, b int,\n\tCONSTRAINT check_a CHECK (a IS NOT NULL));\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nSET constraint_exclusion TO ON;\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\n-- Ensure that we get a dummy plan\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab1, pred_tab2 WHERE pred_tab2.a IS NULL;\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\n-- Ensure that we get a dummy plan\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab2, pred_tab1 WHERE pred_tab1.a IS NULL OR pred_tab1.b < 2;\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nRESET constraint_exclusion;\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "DROP TABLE pred_tab1;\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "DROP TABLE pred_tab2;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- Validate that NullTest quals in index expressions and predicate are reduced correctly\nCREATE TABLE pred_tab (a int, b int NOT NULL, c int NOT NULL);\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "INSERT INTO pred_tab SELECT i, i, i FROM generate_series(1, 1000) i;\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "CREATE INDEX pred_tab_exprs_idx ON pred_tab ((a < 5 AND b IS NOT NULL AND c IS NOT NULL));\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "CREATE INDEX pred_tab_pred_idx ON pred_tab (a) WHERE b IS NOT NULL AND c IS NOT NULL;\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "ANALYZE pred_tab;\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\n-- Ensure that index pred_tab_exprs_idx is used\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab WHERE (a < 5 AND b IS NOT NULL AND c IS NOT NULL) IS TRUE;\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT * FROM pred_tab WHERE (a < 5 AND b IS NOT NULL AND c IS NOT NULL) IS TRUE;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- Ensure that index pred_tab_pred_idx is used\nEXPLAIN (COSTS OFF)\nSELECT * FROM pred_tab WHERE a < 3 AND b IS NOT NULL AND c IS NOT NULL;\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SELECT * FROM pred_tab WHERE a < 3 AND b IS NOT NULL AND c IS NOT NULL;\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nDROP TABLE pred_tab;\n",
+   "offset": 241
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/predicate.out\", \"first_judged_line\": 224, \"judged_steps\": [52, 53, 54, 55, 56, 57, 58, 59, 60, 61], \"other_test_files\": [\"src/test/regress/sql/join.sql\"], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 242], \"test_file\": \"src/test/regress/sql/predicate.sql\", \"unechoed_steps\": []}"
+}

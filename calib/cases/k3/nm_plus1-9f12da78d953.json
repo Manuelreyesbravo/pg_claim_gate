@@ -1,0 +1,1841 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k3-nm_plus1-9f12da78d953",
+ "source": {
+  "kind": "mutant",
+  "commit": "9f12da78d9538016efccbf17e6f816f1c286b7f5",
+  "date": "2025-02-10T12:58:13-08:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "K3 near_miss/nm_plus1 mutant of k1-9f12da78d953",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\nCREATE FUNCTION ttdummy ()\n    RETURNS trigger\n    AS :'regresslib'\n    LANGUAGE C;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "CREATE SCHEMA stats_import;\n",
+   "\nCREATE TYPE stats_import.complex_type AS (\n    a integer,\n    b real,\n    c text,\n    d date,\n    e jsonb);\n",
+   "\nCREATE TABLE stats_import.test(\n    id INTEGER PRIMARY KEY,\n    name text,\n    comp stats_import.complex_type,\n    arange int4range,\n    tags text[]\n) WITH (autovacuum_enabled = false);\n",
+   "\n-- starting stats\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- error: regclass not found\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 0::Oid,\n        relpages => 17::integer,\n        reltuples => 400.0::real,\n        relallvisible => 4::integer);\n",
+   "\n-- relpages default\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => NULL::integer,\n        reltuples => 400.0::real,\n        relallvisible => 4::integer);\n",
+   "\n-- reltuples default\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => 17::integer,\n        reltuples => NULL::real,\n        relallvisible => 4::integer);\n",
+   "\n-- relallvisible default\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => 17::integer,\n        reltuples => 400.0::real,\n        relallvisible => NULL::integer);\n",
+   "\n-- named arguments\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => 17::integer,\n        reltuples => 400.0::real,\n        relallvisible => 4::integer);\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\nCREATE INDEX test_i ON stats_import.test(id);\n",
+   "\nBEGIN;\n",
+   "-- regular indexes have special case locking rules\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test_i'::regclass,\n        relpages => 18::integer);\n",
+   "\nSELECT mode FROM pg_locks\nWHERE relation = 'stats_import.test'::regclass AND\n      pid = pg_backend_pid() AND granted;\n",
+   "\nSELECT mode FROM pg_locks\nWHERE relation = 'stats_import.test_i'::regclass AND\n      pid = pg_backend_pid() AND granted;\n",
+   "\nCOMMIT;\n",
+   "\nSELECT\n    pg_catalog.pg_restore_relation_stats(\n        'relation', 'stats_import.test_i'::regclass,\n        'relpages', 19::integer );\n",
+   "\n-- positional arguments\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        'stats_import.test'::regclass,\n        18::integer,\n        401.0::real,\n        5::integer);\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- test MVCC behavior: changes do not persist after abort (in contrast\n-- to pg_restore_relation_stats(), which uses in-place updates).\nBEGIN;\n",
+   "SELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => NULL::integer,\n        reltuples => 4000.0::real,\n        relallvisible => 4::integer);\n",
+   "ABORT;\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\nBEGIN;\n",
+   "SELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.test'::regclass);\n",
+   "ABORT;\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- clear\nSELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.test'::regclass);\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- invalid relkinds for statistics\nCREATE SEQUENCE stats_import.testseq;\n",
+   "CREATE VIEW stats_import.testview AS SELECT * FROM stats_import.test;\n",
+   "SELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.testseq'::regclass);\n",
+   "SELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.testview'::regclass);\n",
+   "\n--  relpages may be -1 for partitioned tables\nCREATE TABLE stats_import.part_parent ( i integer ) PARTITION BY RANGE(i);\n",
+   "CREATE TABLE stats_import.part_child_1\n  PARTITION OF stats_import.part_parent\n  FOR VALUES FROM (0) TO (10)\n  WITH (autovacuum_enabled = false);\n",
+   "\nCREATE INDEX part_parent_i ON stats_import.part_parent(i);\n",
+   "\nANALYZE stats_import.part_parent;\n",
+   "\nSELECT relpages\nFROM pg_class\nWHERE oid = 'stats_import.part_parent'::regclass;\n",
+   "\n-- although partitioned tables have no storage, setting relpages to a\n-- positive value is still allowed\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent_i'::regclass,\n        relpages => 2::integer);\n",
+   "\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent'::regclass,\n        relpages => 2::integer);\n",
+   "\n--\n-- Partitioned indexes aren't analyzed but it is possible to set\n-- stats. The locking rules are different from normal indexes due to\n-- the rules for in-place updates: both the partitioned table and the\n-- partitioned index are locked in ShareUpdateExclusive mode.\n--\nBEGIN;\n",
+   "\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent_i'::regclass,\n        relpages => 2::integer);\n",
+   "\nSELECT mode FROM pg_locks\nWHERE relation = 'stats_import.part_parent'::regclass AND\n      pid = pg_backend_pid() AND granted;\n",
+   "\nSELECT mode FROM pg_locks\nWHERE relation = 'stats_import.part_parent_i'::regclass AND\n      pid = pg_backend_pid() AND granted;\n",
+   "\nCOMMIT;\n",
+   "\nSELECT\n    pg_catalog.pg_restore_relation_stats(\n        'relation', 'stats_import.part_parent_i'::regclass,\n        'relpages', 2::integer);\n",
+   "\n-- nothing stops us from setting it to -1\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent'::regclass,\n        relpages => -1::integer);\n",
+   "\n-- error: object doesn't exist\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => '0'::oid,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "\n-- error: object doesn't exist\nSELECT pg_catalog.pg_clear_attribute_stats(\n    relation => '0'::oid,\n    attname => 'id'::name,\n    inherited => false::boolean);\n",
+   "\n-- error: relation null\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => NULL::oid,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "\n-- error: attribute is system column\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'xmin'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "\n-- error: attname doesn't exist\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'nope'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "\n-- error: attribute is system column\nSELECT pg_catalog.pg_clear_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'ctid'::name,\n    inherited => false::boolean);\n",
+   "\n-- error: attname doesn't exist\nSELECT pg_catalog.pg_clear_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'nope'::name,\n    inherited => false::boolean);\n",
+   "\n-- error: attname null\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => NULL::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "\n-- error: inherited null\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => NULL::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "\n-- ok: no stakinds\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "\nSELECT stanullfrac, stawidth, stadistinct\nFROM pg_statistic\nWHERE starelid = 'stats_import.test'::regclass;\n",
+   "\n-- error: mcv / mcf null mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_freqs => '{0.1,0.2,0.3}'::real[]\n    );\n",
+   "\n-- error: mcv / mcf null mismatch part 2\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{1,2,3}'::text\n    );\n",
+   "\n-- error: mcv / mcf type mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{2023-09-30,2024-10-31,3}'::text,\n    most_common_freqs => '{0.2,0.1}'::real[]\n    );\n",
+   "\n-- error: mcv cast failure\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{2,four,3}'::text,\n    most_common_freqs => '{0.3,0.25,0.05}'::real[]\n    );\n",
+   "\n-- ok: mcv+mcf\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{2,1,3}'::text,\n    most_common_freqs => '{0.3,0.25,0.05}'::real[]\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- error: histogram elements null value\n-- this generates no warnings, but perhaps it should\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    histogram_bounds => '{1,NULL,3,4}'::text\n    );\n",
+   "\n-- ok: histogram_bounds\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    histogram_bounds => '{1,2,3,4}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- ok: correlation\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    correlation => 0.5::real);\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- error: scalars can't have mcelem\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elems => '{1,3}'::text,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3,0.0}'::real[]\n    );\n",
+   "\n-- error: mcelem / mcelem mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elems => '{one,two}'::text\n    );\n",
+   "\n-- error: mcelem / mcelem null mismatch part 2\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3}'::real[]\n    );\n",
+   "\n-- ok: mcelem\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elems => '{one,three}'::text,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3,0.0}'::real[]\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n",
+   "\n-- error: scalars can't have elem_count_histogram\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    elem_count_histogram => '{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "-- error: elem_count_histogram null element\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    elem_count_histogram => '{1,1,NULL,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "-- ok: elem_count_histogram\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    elem_count_histogram => '{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n",
+   "\n-- error: scalars can't have range stats\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_empty_frac => 0.5::real,\n    range_length_histogram => '{399,499,Infinity}'::text\n    );\n",
+   "-- error: range_empty_frac range_length_hist null mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_length_histogram => '{399,499,Infinity}'::text\n    );\n",
+   "-- error: range_empty_frac range_length_hist null mismatch part 2\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_empty_frac => 0.5::real\n    );\n",
+   "-- ok: range_empty_frac + range_length_hist\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_empty_frac => 0.5::real,\n    range_length_histogram => '{399,499,Infinity}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "\n-- error: scalars can't have range stats\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_bounds_histogram => '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "-- ok: range_bounds_histogram\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_bounds_histogram => '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "\n-- error: cannot set most_common_elems for range type\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{\"[2,3)\",\"[1,2)\",\"[3,4)\"}'::text,\n    most_common_freqs => '{0.3,0.25,0.05}'::real[],\n    histogram_bounds => '{\"[1,2)\",\"[2,3)\",\"[3,4)\",\"[4,5)\"}'::text,\n    correlation => 1.1::real,\n    most_common_elems => '{3,1}'::text,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3,0.0}'::real[],\n    range_empty_frac => -0.5::real,\n    range_length_histogram => '{399,499,Infinity}'::text,\n    range_bounds_histogram => '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "\n--\n-- Clear attribute stats to try again with restore functions\n-- (relation stats were already cleared).\n--\nSELECT\n  pg_catalog.pg_clear_attribute_stats(\n        'stats_import.test'::regclass,\n        s.attname,\n        s.inherited)\nFROM pg_catalog.pg_stats AS s\nWHERE s.schemaname = 'stats_import'\nAND s.tablename = 'test'\nORDER BY s.attname, s.inherited;\n",
+   "\n-- reject: argument name is NULL\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        NULL, '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\n",
+   "\n-- reject: argument name is an integer\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        17, '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\n",
+   "\n-- reject: odd number of variadic arguments cannot be pairs\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible');\n",
+   "\n-- reject: object doesn't exist\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\n",
+   "\n-- ok: set all stats\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- ok: just relpages\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', '15'::integer);\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- test non-MVCC behavior: new value should persist after abort\nBEGIN;\n",
+   "SELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', '16'::integer);\n",
+   "ABORT;\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- ok: just reltuples\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'reltuples', '500'::real);\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- ok: just relallvisible\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relallvisible', 5::integer);\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- warn and error: unrecognized argument name\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'nope', 4::integer);\n",
+   "\n-- warn: bad relpages type\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', 'nope'::text,\n        'reltuples', 400.0::real,\n        'relallvisible', 4::integer);\n",
+   "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "\n-- error: object does not exist\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', '0'::oid::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "\n-- error: relation null\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', NULL::oid,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "\n-- error: attname null\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', NULL::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "\n-- error: attname doesn't exist\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'nope'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "\n-- error: inherited null\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', NULL::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "\n-- ok: no stakinds\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.4::real,\n    'avg_width', 5::integer,\n    'n_distinct', 0.6::real);\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- warn: unrecognized argument name\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.2::real,\n    'avg_width', NULL::integer,\n    'nope', 0.5::real);\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- warn: mcv / mcf null mismatch part 1\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.6::real,\n    'avg_width', 7::integer,\n    'n_distinct', -0.7::real,\n    'most_common_freqs', '{0.1,0.2,0.3}'::real[]\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- warn: mcv / mcf null mismatch part 2\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.7::real,\n    'avg_width', 8::integer,\n    'n_distinct', -0.8::real,\n    'most_common_vals', '{1,2,3}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- warn: mcv / mcf type mismatch\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.8::real,\n    'avg_width', 9::integer,\n    'n_distinct', -0.9::real,\n    'most_common_vals', '{2,1,3}'::text,\n    'most_common_freqs', '{0.2,0.1}'::double precision[]\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- warn: mcv cast failure\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.9::real,\n    'avg_width', 10::integer,\n    'n_distinct', -0.4::real,\n    'most_common_vals', '{2,four,3}'::text,\n    'most_common_freqs', '{0.3,0.25,0.05}'::real[]\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- ok: mcv+mcf\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 1::integer,\n    'n_distinct', -0.1::real,\n    'most_common_vals', '{2,1,3}'::text,\n    'most_common_freqs', '{0.3,0.25,0.05}'::real[]\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- warn: NULL in histogram array\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.2::real,\n    'avg_width', 2::integer,\n    'n_distinct', -0.2::real,\n    'histogram_bounds', '{1,NULL,3,4}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- ok: histogram_bounds\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.3::real,\n    'avg_width', 3::integer,\n    'n_distinct', -0.3::real,\n    'histogram_bounds', '{1,2,3,4}'::text );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- warn: elem_count_histogram null element\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'tags'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.4::real,\n    'avg_width', 5::integer,\n    'n_distinct', -0.4::real,\n    'elem_count_histogram', '{1,1,NULL,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n",
+   "\n-- ok: elem_count_histogram\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'tags'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.5::real,\n    'avg_width', 6::integer,\n    'n_distinct', -0.55::real,\n    'elem_count_histogram', '{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n",
+   "\n-- range stats on a scalar type\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.6::real,\n    'avg_width', 7::integer,\n    'n_distinct', -0.15::real,\n    'range_empty_frac', 0.5::real,\n    'range_length_histogram', '{399,499,Infinity}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- warn: range_empty_frac range_length_hist null mismatch\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.7::real,\n    'avg_width', 8::integer,\n    'n_distinct', -0.25::real,\n    'range_length_histogram', '{399,499,Infinity}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "\n-- warn: range_empty_frac range_length_hist null mismatch part 2\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.8::real,\n    'avg_width', 9::integer,\n    'n_distinct', -0.35::real,\n    'range_empty_frac', 0.5::real\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "\n-- ok: range_empty_frac + range_length_hist\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.9::real,\n    'avg_width', 1::integer,\n    'n_distinct', -0.19::real,\n    'range_empty_frac', 0.5::real,\n    'range_length_histogram', '{399,499,Infinity}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "\n-- warn: range bounds histogram on scalar\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', -0.29::real,\n    'range_bounds_histogram', '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "\n-- ok: range_bounds_histogram\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.2::real,\n    'avg_width', 3::integer,\n    'n_distinct', -0.39::real,\n    'range_bounds_histogram', '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "\n-- warn: too many stat kinds\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.5::real,\n    'avg_width', 2::integer,\n    'n_distinct', -0.1::real,\n    'most_common_vals', '{\"[2,3)\",\"[1,3)\",\"[3,9)\"}'::text,\n    'most_common_freqs', '{0.3,0.25,0.05}'::real[],\n    'histogram_bounds', '{\"[1,2)\",\"[2,3)\",\"[3,4)\",\"[4,)\"}'::text,\n    'correlation', 1.1::real,\n    'most_common_elems', '{3,1}'::text,\n    'most_common_elem_freqs', '{0.3,0.2,0.2,0.3,0.0}'::real[],\n    'range_empty_frac', -0.5::real,\n    'range_length_histogram', '{399,499,Infinity}'::text,\n    'range_bounds_histogram', '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text);\n",
+   "\n--\n-- Test the ability to exactly copy data from one table to an identical table,\n-- correctly reconstructing the stakind order as well as the staopN and\n-- stacollN values. Because oids are not stable across databases, we can only\n-- test this when the source and destination are on the same database\n-- instance. For that reason, we borrow and adapt a query found in fe_utils\n-- and used by pg_dump/pg_upgrade.\n--\nINSERT INTO stats_import.test\nSELECT 1, 'one', (1, 1.1, 'ONE', '2001-01-01', '{ \"xkey\": \"xval\" }')::stats_import.complex_type, int4range(1,4), array['red','green']\nUNION ALL\nSELECT 2, 'two', (2, 2.2, 'TWO', '2002-02-02', '[true, 4, \"six\"]')::stats_import.complex_type,  int4range(1,4), array['blue','yellow']\nUNION ALL\nSELECT 3, 'tre', (3, 3.3, 'TRE', '2003-03-03', NULL)::stats_import.complex_type, int4range(-1,1), array['\"orange\"', 'purple', 'cyan']\nUNION ALL\nSELECT 4, 'four', NULL, int4range(0,100), NULL;\n",
+   "\nCREATE INDEX is_odd ON stats_import.test(((comp).a % 2 = 1));\n",
+   "\n-- restoring stats on index\nSELECT * FROM pg_catalog.pg_restore_relation_stats(\n    'relation', 'stats_import.is_odd'::regclass,\n    'version', '180000'::integer,\n    'relpages', '11'::integer,\n    'reltuples', '10000'::real,\n    'relallvisible', '0'::integer\n);\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "CREATE SCHEMA stats_import;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE TYPE stats_import.complex_type AS (\n    a integer,\n    b real,\n    c text,\n    d date,\n    e jsonb);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE stats_import.test(\n    id INTEGER PRIMARY KEY,\n    name text,\n    comp stats_import.complex_type,\n    arange int4range,\n    tags text[]\n) WITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- starting stats\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n        0 |        -1 |             0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- error: regclass not found\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 0::Oid,\n        relpages => 17::integer,\n        reltuples => 400.0::real,\n        relallvisible => 4::integer);\nERROR:  could not open relation with OID 0\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- relpages default\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => NULL::integer,\n        reltuples => 400.0::real,\n        relallvisible => 4::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- reltuples default\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => 17::integer,\n        reltuples => NULL::real,\n        relallvisible => 4::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- relallvisible default\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => 17::integer,\n        reltuples => 400.0::real,\n        relallvisible => NULL::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- named arguments\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => 17::integer,\n        reltuples => 400.0::real,\n        relallvisible => 4::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       17 |       400 |             4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE INDEX test_i ON stats_import.test(id);\n",
+    "judged": true
+   },
+   {
+    "step": 11,
+    "expected": "BEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 12,
+    "expected": "-- regular indexes have special case locking rules\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test_i'::regclass,\n        relpages => 18::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 13,
+    "expected": "SELECT mode FROM pg_locks\nWHERE relation = 'stats_import.test'::regclass AND\n      pid = pg_backend_pid() AND granted;\n           mode           \n--------------------------\n ShareUpdateExclusiveLock\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 14,
+    "expected": "SELECT mode FROM pg_locks\nWHERE relation = 'stats_import.test_i'::regclass AND\n      pid = pg_backend_pid() AND granted;\n      mode       \n-----------------\n AccessShareLock\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 15,
+    "expected": "COMMIT;\n",
+    "judged": true
+   },
+   {
+    "step": 16,
+    "expected": "SELECT\n    pg_catalog.pg_restore_relation_stats(\n        'relation', 'stats_import.test_i'::regclass,\n        'relpages', 19::integer );\n pg_restore_relation_stats \n---------------------------\n t\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 17,
+    "expected": "-- positional arguments\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        'stats_import.test'::regclass,\n        18::integer,\n        401.0::real,\n        5::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       18 |       401 |             5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- test MVCC behavior: changes do not persist after abort (in contrast\n-- to pg_restore_relation_stats(), which uses in-place updates).\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => NULL::integer,\n        reltuples => 4000.0::real,\n        relallvisible => 4::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "ABORT;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       18 |       401 |             5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.test'::regclass);\n pg_clear_relation_stats \n-------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "ABORT;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       18 |       401 |             5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- clear\nSELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.test'::regclass);\n pg_clear_relation_stats \n-------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n        0 |        -1 |             0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- invalid relkinds for statistics\nCREATE SEQUENCE stats_import.testseq;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "CREATE VIEW stats_import.testview AS SELECT * FROM stats_import.test;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.testseq'::regclass);\nERROR:  cannot modify statistics for relation \"testseq\"\nDETAIL:  This operation is not supported for sequences.\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.testview'::regclass);\nERROR:  cannot modify statistics for relation \"testview\"\nDETAIL:  This operation is not supported for views.\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "--  relpages may be -1 for partitioned tables\nCREATE TABLE stats_import.part_parent ( i integer ) PARTITION BY RANGE(i);\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "CREATE TABLE stats_import.part_child_1\n  PARTITION OF stats_import.part_parent\n  FOR VALUES FROM (0) TO (10)\n  WITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "CREATE INDEX part_parent_i ON stats_import.part_parent(i);\n",
+    "judged": true
+   },
+   {
+    "step": 36,
+    "expected": "ANALYZE stats_import.part_parent;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT relpages\nFROM pg_class\nWHERE oid = 'stats_import.part_parent'::regclass;\n relpages \n----------\n       -1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- although partitioned tables have no storage, setting relpages to a\n-- positive value is still allowed\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent_i'::regclass,\n        relpages => 2::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 39,
+    "expected": "SELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent'::regclass,\n        relpages => 2::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "--\n-- Partitioned indexes aren't analyzed but it is possible to set\n-- stats. The locking rules are different from normal indexes due to\n-- the rules for in-place updates: both the partitioned table and the\n-- partitioned index are locked in ShareUpdateExclusive mode.\n--\nBEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 41,
+    "expected": "SELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent_i'::regclass,\n        relpages => 2::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 42,
+    "expected": "SELECT mode FROM pg_locks\nWHERE relation = 'stats_import.part_parent'::regclass AND\n      pid = pg_backend_pid() AND granted;\n           mode           \n--------------------------\n ShareUpdateExclusiveLock\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 43,
+    "expected": "SELECT mode FROM pg_locks\nWHERE relation = 'stats_import.part_parent_i'::regclass AND\n      pid = pg_backend_pid() AND granted;\n           mode           \n--------------------------\n ShareUpdateExclusiveLock\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 44,
+    "expected": "COMMIT;\n",
+    "judged": true
+   },
+   {
+    "step": 45,
+    "expected": "SELECT\n    pg_catalog.pg_restore_relation_stats(\n        'relation', 'stats_import.part_parent_i'::regclass,\n        'relpages', 2::integer);\n pg_restore_relation_stats \n---------------------------\n t\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 46,
+    "expected": "-- nothing stops us from setting it to -1\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent'::regclass,\n        relpages => -1::integer);\n pg_set_relation_stats \n-----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "-- error: object doesn't exist\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => '0'::oid,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\nERROR:  could not open relation with OID 0\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "-- error: object doesn't exist\nSELECT pg_catalog.pg_clear_attribute_stats(\n    relation => '0'::oid,\n    attname => 'id'::name,\n    inherited => false::boolean);\nERROR:  could not open relation with OID 0\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- error: relation null\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => NULL::oid,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\nERROR:  \"relation\" cannot be NULL\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- error: attribute is system column\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'xmin'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\nERROR:  cannot modify statistics on system column \"xmin\"\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "-- error: attname doesn't exist\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'nope'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\nERROR:  column \"nope\" of relation \"test\" does not exist\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- error: attribute is system column\nSELECT pg_catalog.pg_clear_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'ctid'::name,\n    inherited => false::boolean);\nERROR:  cannot clear statistics on system column \"ctid\"\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "-- error: attname doesn't exist\nSELECT pg_catalog.pg_clear_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'nope'::name,\n    inherited => false::boolean);\nERROR:  column \"nope\" of relation \"test\" does not exist\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- error: attname null\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => NULL::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\nERROR:  \"attname\" cannot be NULL\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- error: inherited null\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => NULL::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\nERROR:  \"inherited\" cannot be NULL\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- ok: no stakinds\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n pg_set_attribute_stats \n------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "SELECT stanullfrac, stawidth, stadistinct\nFROM pg_statistic\nWHERE starelid = 'stats_import.test'::regclass;\n stanullfrac | stawidth | stadistinct \n-------------+----------+-------------\n         0.1 |        2 |         0.3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "-- error: mcv / mcf null mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_freqs => '{0.1,0.2,0.3}'::real[]\n    );\nERROR:  \"most_common_vals\" must be specified when \"most_common_freqs\" is specified\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "-- error: mcv / mcf null mismatch part 2\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{1,2,3}'::text\n    );\nERROR:  \"most_common_freqs\" must be specified when \"most_common_vals\" is specified\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- error: mcv / mcf type mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{2023-09-30,2024-10-31,3}'::text,\n    most_common_freqs => '{0.2,0.1}'::real[]\n    );\nERROR:  invalid input syntax for type integer: \"2023-09-30\"\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- error: mcv cast failure\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{2,four,3}'::text,\n    most_common_freqs => '{0.3,0.25,0.05}'::real[]\n    );\nERROR:  invalid input syntax for type integer: \"four\"\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "-- ok: mcv+mcf\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{2,1,3}'::text,\n    most_common_freqs => '{0.3,0.25,0.05}'::real[]\n    );\n pg_set_attribute_stats \n------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.5 |         2 |       -0.1 | {2,1,3}          | {0.3,0.25,0.05}   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "-- error: histogram elements null value\n-- this generates no warnings, but perhaps it should\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    histogram_bounds => '{1,NULL,3,4}'::text\n    );\nERROR:  \"histogram_bounds\" array cannot contain NULL values\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- ok: histogram_bounds\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    histogram_bounds => '{1,2,3,4}'::text\n    );\n pg_set_attribute_stats \n------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.5 |         2 |       -0.1 | {2,1,3}          | {0.3,0.25,0.05}   | {1,2,3,4}        |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "-- ok: correlation\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    correlation => 0.5::real);\n pg_set_attribute_stats \n------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.5 |         2 |       -0.1 | {2,1,3}          | {0.3,0.25,0.05}   | {1,2,3,4}        |         0.5 |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "-- error: scalars can't have mcelem\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elems => '{1,3}'::text,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3,0.0}'::real[]\n    );\nERROR:  unable to determine element type of attribute \"id\"\nDETAIL:  Cannot set STATISTIC_KIND_MCELEM or STATISTIC_KIND_DECHIST.\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "-- error: mcelem / mcelem mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elems => '{one,two}'::text\n    );\nERROR:  \"most_common_elem_freqs\" must be specified when \"most_common_elems\" is specified\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "-- error: mcelem / mcelem null mismatch part 2\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3}'::real[]\n    );\nERROR:  \"most_common_elems\" must be specified when \"most_common_elem_freqs\" is specified\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "-- ok: mcelem\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elems => '{one,three}'::text,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3,0.0}'::real[]\n    );\n pg_set_attribute_stats \n------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | tags    | f         |       0.5 |         2 |       -0.1 |                  |                   |                  |             | {one,three}       | {0.3,0.2,0.2,0.3,0}    |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "-- error: scalars can't have elem_count_histogram\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    elem_count_histogram => '{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\nERROR:  unable to determine element type of attribute \"id\"\nDETAIL:  Cannot set STATISTIC_KIND_MCELEM or STATISTIC_KIND_DECHIST.\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "-- error: elem_count_histogram null element\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    elem_count_histogram => '{1,1,NULL,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\nERROR:  \"elem_count_histogram\" array cannot contain NULL values\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "-- ok: elem_count_histogram\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    elem_count_histogram => '{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n pg_set_attribute_stats \n------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs |                                                                                            elem_count_histogram                                                                                             | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------+------------------+------------------------\n stats_import | test      | tags    | f         |       0.5 |         2 |       -0.1 |                  |                   |                  |             | {one,three}       | {0.3,0.2,0.2,0.3,0}    | {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1} |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "-- error: scalars can't have range stats\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_empty_frac => 0.5::real,\n    range_length_histogram => '{399,499,Infinity}'::text\n    );\nERROR:  attribute \"id\" is not a range type\nDETAIL:  Cannot set STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM or STATISTIC_KIND_BOUNDS_HISTOGRAM.\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "-- error: range_empty_frac range_length_hist null mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_length_histogram => '{399,499,Infinity}'::text\n    );\nERROR:  \"range_empty_frac\" must be specified when \"range_length_histogram\" is specified\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "-- error: range_empty_frac range_length_hist null mismatch part 2\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_empty_frac => 0.5::real\n    );\nERROR:  \"range_length_histogram\" must be specified when \"range_empty_frac\" is specified\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "-- ok: range_empty_frac + range_length_hist\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_empty_frac => 0.5::real,\n    range_length_histogram => '{399,499,Infinity}'::text\n    );\n pg_set_attribute_stats \n------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | arange  | f         |       0.5 |         2 |       -0.1 |                  |                   |                  |             |                   |                        |                      | {399,499,Infinity}     |              0.5 | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "-- error: scalars can't have range stats\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_bounds_histogram => '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\nERROR:  attribute \"id\" is not a range type\nDETAIL:  Cannot set STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM or STATISTIC_KIND_BOUNDS_HISTOGRAM.\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "-- ok: range_bounds_histogram\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_bounds_histogram => '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n pg_set_attribute_stats \n------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac |        range_bounds_histogram        \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+--------------------------------------\n stats_import | test      | arange  | f         |       0.5 |         2 |       -0.1 |                  |                   |                  |             |                   |                        |                      | {399,499,Infinity}     |              0.5 | {\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "-- error: cannot set most_common_elems for range type\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{\"[2,3)\",\"[1,2)\",\"[3,4)\"}'::text,\n    most_common_freqs => '{0.3,0.25,0.05}'::real[],\n    histogram_bounds => '{\"[1,2)\",\"[2,3)\",\"[3,4)\",\"[4,5)\"}'::text,\n    correlation => 1.1::real,\n    most_common_elems => '{3,1}'::text,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3,0.0}'::real[],\n    range_empty_frac => -0.5::real,\n    range_length_histogram => '{399,499,Infinity}'::text,\n    range_bounds_histogram => '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\nERROR:  unable to determine element type of attribute \"arange\"\nDETAIL:  Cannot set STATISTIC_KIND_MCELEM or STATISTIC_KIND_DECHIST.\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "--\n-- Clear attribute stats to try again with restore functions\n-- (relation stats were already cleared).\n--\nSELECT\n  pg_catalog.pg_clear_attribute_stats(\n        'stats_import.test'::regclass,\n        s.attname,\n        s.inherited)\nFROM pg_catalog.pg_stats AS s\nWHERE s.schemaname = 'stats_import'\nAND s.tablename = 'test'\nORDER BY s.attname, s.inherited;\n pg_clear_attribute_stats \n--------------------------\n \n \n \n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "-- reject: argument name is NULL\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        NULL, '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\nERROR:  name at variadic position 5 is NULL\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "-- reject: argument name is an integer\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        17, '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\nERROR:  name at variadic position 5 has type \"integer\", expected type \"text\"\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "-- reject: odd number of variadic arguments cannot be pairs\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible');\nERROR:  variadic arguments must be name/value pairs\nHINT:  Provide an even number of variadic arguments that can be divided into pairs.\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "-- reject: object doesn't exist\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\nERROR:  could not open relation with OID 0\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "-- ok: set all stats\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\n pg_restore_relation_stats \n---------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       17 |       400 |             4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "-- ok: just relpages\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', '15'::integer);\n pg_restore_relation_stats \n---------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       15 |       400 |             4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "-- test non-MVCC behavior: new value should persist after abort\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "SELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', '16'::integer);\n pg_restore_relation_stats \n---------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "ABORT;\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       16 |       400 |             4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "-- ok: just reltuples\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'reltuples', '500'::real);\n pg_restore_relation_stats \n---------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       16 |       500 |             4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "-- ok: just relallvisible\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relallvisible', 5::integer);\n pg_restore_relation_stats \n---------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       16 |       500 |             5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "-- warn and error: unrecognized argument name\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'nope', 4::integer);\nWARNING:  unrecognized argument name: \"nope\"\nERROR:  could not open relation with OID 0\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "-- warn: bad relpages type\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', 'nope'::text,\n        'reltuples', 400.0::real,\n        'relallvisible', 4::integer);\nWARNING:  argument \"relpages\" has type \"text\", expected type \"integer\"\n pg_restore_relation_stats \n---------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "SELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n relpages | reltuples | relallvisible \n----------+-----------+---------------\n       16 |       400 |             4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "-- error: object does not exist\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', '0'::oid::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\nERROR:  could not open relation with OID 0\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "-- error: relation null\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', NULL::oid,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\nERROR:  \"relation\" cannot be NULL\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "-- error: attname null\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', NULL::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\nERROR:  \"attname\" cannot be NULL\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "-- error: attname doesn't exist\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'nope'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\nERROR:  column \"nope\" of relation \"test\" does not exist\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "-- error: inherited null\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', NULL::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\nERROR:  \"inherited\" cannot be NULL\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "-- ok: no stakinds\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.4::real,\n    'avg_width', 5::integer,\n    'n_distinct', 0.6::real);\n pg_restore_attribute_stats \n----------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.4 |         5 |        0.6 |                  |                   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "-- warn: unrecognized argument name\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.2::real,\n    'avg_width', NULL::integer,\n    'nope', 0.5::real);\nWARNING:  unrecognized argument name: \"nope\"\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.2 |         5 |        0.6 |                  |                   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "-- warn: mcv / mcf null mismatch part 1\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.6::real,\n    'avg_width', 7::integer,\n    'n_distinct', -0.7::real,\n    'most_common_freqs', '{0.1,0.2,0.3}'::real[]\n    );\nWARNING:  \"most_common_vals\" must be specified when \"most_common_freqs\" is specified\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.6 |         7 |       -0.7 |                  |                   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "-- warn: mcv / mcf null mismatch part 2\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.7::real,\n    'avg_width', 8::integer,\n    'n_distinct', -0.8::real,\n    'most_common_vals', '{1,2,3}'::text\n    );\nWARNING:  \"most_common_freqs\" must be specified when \"most_common_vals\" is specified\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.7 |         8 |       -0.8 |                  |                   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "-- warn: mcv / mcf type mismatch\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.8::real,\n    'avg_width', 9::integer,\n    'n_distinct', -0.9::real,\n    'most_common_vals', '{2,1,3}'::text,\n    'most_common_freqs', '{0.2,0.1}'::double precision[]\n    );\nWARNING:  argument \"most_common_freqs\" has type \"double precision[]\", expected type \"real[]\"\nWARNING:  \"most_common_freqs\" must be specified when \"most_common_vals\" is specified\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.8 |         9 |       -0.9 |                  |                   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "-- warn: mcv cast failure\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.9::real,\n    'avg_width', 10::integer,\n    'n_distinct', -0.4::real,\n    'most_common_vals', '{2,four,3}'::text,\n    'most_common_freqs', '{0.3,0.25,0.05}'::real[]\n    );\nWARNING:  invalid input syntax for type integer: \"four\"\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.9 |        10 |       -0.4 |                  |                   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "-- ok: mcv+mcf\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 1::integer,\n    'n_distinct', -0.1::real,\n    'most_common_vals', '{2,1,3}'::text,\n    'most_common_freqs', '{0.3,0.25,0.05}'::real[]\n    );\n pg_restore_attribute_stats \n----------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.1 |         1 |       -0.1 | {2,1,3}          | {0.3,0.25,0.05}   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "-- warn: NULL in histogram array\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.2::real,\n    'avg_width', 2::integer,\n    'n_distinct', -0.2::real,\n    'histogram_bounds', '{1,NULL,3,4}'::text\n    );\nWARNING:  \"histogram_bounds\" array cannot contain NULL values\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.2 |         2 |       -0.2 | {2,1,3}          | {0.3,0.25,0.05}   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "-- ok: histogram_bounds\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.3::real,\n    'avg_width', 3::integer,\n    'n_distinct', -0.3::real,\n    'histogram_bounds', '{1,2,3,4}'::text );\n pg_restore_attribute_stats \n----------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.3 |         3 |       -0.3 | {2,1,3}          | {0.3,0.25,0.05}   | {1,2,3,4}        |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "-- warn: elem_count_histogram null element\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'tags'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.4::real,\n    'avg_width', 5::integer,\n    'n_distinct', -0.4::real,\n    'elem_count_histogram', '{1,1,NULL,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\nWARNING:  \"elem_count_histogram\" array cannot contain NULL values\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | tags    | f         |       0.4 |         5 |       -0.4 |                  |                   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "-- ok: elem_count_histogram\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'tags'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.5::real,\n    'avg_width', 6::integer,\n    'n_distinct', -0.55::real,\n    'elem_count_histogram', '{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n pg_restore_attribute_stats \n----------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs |                                                                                            elem_count_histogram                                                                                             | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------+------------------+------------------------\n stats_import | test      | tags    | f         |       0.5 |         6 |      -0.55 |                  |                   |                  |             |                   |                        | {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1} |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "-- range stats on a scalar type\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.6::real,\n    'avg_width', 7::integer,\n    'n_distinct', -0.15::real,\n    'range_empty_frac', 0.5::real,\n    'range_length_histogram', '{399,499,Infinity}'::text\n    );\nWARNING:  attribute \"id\" is not a range type\nDETAIL:  Cannot set STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM or STATISTIC_KIND_BOUNDS_HISTOGRAM.\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.6 |         7 |      -0.15 | {2,1,3}          | {0.3,0.25,0.05}   | {1,2,3,4}        |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "-- warn: range_empty_frac range_length_hist null mismatch\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.7::real,\n    'avg_width', 8::integer,\n    'n_distinct', -0.25::real,\n    'range_length_histogram', '{399,499,Infinity}'::text\n    );\nWARNING:  \"range_empty_frac\" must be specified when \"range_length_histogram\" is specified\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | arange  | f         |       0.7 |         8 |      -0.25 |                  |                   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "-- warn: range_empty_frac range_length_hist null mismatch part 2\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.8::real,\n    'avg_width', 9::integer,\n    'n_distinct', -0.35::real,\n    'range_empty_frac', 0.5::real\n    );\nWARNING:  \"range_length_histogram\" must be specified when \"range_empty_frac\" is specified\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | arange  | f         |       0.8 |         9 |      -0.35 |                  |                   |                  |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "-- ok: range_empty_frac + range_length_hist\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.9::real,\n    'avg_width', 1::integer,\n    'n_distinct', -0.19::real,\n    'range_empty_frac', 0.5::real,\n    'range_length_histogram', '{399,499,Infinity}'::text\n    );\n pg_restore_attribute_stats \n----------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | arange  | f         |       0.9 |         1 |      -0.19 |                  |                   |                  |             |                   |                        |                      | {399,499,Infinity}     |              0.5 | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "-- warn: range bounds histogram on scalar\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', -0.29::real,\n    'range_bounds_histogram', '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\nWARNING:  attribute \"id\" is not a range type\nDETAIL:  Cannot set STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM or STATISTIC_KIND_BOUNDS_HISTOGRAM.\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac | range_bounds_histogram \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+------------------------\n stats_import | test      | id      | f         |       0.1 |         2 |      -0.29 | {2,1,3}          | {0.3,0.25,0.05}   | {1,2,3,4}        |             |                   |                        |                      |                        |                  | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "-- ok: range_bounds_histogram\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.2::real,\n    'avg_width', 3::integer,\n    'n_distinct', -0.39::real,\n    'range_bounds_histogram', '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n pg_restore_attribute_stats \n----------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "SELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n  schemaname  | tablename | attname | inherited | null_frac | avg_width | n_distinct | most_common_vals | most_common_freqs | histogram_bounds | correlation | most_common_elems | most_common_elem_freqs | elem_count_histogram | range_length_histogram | range_empty_frac |        range_bounds_histogram        \n--------------+-----------+---------+-----------+-----------+-----------+------------+------------------+-------------------+------------------+-------------+-------------------+------------------------+----------------------+------------------------+------------------+--------------------------------------\n stats_import | test      | arange  | f         |       0.2 |         3 |      -0.39 |                  |                   |                  |             |                   |                        |                      | {399,499,Infinity}     |              0.5 | {\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "-- warn: too many stat kinds\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.5::real,\n    'avg_width', 2::integer,\n    'n_distinct', -0.1::real,\n    'most_common_vals', '{\"[2,3)\",\"[1,3)\",\"[3,9)\"}'::text,\n    'most_common_freqs', '{0.3,0.25,0.05}'::real[],\n    'histogram_bounds', '{\"[1,2)\",\"[2,3)\",\"[3,4)\",\"[4,)\"}'::text,\n    'correlation', 1.1::real,\n    'most_common_elems', '{3,1}'::text,\n    'most_common_elem_freqs', '{0.3,0.2,0.2,0.3,0.0}'::real[],\n    'range_empty_frac', -0.5::real,\n    'range_length_histogram', '{399,499,Infinity}'::text,\n    'range_bounds_histogram', '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text);\nWARNING:  unable to determine element type of attribute \"arange\"\nDETAIL:  Cannot set STATISTIC_KIND_MCELEM or STATISTIC_KIND_DECHIST.\n pg_restore_attribute_stats \n----------------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "--\n-- Test the ability to exactly copy data from one table to an identical table,\n-- correctly reconstructing the stakind order as well as the staopN and\n-- stacollN values. Because oids are not stable across databases, we can only\n-- test this when the source and destination are on the same database\n-- instance. For that reason, we borrow and adapt a query found in fe_utils\n-- and used by pg_dump/pg_upgrade.\n--\nINSERT INTO stats_import.test\nSELECT 1, 'one', (1, 1.1, 'ONE', '2001-01-01', '{ \"xkey\": \"xval\" }')::stats_import.complex_type, int4range(1,4), array['red','green']\nUNION ALL\nSELECT 2, 'two', (2, 2.2, 'TWO', '2002-02-02', '[true, 4, \"six\"]')::stats_import.complex_type,  int4range(1,4), array['blue','yellow']\nUNION ALL\nSELECT 3, 'tre', (3, 3.3, 'TRE', '2003-03-03', NULL)::stats_import.complex_type, int4range(-1,1), array['\"orange\"', 'purple', 'cyan']\nUNION ALL\nSELECT 4, 'four', NULL, int4range(0,100), NULL;\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "CREATE INDEX is_odd ON stats_import.test(((comp).a % 2 = 1));\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "-- restoring stats on index\nSELECT * FROM pg_catalog.pg_restore_relation_stats(\n    'relation', 'stats_import.is_odd'::regclass,\n    'version', '180000'::integer,\n    'relpages', '11'::integer,\n    'reltuples', '10000'::real,\n    'relallvisible', '0'::integer\n);\n pg_restore_relation_stats \n---------------------------\n t\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "5bf12323b6b8b05790aab6876555568898f4fc81",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "CREATE SCHEMA stats_import;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE TYPE stats_import.complex_type AS (\n    a integer,\n    b real,\n    c text,\n    d date,\n    e jsonb);\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE TABLE stats_import.test(\n    id INTEGER PRIMARY KEY,\n    name text,\n    comp stats_import.complex_type,\n    arange int4range,\n    tags text[]\n) WITH (autovacuum_enabled = false);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- starting stats\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- error: regclass not found\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 0::Oid,\n        relpages => 17::integer,\n        reltuples => 400.0::real,\n        relallvisible => 4::integer);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- relpages default\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => NULL::integer,\n        reltuples => 400.0::real,\n        relallvisible => 4::integer);\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- reltuples default\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => 17::integer,\n        reltuples => NULL::real,\n        relallvisible => 4::integer);\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- relallvisible default\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => 17::integer,\n        reltuples => 400.0::real,\n        relallvisible => NULL::integer);\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- named arguments\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => 17::integer,\n        reltuples => 400.0::real,\n        relallvisible => 4::integer);\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nCREATE INDEX test_i ON stats_import.test(id);\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nBEGIN;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "-- regular indexes have special case locking rules\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test_i'::regclass,\n        relpages => 18::integer);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nSELECT mode FROM pg_locks\nWHERE relation = 'stats_import.test'::regclass AND\n      pid = pg_backend_pid() AND granted;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nSELECT mode FROM pg_locks\nWHERE relation = 'stats_import.test_i'::regclass AND\n      pid = pg_backend_pid() AND granted;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nCOMMIT;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nSELECT\n    pg_catalog.pg_restore_relation_stats(\n        'relation', 'stats_import.test_i'::regclass,\n        'relpages', 19::integer );\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- positional arguments\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        'stats_import.test'::regclass,\n        18::integer,\n        401.0::real,\n        5::integer);\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- test MVCC behavior: changes do not persist after abort (in contrast\n-- to pg_restore_relation_stats(), which uses in-place updates).\nBEGIN;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.test'::regclass,\n        relpages => NULL::integer,\n        reltuples => 4000.0::real,\n        relallvisible => 4::integer);\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "ABORT;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nBEGIN;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.test'::regclass);\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "ABORT;\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- clear\nSELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.test'::regclass);\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- invalid relkinds for statistics\nCREATE SEQUENCE stats_import.testseq;\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "CREATE VIEW stats_import.testview AS SELECT * FROM stats_import.test;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.testseq'::regclass);\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT\n    pg_catalog.pg_clear_relation_stats(\n        'stats_import.testview'::regclass);\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n--  relpages may be -1 for partitioned tables\nCREATE TABLE stats_import.part_parent ( i integer ) PARTITION BY RANGE(i);\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "CREATE TABLE stats_import.part_child_1\n  PARTITION OF stats_import.part_parent\n  FOR VALUES FROM (0) TO (10)\n  WITH (autovacuum_enabled = false);\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nCREATE INDEX part_parent_i ON stats_import.part_parent(i);\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nANALYZE stats_import.part_parent;\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nSELECT relpages\nFROM pg_class\nWHERE oid = 'stats_import.part_parent'::regclass;\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- although partitioned tables have no storage, setting relpages to a\n-- positive value is still allowed\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent_i'::regclass,\n        relpages => 2::integer);\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent'::regclass,\n        relpages => 2::integer);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n--\n-- Partitioned indexes aren't analyzed but it is possible to set\n-- stats. The locking rules are different from normal indexes due to\n-- the rules for in-place updates: both the partitioned table and the\n-- partitioned index are locked in ShareUpdateExclusive mode.\n--\nBEGIN;\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent_i'::regclass,\n        relpages => 2::integer);\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nSELECT mode FROM pg_locks\nWHERE relation = 'stats_import.part_parent'::regclass AND\n      pid = pg_backend_pid() AND granted;\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nSELECT mode FROM pg_locks\nWHERE relation = 'stats_import.part_parent_i'::regclass AND\n      pid = pg_backend_pid() AND granted;\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nCOMMIT;\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\nSELECT\n    pg_catalog.pg_restore_relation_stats(\n        'relation', 'stats_import.part_parent_i'::regclass,\n        'relpages', 2::integer);\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- nothing stops us from setting it to -1\nSELECT\n    pg_catalog.pg_set_relation_stats(\n        relation => 'stats_import.part_parent'::regclass,\n        relpages => -1::integer);\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\n-- error: object doesn't exist\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => '0'::oid,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\n-- error: object doesn't exist\nSELECT pg_catalog.pg_clear_attribute_stats(\n    relation => '0'::oid,\n    attname => 'id'::name,\n    inherited => false::boolean);\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- error: relation null\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => NULL::oid,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- error: attribute is system column\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'xmin'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\n-- error: attname doesn't exist\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'nope'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- error: attribute is system column\nSELECT pg_catalog.pg_clear_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'ctid'::name,\n    inherited => false::boolean);\n",
+   "offset": 249
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\n-- error: attname doesn't exist\nSELECT pg_catalog.pg_clear_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'nope'::name,\n    inherited => false::boolean);\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- error: attname null\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => NULL::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- error: inherited null\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => NULL::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- ok: no stakinds\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.1::real,\n    avg_width => 2::integer,\n    n_distinct => 0.3::real);\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\nSELECT stanullfrac, stawidth, stadistinct\nFROM pg_statistic\nWHERE starelid = 'stats_import.test'::regclass;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\n-- error: mcv / mcf null mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_freqs => '{0.1,0.2,0.3}'::real[]\n    );\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- error: mcv / mcf null mismatch part 2\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{1,2,3}'::text\n    );\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- error: mcv / mcf type mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{2023-09-30,2024-10-31,3}'::text,\n    most_common_freqs => '{0.2,0.1}'::real[]\n    );\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- error: mcv cast failure\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{2,four,3}'::text,\n    most_common_freqs => '{0.3,0.25,0.05}'::real[]\n    );\n",
+   "offset": 326
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\n-- ok: mcv+mcf\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{2,1,3}'::text,\n    most_common_freqs => '{0.3,0.25,0.05}'::real[]\n    );\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\n-- error: histogram elements null value\n-- this generates no warnings, but perhaps it should\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    histogram_bounds => '{1,NULL,3,4}'::text\n    );\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- ok: histogram_bounds\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    histogram_bounds => '{1,2,3,4}'::text\n    );\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 380
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\n-- ok: correlation\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    correlation => 0.5::real);\n",
+   "offset": 387
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 397
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\n-- error: scalars can't have mcelem\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elems => '{1,3}'::text,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3,0.0}'::real[]\n    );\n",
+   "offset": 404
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n-- error: mcelem / mcelem mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elems => '{one,two}'::text\n    );\n",
+   "offset": 416
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- error: mcelem / mcelem null mismatch part 2\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3}'::real[]\n    );\n",
+   "offset": 427
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\n-- ok: mcelem\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_elems => '{one,three}'::text,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3,0.0}'::real[]\n    );\n",
+   "offset": 438
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n",
+   "offset": 450
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\n-- error: scalars can't have elem_count_histogram\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    elem_count_histogram => '{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "offset": 457
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "-- error: elem_count_histogram null element\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    elem_count_histogram => '{1,1,NULL,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "offset": 468
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "-- ok: elem_count_histogram\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'tags'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    elem_count_histogram => '{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "offset": 478
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n",
+   "offset": 488
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- error: scalars can't have range stats\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_empty_frac => 0.5::real,\n    range_length_histogram => '{399,499,Infinity}'::text\n    );\n",
+   "offset": 495
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "-- error: range_empty_frac range_length_hist null mismatch\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_length_histogram => '{399,499,Infinity}'::text\n    );\n",
+   "offset": 507
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "-- error: range_empty_frac range_length_hist null mismatch part 2\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_empty_frac => 0.5::real\n    );\n",
+   "offset": 517
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "-- ok: range_empty_frac + range_length_hist\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_empty_frac => 0.5::real,\n    range_length_histogram => '{399,499,Infinity}'::text\n    );\n",
+   "offset": 527
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "offset": 538
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\n-- error: scalars can't have range stats\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'id'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_bounds_histogram => '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "offset": 545
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "-- ok: range_bounds_histogram\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    range_bounds_histogram => '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "offset": 556
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "offset": 566
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\n-- error: cannot set most_common_elems for range type\nSELECT pg_catalog.pg_set_attribute_stats(\n    relation => 'stats_import.test'::regclass,\n    attname => 'arange'::name,\n    inherited => false::boolean,\n    null_frac => 0.5::real,\n    avg_width => 2::integer,\n    n_distinct => -0.1::real,\n    most_common_vals => '{\"[2,3)\",\"[1,2)\",\"[3,4)\"}'::text,\n    most_common_freqs => '{0.3,0.25,0.05}'::real[],\n    histogram_bounds => '{\"[1,2)\",\"[2,3)\",\"[3,4)\",\"[4,5)\"}'::text,\n    correlation => 1.1::real,\n    most_common_elems => '{3,1}'::text,\n    most_common_elem_freqs => '{0.3,0.2,0.2,0.3,0.0}'::real[],\n    range_empty_frac => -0.5::real,\n    range_length_histogram => '{399,499,Infinity}'::text,\n    range_bounds_histogram => '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "offset": 573
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\n--\n-- Clear attribute stats to try again with restore functions\n-- (relation stats were already cleared).\n--\nSELECT\n  pg_catalog.pg_clear_attribute_stats(\n        'stats_import.test'::regclass,\n        s.attname,\n        s.inherited)\nFROM pg_catalog.pg_stats AS s\nWHERE s.schemaname = 'stats_import'\nAND s.tablename = 'test'\nORDER BY s.attname, s.inherited;\n",
+   "offset": 592
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\n-- reject: argument name is NULL\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        NULL, '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\n",
+   "offset": 606
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\n-- reject: argument name is an integer\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        17, '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\n",
+   "offset": 614
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\n-- reject: odd number of variadic arguments cannot be pairs\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible');\n",
+   "offset": 622
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\n-- reject: object doesn't exist\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\n",
+   "offset": 630
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\n-- ok: set all stats\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'relallvisible', 4::integer);\n",
+   "offset": 638
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 646
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\n-- ok: just relpages\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', '15'::integer);\n",
+   "offset": 650
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 656
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\n-- test non-MVCC behavior: new value should persist after abort\nBEGIN;\n",
+   "offset": 660
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "SELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', '16'::integer);\n",
+   "offset": 663
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "ABORT;\n",
+   "offset": 667
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 668
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\n-- ok: just reltuples\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'reltuples', '500'::real);\n",
+   "offset": 672
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 678
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\n-- ok: just relallvisible\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relallvisible', 5::integer);\n",
+   "offset": 682
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 688
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\n-- warn and error: unrecognized argument name\nSELECT pg_restore_relation_stats(\n        'relation', '0'::oid::regclass,\n        'version', 150000::integer,\n        'relpages', '17'::integer,\n        'reltuples', 400::real,\n        'nope', 4::integer);\n",
+   "offset": 692
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "\n-- warn: bad relpages type\nSELECT pg_restore_relation_stats(\n        'relation', 'stats_import.test'::regclass,\n        'version', 150000::integer,\n        'relpages', 'nope'::text,\n        'reltuples', 400.0::real,\n        'relallvisible', 4::integer);\n",
+   "offset": 700
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "\nSELECT relpages, reltuples, relallvisible\nFROM pg_class\nWHERE oid = 'stats_import.test'::regclass;\n",
+   "offset": 708
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "\n-- error: object does not exist\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', '0'::oid::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "offset": 712
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "\n-- error: relation null\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', NULL::oid,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "offset": 722
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\n-- error: attname null\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', NULL::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "offset": 732
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "\n-- error: attname doesn't exist\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'nope'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "offset": 742
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\n-- error: inherited null\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', NULL::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', 0.3::real);\n",
+   "offset": 752
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "\n-- ok: no stakinds\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.4::real,\n    'avg_width', 5::integer,\n    'n_distinct', 0.6::real);\n",
+   "offset": 762
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 772
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "\n-- warn: unrecognized argument name\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.2::real,\n    'avg_width', NULL::integer,\n    'nope', 0.5::real);\n",
+   "offset": 779
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 789
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\n-- warn: mcv / mcf null mismatch part 1\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.6::real,\n    'avg_width', 7::integer,\n    'n_distinct', -0.7::real,\n    'most_common_freqs', '{0.1,0.2,0.3}'::real[]\n    );\n",
+   "offset": 796
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 808
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\n-- warn: mcv / mcf null mismatch part 2\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.7::real,\n    'avg_width', 8::integer,\n    'n_distinct', -0.8::real,\n    'most_common_vals', '{1,2,3}'::text\n    );\n",
+   "offset": 815
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 827
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\n-- warn: mcv / mcf type mismatch\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.8::real,\n    'avg_width', 9::integer,\n    'n_distinct', -0.9::real,\n    'most_common_vals', '{2,1,3}'::text,\n    'most_common_freqs', '{0.2,0.1}'::double precision[]\n    );\n",
+   "offset": 834
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 847
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "\n-- warn: mcv cast failure\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.9::real,\n    'avg_width', 10::integer,\n    'n_distinct', -0.4::real,\n    'most_common_vals', '{2,four,3}'::text,\n    'most_common_freqs', '{0.3,0.25,0.05}'::real[]\n    );\n",
+   "offset": 854
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 867
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\n-- ok: mcv+mcf\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 1::integer,\n    'n_distinct', -0.1::real,\n    'most_common_vals', '{2,1,3}'::text,\n    'most_common_freqs', '{0.3,0.25,0.05}'::real[]\n    );\n",
+   "offset": 874
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 887
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\n-- warn: NULL in histogram array\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.2::real,\n    'avg_width', 2::integer,\n    'n_distinct', -0.2::real,\n    'histogram_bounds', '{1,NULL,3,4}'::text\n    );\n",
+   "offset": 894
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 906
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\n-- ok: histogram_bounds\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.3::real,\n    'avg_width', 3::integer,\n    'n_distinct', -0.3::real,\n    'histogram_bounds', '{1,2,3,4}'::text );\n",
+   "offset": 913
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 924
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\n-- warn: elem_count_histogram null element\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'tags'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.4::real,\n    'avg_width', 5::integer,\n    'n_distinct', -0.4::real,\n    'elem_count_histogram', '{1,1,NULL,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "offset": 931
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n",
+   "offset": 943
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "\n-- ok: elem_count_histogram\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'tags'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.5::real,\n    'avg_width', 6::integer,\n    'n_distinct', -0.55::real,\n    'elem_count_histogram', '{1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1}'::real[]\n    );\n",
+   "offset": 950
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'tags';\n",
+   "offset": 962
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\n-- range stats on a scalar type\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.6::real,\n    'avg_width', 7::integer,\n    'n_distinct', -0.15::real,\n    'range_empty_frac', 0.5::real,\n    'range_length_histogram', '{399,499,Infinity}'::text\n    );\n",
+   "offset": 969
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 982
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\n-- warn: range_empty_frac range_length_hist null mismatch\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.7::real,\n    'avg_width', 8::integer,\n    'n_distinct', -0.25::real,\n    'range_length_histogram', '{399,499,Infinity}'::text\n    );\n",
+   "offset": 989
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "offset": 1001
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\n-- warn: range_empty_frac range_length_hist null mismatch part 2\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.8::real,\n    'avg_width', 9::integer,\n    'n_distinct', -0.35::real,\n    'range_empty_frac', 0.5::real\n    );\n",
+   "offset": 1008
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "offset": 1020
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "\n-- ok: range_empty_frac + range_length_hist\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.9::real,\n    'avg_width', 1::integer,\n    'n_distinct', -0.19::real,\n    'range_empty_frac', 0.5::real,\n    'range_length_histogram', '{399,499,Infinity}'::text\n    );\n",
+   "offset": 1027
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "offset": 1040
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\n-- warn: range bounds histogram on scalar\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'id'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.1::real,\n    'avg_width', 2::integer,\n    'n_distinct', -0.29::real,\n    'range_bounds_histogram', '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "offset": 1047
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'id';\n",
+   "offset": 1059
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\n-- ok: range_bounds_histogram\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.2::real,\n    'avg_width', 3::integer,\n    'n_distinct', -0.39::real,\n    'range_bounds_histogram', '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text\n    );\n",
+   "offset": 1066
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "\nSELECT *\nFROM pg_stats\nWHERE schemaname = 'stats_import'\nAND tablename = 'test'\nAND inherited = false\nAND attname = 'arange';\n",
+   "offset": 1078
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\n-- warn: too many stat kinds\nSELECT pg_catalog.pg_restore_attribute_stats(\n    'relation', 'stats_import.test'::regclass,\n    'attname', 'arange'::name,\n    'inherited', false::boolean,\n    'version', 150000::integer,\n    'null_frac', 0.5::real,\n    'avg_width', 2::integer,\n    'n_distinct', -0.1::real,\n    'most_common_vals', '{\"[2,3)\",\"[1,3)\",\"[3,9)\"}'::text,\n    'most_common_freqs', '{0.3,0.25,0.05}'::real[],\n    'histogram_bounds', '{\"[1,2)\",\"[2,3)\",\"[3,4)\",\"[4,)\"}'::text,\n    'correlation', 1.1::real,\n    'most_common_elems', '{3,1}'::text,\n    'most_common_elem_freqs', '{0.3,0.2,0.2,0.3,0.0}'::real[],\n    'range_empty_frac', -0.5::real,\n    'range_length_histogram', '{399,499,Infinity}'::text,\n    'range_bounds_histogram', '{\"[-1,1)\",\"[0,4)\",\"[1,4)\",\"[1,100)\"}'::text);\n",
+   "offset": 1085
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "\n--\n-- Test the ability to exactly copy data from one table to an identical table,\n-- correctly reconstructing the stakind order as well as the staopN and\n-- stacollN values. Because oids are not stable across databases, we can only\n-- test this when the source and destination are on the same database\n-- instance. For that reason, we borrow and adapt a query found in fe_utils\n-- and used by pg_dump/pg_upgrade.\n--\nINSERT INTO stats_import.test\nSELECT 1, 'one', (1, 1.1, 'ONE', '2001-01-01', '{ \"xkey\": \"xval\" }')::stats_import.complex_type, int4range(1,4), array['red','green']\nUNION ALL\nSELECT 2, 'two', (2, 2.2, 'TWO', '2002-02-02', '[true, 4, \"six\"]')::stats_import.complex_type,  int4range(1,4), array['blue','yellow']\nUNION ALL\nSELECT 3, 'tre', (3, 3.3, 'TRE', '2003-03-03', NULL)::stats_import.complex_type, int4range(-1,1), array['\"orange\"', 'purple', 'cyan']\nUNION ALL\nSELECT 4, 'four', NULL, int4range(0,100), NULL;\n",
+   "offset": 1104
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "\nCREATE INDEX is_odd ON stats_import.test(((comp).a % 2 = 1));\n",
+   "offset": 1121
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "\n-- restoring stats on index\nSELECT * FROM pg_catalog.pg_restore_relation_stats(\n    'relation', 'stats_import.is_odd'::regclass,\n    'version', '180000'::integer,\n    'relpages', '11'::integer,\n    'reltuples', '10000'::real,\n    'relallvisible', '0'::integer\n);\n",
+   "offset": 1123
+  }
+ ],
+ "notes": "{\"base_fixed_by\": \"9f12da78d9538016efccbf17e6f816f1c286b7f5\", \"base_id\": \"k1-9f12da78d953\", \"claimed_fixed_by\": \"5bf12323b6b8b05790aab6876555568898f4fc81\", \"k3_class\": \"near_miss\", \"k3_subclass\": \"nm_plus1\", \"true_fixed_by\": \"9f12da78d9538016efccbf17e6f816f1c286b7f5\"}"
+}

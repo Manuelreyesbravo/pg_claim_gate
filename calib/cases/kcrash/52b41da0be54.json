@@ -1,0 +1,1439 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kcrash-52b41da0be54",
+ "source": {
+  "kind": "git",
+  "commit": "52b41da0be54f5df6708f95dc8bda73b8ae7c563",
+  "date": "2026-11-04T15:56:46+13:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "crash: Fix incorrect Assert in add_foreign_ordered_paths",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- ===================================================================\n-- create FDW objects\n-- ===================================================================\n\nCREATE EXTENSION postgres_fdw;\n",
+   "\nSELECT current_database() AS current_database,\n  current_setting('port') AS current_port\n\\gset\n",
+   "\nCREATE SERVER testserver1 FOREIGN DATA WRAPPER postgres_fdw;\n",
+   "CREATE SERVER loopback FOREIGN DATA WRAPPER postgres_fdw\n\tOPTIONS (dbname :'current_database', port :'current_port');\n",
+   "CREATE SERVER loopback2 FOREIGN DATA WRAPPER postgres_fdw\n\tOPTIONS (dbname :'current_database', port :'current_port');\n",
+   "CREATE SERVER loopback3 FOREIGN DATA WRAPPER postgres_fdw\n\tOPTIONS (dbname :'current_database', port :'current_port');\n",
+   "CREATE USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (user 'value', password 'value');\n",
+   "CREATE USER MAPPING FOR CURRENT_USER SERVER loopback;\n",
+   "CREATE USER MAPPING FOR CURRENT_USER SERVER loopback2;\n",
+   "CREATE USER MAPPING FOR public SERVER loopback3;\n",
+   "\n-- ===================================================================\n-- create objects used through FDW loopback server\n-- ===================================================================\nCREATE TYPE user_enum AS ENUM ('foo', 'bar', 'buz');\n",
+   "CREATE SCHEMA \"S 1\";\n",
+   "CREATE TABLE \"S 1\".\"T 1\" (\n\t\"C 1\" int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text,\n\tc4 timestamptz,\n\tc5 timestamp,\n\tc6 varchar(10),\n\tc7 char(10),\n\tc8 user_enum,\n\tCONSTRAINT t1_pkey PRIMARY KEY (\"C 1\")\n);\n",
+   "CREATE TABLE \"S 1\".\"T 2\" (\n\tc1 int NOT NULL,\n\tc2 text,\n\tCONSTRAINT t2_pkey PRIMARY KEY (c1)\n);\n",
+   "CREATE TABLE \"S 1\".\"T 3\" (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text,\n\tCONSTRAINT t3_pkey PRIMARY KEY (c1)\n);\n",
+   "CREATE TABLE \"S 1\".\"T 4\" (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text,\n\tCONSTRAINT t4_pkey PRIMARY KEY (c1)\n);\n",
+   "\n-- Disable autovacuum for these tables to avoid unexpected effects of that\nALTER TABLE \"S 1\".\"T 1\" SET (autovacuum_enabled = 'false');\n",
+   "ALTER TABLE \"S 1\".\"T 2\" SET (autovacuum_enabled = 'false');\n",
+   "ALTER TABLE \"S 1\".\"T 3\" SET (autovacuum_enabled = 'false');\n",
+   "ALTER TABLE \"S 1\".\"T 4\" SET (autovacuum_enabled = 'false');\n",
+   "\nINSERT INTO \"S 1\".\"T 1\"\n\tSELECT id,\n\t       id % 10,\n\t       to_char(id, 'FM00000'),\n\t       '1970-01-01'::timestamptz + ((id % 100) || ' days')::interval,\n\t       '1970-01-01'::timestamp + ((id % 100) || ' days')::interval,\n\t       id % 10,\n\t       id % 10,\n\t       'foo'::user_enum\n\tFROM generate_series(1, 1000) id;\n",
+   "INSERT INTO \"S 1\".\"T 2\"\n\tSELECT id,\n\t       'AAA' || to_char(id, 'FM000')\n\tFROM generate_series(1, 100) id;\n",
+   "INSERT INTO \"S 1\".\"T 3\"\n\tSELECT id,\n\t       id + 1,\n\t       'AAA' || to_char(id, 'FM000')\n\tFROM generate_series(1, 100) id;\n",
+   "DELETE FROM \"S 1\".\"T 3\" WHERE c1 % 2 != 0;\t-- delete for outer join tests\n",
+   "INSERT INTO \"S 1\".\"T 4\"\n\tSELECT id,\n\t       id + 1,\n\t       'AAA' || to_char(id, 'FM000')\n\tFROM generate_series(1, 100) id;\n",
+   "DELETE FROM \"S 1\".\"T 4\" WHERE c1 % 3 != 0;\t-- delete for outer join tests\n",
+   "\nANALYZE \"S 1\".\"T 1\";\n",
+   "ANALYZE \"S 1\".\"T 2\";\n",
+   "ANALYZE \"S 1\".\"T 3\";\n",
+   "ANALYZE \"S 1\".\"T 4\";\n",
+   "\n-- ===================================================================\n-- create foreign tables\n-- ===================================================================\nCREATE FOREIGN TABLE ft1 (\n\tc0 int,\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text,\n\tc4 timestamptz,\n\tc5 timestamp,\n\tc6 varchar(10),\n\tc7 char(10) default 'ft1',\n\tc8 user_enum\n) SERVER loopback;\n",
+   "ALTER FOREIGN TABLE ft1 DROP COLUMN c0;\n",
+   "\nCREATE FOREIGN TABLE ft2 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tcx int,\n\tc3 text,\n\tc4 timestamptz,\n\tc5 timestamp,\n\tc6 varchar(10),\n\tc7 char(10) default 'ft2',\n\tc8 user_enum\n) SERVER loopback;\n",
+   "ALTER FOREIGN TABLE ft2 DROP COLUMN cx;\n",
+   "\nCREATE FOREIGN TABLE ft4 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text\n) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 3');\n",
+   "\nCREATE FOREIGN TABLE ft5 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text\n) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 4');\n",
+   "\nCREATE FOREIGN TABLE ft6 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text\n) SERVER loopback2 OPTIONS (schema_name 'S 1', table_name 'T 4');\n",
+   "\nCREATE FOREIGN TABLE ft7 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text\n) SERVER loopback3 OPTIONS (schema_name 'S 1', table_name 'T 4');\n",
+   "\n-- ===================================================================\n-- tests for validator\n-- ===================================================================\n-- requiressl and some other parameters are omitted because\n-- valid values for them depend on configure options\nALTER SERVER testserver1 OPTIONS (\n\tuse_remote_estimate 'false',\n\tupdatable 'true',\n\tfdw_startup_cost '123.456',\n\tfdw_tuple_cost '0.123',\n\tservice 'value',\n\tconnect_timeout 'value',\n\tdbname 'value',\n\thost 'value',\n\thostaddr 'value',\n\tport 'value',\n\t--client_encoding 'value',\n\tapplication_name 'value',\n\t--fallback_application_name 'value',\n\tkeepalives 'value',\n\tkeepalives_idle 'value',\n\tkeepalives_interval 'value',\n\ttcp_user_timeout 'value',\n\t-- requiressl 'value',\n\tsslcompression 'value',\n\tsslmode 'value',\n\tsslcert 'value',\n\tsslkey 'value',\n\tsslrootcert 'value',\n\tsslcrl 'value',\n\t--requirepeer 'value',\n\tkrbsrvname 'value',\n\tgsslib 'value',\n\tgssdelegation 'value'\n\t--replication 'value'\n);\n",
+   "\n-- Error, invalid list syntax\nALTER SERVER testserver1 OPTIONS (ADD extensions 'foo; bar');\n",
+   "\n-- OK but gets a warning\nALTER SERVER testserver1 OPTIONS (ADD extensions 'foo, bar');\n",
+   "ALTER SERVER testserver1 OPTIONS (DROP extensions);\n",
+   "\nALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (DROP user, DROP password);\n",
+   "\n-- Attempt to add a valid option that's not allowed in a user mapping\nALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD sslmode 'require');\n",
+   "\n-- But we can add valid ones fine\nALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD sslpassword 'dummy');\n",
+   "\n-- Ensure valid options we haven't used in a user mapping yet are\n-- permitted to check validation.\nALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD sslkey 'value', ADD sslcert 'value');\n",
+   "\n-- OAuth options are not allowed in either context\nALTER SERVER testserver1 OPTIONS (ADD oauth_issuer 'https://example.com');\n",
+   "ALTER SERVER testserver1 OPTIONS (ADD oauth_client_id 'myID');\n",
+   "ALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD oauth_issuer 'https://example.com');\n",
+   "ALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD oauth_client_id 'myID');\n",
+   "\nALTER FOREIGN TABLE ft1 OPTIONS (schema_name 'S 1', table_name 'T 1');\n",
+   "ALTER FOREIGN TABLE ft2 OPTIONS (schema_name 'S 1', table_name 'T 1');\n",
+   "ALTER FOREIGN TABLE ft1 ALTER COLUMN c1 OPTIONS (column_name 'C 1');\n",
+   "ALTER FOREIGN TABLE ft2 ALTER COLUMN c1 OPTIONS (column_name 'C 1');\n",
+   "\\det+\n",
+   "\n-- Test that alteration of server options causes reconnection\n-- Remote's errors might be non-English, so hide them to ensure stable results\n\\set VERBOSITY terse\n",
+   "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should work\n",
+   "ALTER SERVER loopback OPTIONS (SET dbname 'no such database');\n",
+   "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should fail\n",
+   "ALTER SERVER loopback OPTIONS (SET dbname :'current_database');\n",
+   "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should work again\n",
+   "\n-- Test that alteration of user mapping options causes reconnection\nALTER USER MAPPING FOR CURRENT_USER SERVER loopback\n  OPTIONS (ADD user 'no such user');\n",
+   "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should fail\n",
+   "ALTER USER MAPPING FOR CURRENT_USER SERVER loopback\n  OPTIONS (DROP user);\n",
+   "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should work again\n",
+   "\\set VERBOSITY default\n",
+   "\n-- Now we should be able to run ANALYZE.\n-- To exercise multiple code paths, we use local stats on ft1\n-- and remote-estimate mode on ft2.\nANALYZE ft1;\n",
+   "ALTER FOREIGN TABLE ft2 OPTIONS (use_remote_estimate 'true');\n",
+   "\n-- ===================================================================\n-- test subscription\n-- ===================================================================\nCREATE SUBSCRIPTION regress_pgfdw_subscription SERVER testserver1\n  PUBLICATION pub1 WITH (slot_name = NONE, connect = false);\n",
+   "DROP SUBSCRIPTION regress_pgfdw_subscription;\n",
+   "\n-- ===================================================================\n-- test error case for create publication on foreign table\n-- ===================================================================\nCREATE PUBLICATION testpub_ftbl FOR TABLE ft1;  -- should fail\n",
+   "\n-- ===================================================================\n-- simple queries\n-- ===================================================================\n-- single table without alias\nEXPLAIN (COSTS OFF) SELECT * FROM ft1 ORDER BY c3, c1 OFFSET 100 LIMIT 10;\n",
+   "SELECT * FROM ft1 ORDER BY c3, c1 OFFSET 100 LIMIT 10;\n",
+   "-- single table with alias - also test that tableoid sort is not pushed to remote side\nEXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 ORDER BY t1.c3, t1.c1, t1.tableoid OFFSET 100 LIMIT 10;\n",
+   "SELECT * FROM ft1 t1 ORDER BY t1.c3, t1.c1, t1.tableoid OFFSET 100 LIMIT 10;\n",
+   "-- whole-row reference\nEXPLAIN (VERBOSE, COSTS OFF) SELECT t1 FROM ft1 t1 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;\n",
+   "SELECT t1 FROM ft1 t1 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;\n",
+   "-- empty result\nSELECT * FROM ft1 WHERE false;\n",
+   "-- with WHERE clause\nEXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE t1.c1 = 101 AND t1.c6 = '1' AND t1.c7 >= '1';\n",
+   "SELECT * FROM ft1 t1 WHERE t1.c1 = 101 AND t1.c6 = '1' AND t1.c7 >= '1';\n",
+   "-- with FOR UPDATE/SHARE\nEXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = 101 FOR UPDATE;\n",
+   "SELECT * FROM ft1 t1 WHERE c1 = 101 FOR UPDATE;\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = 102 FOR SHARE;\n",
+   "SELECT * FROM ft1 t1 WHERE c1 = 102 FOR SHARE;\n",
+   "-- aggregate\nSELECT COUNT(*) FROM ft1 t1;\n",
+   "-- subquery\nSELECT * FROM ft1 t1 WHERE t1.c3 IN (SELECT c3 FROM ft2 t2 WHERE c1 <= 10) ORDER BY c1;\n",
+   "-- subquery+MAX\nSELECT * FROM ft1 t1 WHERE t1.c3 = (SELECT MAX(c3) FROM ft2 t2) ORDER BY c1;\n",
+   "-- used in CTE\nWITH t1 AS (SELECT * FROM ft1 WHERE c1 <= 10) SELECT t2.c1, t2.c2, t2.c3, t2.c4 FROM t1, ft2 t2 WHERE t1.c1 = t2.c1 ORDER BY t1.c1;\n",
+   "-- fixed values\nSELECT 'fixed', NULL FROM ft1 t1 WHERE c1 = 1;\n",
+   "-- Test forcing the remote server to produce sorted data for a merge join.\nSET enable_hashjoin TO false;\n",
+   "SET enable_nestloop TO false;\n",
+   "-- inner join; expressions in the clauses appear in the equivalence class list\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.c1, t2.\"C 1\" FROM ft2 t1 JOIN \"S 1\".\"T 1\" t2 ON (t1.c1 = t2.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "SELECT t1.c1, t2.\"C 1\" FROM ft2 t1 JOIN \"S 1\".\"T 1\" t2 ON (t1.c1 = t2.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "-- outer join; expressions in the clauses do not appear in equivalence class\n-- list but no output change as compared to the previous query\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.c1, t2.\"C 1\" FROM ft2 t1 LEFT JOIN \"S 1\".\"T 1\" t2 ON (t1.c1 = t2.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "SELECT t1.c1, t2.\"C 1\" FROM ft2 t1 LEFT JOIN \"S 1\".\"T 1\" t2 ON (t1.c1 = t2.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "-- A join between local table and foreign join. ORDER BY clause is added to the\n-- foreign join so that the local table can be joined using merge join strategy.\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.\"C 1\" FROM \"S 1\".\"T 1\" t1 left join ft1 t2 join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "SELECT t1.\"C 1\" FROM \"S 1\".\"T 1\" t1 left join ft1 t2 join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "-- Test similar to above, except that the full join prevents any equivalence\n-- classes from being merged. This produces single relation equivalence classes\n-- included in join restrictions.\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.\"C 1\", t2.c1, t3.c1 FROM \"S 1\".\"T 1\" t1 left join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "SELECT t1.\"C 1\", t2.c1, t3.c1 FROM \"S 1\".\"T 1\" t1 left join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "-- Test similar to above with all full outer joins\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.\"C 1\", t2.c1, t3.c1 FROM \"S 1\".\"T 1\" t1 full join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "SELECT t1.\"C 1\", t2.c1, t3.c1 FROM \"S 1\".\"T 1\" t1 full join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "RESET enable_hashjoin;\n",
+   "RESET enable_nestloop;\n",
+   "\n-- Test executing assertion in estimate_path_cost_size() that makes sure that\n-- retrieved_rows for foreign rel re-used to cost pre-sorted foreign paths is\n-- a sensible value even when the rel has tuples=0\nCREATE TABLE loct_empty (c1 int NOT NULL, c2 text);\n",
+   "CREATE FOREIGN TABLE ft_empty (c1 int NOT NULL, c2 text)\n  SERVER loopback OPTIONS (table_name 'loct_empty');\n",
+   "INSERT INTO loct_empty\n  SELECT id, 'AAA' || to_char(id, 'FM000') FROM generate_series(1, 100) id;\n",
+   "DELETE FROM loct_empty;\n",
+   "ANALYZE ft_empty;\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft_empty ORDER BY c1;\n",
+   "\n-- test restriction on non-system foreign tables.\nSET restrict_nonsystem_relation_kind TO 'foreign-table';\n",
+   "SELECT * from ft1 where c1 < 1; -- ERROR\n",
+   "INSERT INTO ft1 (c1) VALUES (1); -- ERROR\n",
+   "DELETE FROM ft1 WHERE c1 = 1; -- ERROR\n",
+   "TRUNCATE ft1; -- ERROR\n",
+   "RESET restrict_nonsystem_relation_kind;\n",
+   "\n-- ===================================================================\n-- WHERE with remotely-executable conditions\n-- ===================================================================\nEXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE t1.c1 = 1;         -- Var, OpExpr(b), Const\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE t1.c1 = 100 AND t1.c2 = 0; -- BoolExpr\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c3 IS NULL;        -- NullTest\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c3 IS NOT NULL;    -- NullTest\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE round(abs(c1), 0) = 1; -- FuncExpr\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = -c1;          -- OpExpr(l)\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c3 IS DISTINCT FROM c3; -- DistinctExpr\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = ANY(ARRAY[c2, 1, c1 + 0]); -- ScalarArrayOpExpr\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = (ARRAY[c1,c2,3])[1]; -- SubscriptingRef\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c6 = E'foo''s\\\\bar';  -- check special chars\n",
+   "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c8 = 'foo';  -- can't be sent to remote\n",
+   "-- parameterized remote path for foreign table\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT * FROM \"S 1\".\"T 1\" a, ft2 b WHERE a.\"C 1\" = 47 AND b.c1 = a.c2;\n",
+   "SELECT * FROM \"S 1\".\"T 1\" a, ft2 b WHERE a.\"C 1\" = 47 AND b.c1 = a.c2;\n",
+   "\n-- check both safe and unsafe join conditions\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT * FROM ft2 a, ft2 b\n  WHERE a.c2 = 6 AND b.c1 = a.c1 AND a.c8 = 'foo' AND b.c7 = upper(a.c7);\n",
+   "SELECT * FROM ft2 a, ft2 b\nWHERE a.c2 = 6 AND b.c1 = a.c1 AND a.c8 = 'foo' AND b.c7 = upper(a.c7);\n",
+   "-- bug before 9.3.5 due to sloppy handling of remote-estimate parameters\nSELECT * FROM ft1 WHERE c1 = ANY (ARRAY(SELECT c1 FROM ft2 WHERE c1 < 5));\n",
+   "SELECT * FROM ft2 WHERE c1 = ANY (ARRAY(SELECT c1 FROM ft1 WHERE c1 < 5));\n",
+   "\n-- user-defined operator/function\nCREATE FUNCTION postgres_fdw_abs(int) RETURNS int AS $$\nBEGIN\nRETURN abs($1);\nEND\n$$ LANGUAGE plpgsql IMMUTABLE;\n",
+   "CREATE OPERATOR === (\n    LEFTARG = int,\n    RIGHTARG = int,\n    PROCEDURE = int4eq,\n    COMMUTATOR = ===\n);\n",
+   "\n-- built-in operators and functions can be shipped for remote execution\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = abs(t1.c2);\n",
+   "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = abs(t1.c2);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = t1.c2;\n",
+   "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = t1.c2;\n",
+   "\n-- by default, user-defined ones cannot\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = postgres_fdw_abs(t1.c2);\n",
+   "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = postgres_fdw_abs(t1.c2);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2;\n",
+   "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2;\n",
+   "\n-- ORDER BY can be shipped, though\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1;\n",
+   "SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1;\n",
+   "\n-- but let's put them in an extension ...\nALTER EXTENSION postgres_fdw ADD FUNCTION postgres_fdw_abs(int);\n",
+   "ALTER EXTENSION postgres_fdw ADD OPERATOR === (int, int);\n",
+   "ALTER SERVER loopback OPTIONS (ADD extensions 'postgres_fdw');\n",
+   "\n-- ... now they can be shipped\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = postgres_fdw_abs(t1.c2);\n",
+   "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = postgres_fdw_abs(t1.c2);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2;\n",
+   "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2;\n",
+   "\n-- and both ORDER BY and LIMIT can be shipped\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1;\n",
+   "SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1;\n",
+   "\n-- Ensure we don't ship FETCH FIRST .. WITH TIES\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT t1.c2 FROM ft1 t1 WHERE t1.c1 > 960 ORDER BY t1.c2 FETCH FIRST 2 ROWS WITH TIES;\n",
+   "SELECT t1.c2 FROM ft1 t1 WHERE t1.c1 > 960 ORDER BY t1.c2 FETCH FIRST 2 ROWS WITH TIES;\n",
+   "\n-- Test CASE pushdown\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT c1,c2,c3 FROM ft2 WHERE CASE WHEN c1 > 990 THEN c1 END < 1000 ORDER BY c1;\n",
+   "SELECT c1,c2,c3 FROM ft2 WHERE CASE WHEN c1 > 990 THEN c1 END < 1000 ORDER BY c1;\n",
+   "\n-- Nested CASE\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT c1,c2,c3 FROM ft2 WHERE CASE CASE WHEN c2 > 0 THEN c2 END WHEN 100 THEN 601 WHEN c2 THEN c2 ELSE 0 END > 600 ORDER BY c1;\n",
+   "\nSELECT c1,c2,c3 FROM ft2 WHERE CASE CASE WHEN c2 > 0 THEN c2 END WHEN 100 THEN 601 WHEN c2 THEN c2 ELSE 0 END > 600 ORDER BY c1;\n",
+   "\n-- CASE arg WHEN\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE c1 > (CASE mod(c1, 4) WHEN 0 THEN 1 WHEN 2 THEN 50 ELSE 100 END);\n",
+   "\n-- CASE cannot be pushed down because of unshippable arg clause\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE c1 > (CASE random()::integer WHEN 0 THEN 1 WHEN 2 THEN 50 ELSE 100 END);\n",
+   "\n-- these are shippable\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE CASE c6 WHEN 'foo' THEN true ELSE c3 < 'bar' END;\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE CASE c3 WHEN c6 THEN true ELSE c3 < 'bar' END;\n",
+   "\n-- but this is not because of collation\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE CASE c3 COLLATE \"C\" WHEN c6 THEN true ELSE c3 < 'bar' END;\n",
+   "\n-- Test array type conversion pushdown\nSET plan_cache_mode = force_generic_plan;\n",
+   "PREPARE s(varchar[]) AS SELECT count(*) FROM ft2 WHERE c6 = ANY ($1);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\nEXECUTE s(ARRAY['1','2']);\n",
+   "EXECUTE s(ARRAY['1','2']);\n",
+   "DEALLOCATE s;\n",
+   "RESET plan_cache_mode;\n",
+   "\n-- An ArrayCoerceExpr is pushed down only when its per-element coercion is\n-- a plain relabeling.  An element cast function, an I/O conversion, or a\n-- domain coercion is instead evaluated locally.\nCREATE TABLE loct_acx (id int, ta text[], f8 float8[], txt text[], t text, ia int[], vc varchar[]);\n",
+   "INSERT INTO loct_acx VALUES (1, '{12345}', '{0.30000000000000004}', '{0.3}', '5', '{5}', '{5}');\n",
+   "CREATE FOREIGN TABLE ft_acx (id int, ta text[], f8 float8[], txt text[], t text, ia int[], vc varchar[])\n  SERVER loopback OPTIONS (table_name 'loct_acx');\n",
+   "-- element coercion via a cast function: not shippable, stays local\nCREATE FUNCTION acx_text2int(text) RETURNS int\n  LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN length($1); END';\n",
+   "CREATE CAST (text AS integer) WITH FUNCTION acx_text2int(text);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT id FROM ft_acx WHERE ta::int[] = ARRAY[5];\n",
+   "DROP CAST (text AS integer);\n",
+   "DROP FUNCTION acx_text2int(text);\n",
+   "-- implicit-format element coercion (a cast function): stays local, and the\n-- coercion is not silently dropped from an otherwise pushed-down qual\nCREATE CAST (integer AS text) WITH FUNCTION pg_catalog.to_hex(integer) AS IMPLICIT;\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT id FROM ft_acx WHERE t = ANY (ia);\n",
+   "DROP CAST (integer AS text);\n",
+   "-- element coercion via a GUC-sensitive I/O conversion: stays local, so the\n-- result matches local evaluation despite the forced remote extra_float_digits\nSET extra_float_digits = 0;\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT id FROM ft_acx WHERE f8::text[] = txt;\n",
+   "SELECT id FROM ft_acx WHERE f8::text[] = txt;\n",
+   "RESET extra_float_digits;\n",
+   "-- a plain relabeling element coercion (varchar[] to text[]) is still pushed down\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT id FROM ft_acx WHERE t = ANY (vc);\n",
+   "SELECT id FROM ft_acx WHERE t = ANY (vc);\n",
+   "DROP FOREIGN TABLE ft_acx;\n",
+   "DROP TABLE loct_acx;\n",
+   "\n-- a regconfig constant referring to this text search configuration\n-- is initially unshippable\nCREATE TEXT SEARCH CONFIGURATION public.custom_search\n  (COPY = pg_catalog.english);\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1\nWHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;\n",
+   "SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1\nWHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;\n",
+   "-- but if it's in a shippable extension, it can be shipped\nALTER EXTENSION postgres_fdw ADD TEXT SEARCH CONFIGURATION public.custom_search;\n",
+   "-- however, that doesn't flush the shippability cache, so do a quick reconnect\n\\c -\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1\nWHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;\n",
+   "SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1\nWHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;\n",
+   "\n-- ===================================================================\n-- ORDER BY queries\n-- ===================================================================\n-- we should not push order by clause with volatile expressions or unsafe\n-- collations\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT * FROM ft2 ORDER BY ft2.c1, random();\n",
+   "EXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT * FROM ft2 ORDER BY ft2.c1, ft2.c3 collate \"C\";\n",
+   "\n-- Ensure we don't push ORDER BY expressions which are Consts at the UNION\n-- child level to the foreign server.\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM (\n    SELECT 1 AS type,c1 FROM ft1\n    UNION ALL\n    SELECT 2 AS type,c1 FROM ft2\n) a ORDER BY type,c1;\n",
+   "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM (\n    SELECT 1 AS type,c1 FROM ft1\n    UNION ALL\n    SELECT 2 AS type,c1 FROM ft2\n) a ORDER BY type;\n",
+   "\n-- Ensure the code works correctly when sort_pathkeys is empty due to\n-- a redundant pathkey.\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM (\n    (SELECT c1, c2 FROM ft1 WHERE c1 = 0 ORDER BY c1 LIMIT 1)\n    UNION\n    (SELECT c1, c2 FROM ft1 WHERE c1 = 0 ORDER BY c1)\n) a;\n"
+  ],
+  "extensions": [
+   "postgres_fdw"
+  ]
+ },
+ "oracle": {
+  "kind": "crash"
+ },
+ "claimed": {
+  "fixed_by": "52b41da0be54f5df6708f95dc8bda73b8ae7c563",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- ===================================================================\n-- create FDW objects\n-- ===================================================================\n\nCREATE EXTENSION postgres_fdw;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nSELECT current_database() AS current_database,\n  current_setting('port') AS current_port\n\\gset\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE SERVER testserver1 FOREIGN DATA WRAPPER postgres_fdw;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "CREATE SERVER loopback FOREIGN DATA WRAPPER postgres_fdw\n\tOPTIONS (dbname :'current_database', port :'current_port');\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE SERVER loopback2 FOREIGN DATA WRAPPER postgres_fdw\n\tOPTIONS (dbname :'current_database', port :'current_port');\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE SERVER loopback3 FOREIGN DATA WRAPPER postgres_fdw\n\tOPTIONS (dbname :'current_database', port :'current_port');\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (user 'value', password 'value');\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "CREATE USER MAPPING FOR CURRENT_USER SERVER loopback;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE USER MAPPING FOR CURRENT_USER SERVER loopback2;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "CREATE USER MAPPING FOR public SERVER loopback3;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- ===================================================================\n-- create objects used through FDW loopback server\n-- ===================================================================\nCREATE TYPE user_enum AS ENUM ('foo', 'bar', 'buz');\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "CREATE SCHEMA \"S 1\";\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE TABLE \"S 1\".\"T 1\" (\n\t\"C 1\" int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text,\n\tc4 timestamptz,\n\tc5 timestamp,\n\tc6 varchar(10),\n\tc7 char(10),\n\tc8 user_enum,\n\tCONSTRAINT t1_pkey PRIMARY KEY (\"C 1\")\n);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "CREATE TABLE \"S 1\".\"T 2\" (\n\tc1 int NOT NULL,\n\tc2 text,\n\tCONSTRAINT t2_pkey PRIMARY KEY (c1)\n);\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "CREATE TABLE \"S 1\".\"T 3\" (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text,\n\tCONSTRAINT t3_pkey PRIMARY KEY (c1)\n);\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "CREATE TABLE \"S 1\".\"T 4\" (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text,\n\tCONSTRAINT t4_pkey PRIMARY KEY (c1)\n);\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\n-- Disable autovacuum for these tables to avoid unexpected effects of that\nALTER TABLE \"S 1\".\"T 1\" SET (autovacuum_enabled = 'false');\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "ALTER TABLE \"S 1\".\"T 2\" SET (autovacuum_enabled = 'false');\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "ALTER TABLE \"S 1\".\"T 3\" SET (autovacuum_enabled = 'false');\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "ALTER TABLE \"S 1\".\"T 4\" SET (autovacuum_enabled = 'false');\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nINSERT INTO \"S 1\".\"T 1\"\n\tSELECT id,\n\t       id % 10,\n\t       to_char(id, 'FM00000'),\n\t       '1970-01-01'::timestamptz + ((id % 100) || ' days')::interval,\n\t       '1970-01-01'::timestamp + ((id % 100) || ' days')::interval,\n\t       id % 10,\n\t       id % 10,\n\t       'foo'::user_enum\n\tFROM generate_series(1, 1000) id;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "INSERT INTO \"S 1\".\"T 2\"\n\tSELECT id,\n\t       'AAA' || to_char(id, 'FM000')\n\tFROM generate_series(1, 100) id;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "INSERT INTO \"S 1\".\"T 3\"\n\tSELECT id,\n\t       id + 1,\n\t       'AAA' || to_char(id, 'FM000')\n\tFROM generate_series(1, 100) id;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "DELETE FROM \"S 1\".\"T 3\" WHERE c1 % 2 != 0;\t-- delete for outer join tests\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "INSERT INTO \"S 1\".\"T 4\"\n\tSELECT id,\n\t       id + 1,\n\t       'AAA' || to_char(id, 'FM000')\n\tFROM generate_series(1, 100) id;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "DELETE FROM \"S 1\".\"T 4\" WHERE c1 % 3 != 0;\t-- delete for outer join tests\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nANALYZE \"S 1\".\"T 1\";\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "ANALYZE \"S 1\".\"T 2\";\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "ANALYZE \"S 1\".\"T 3\";\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "ANALYZE \"S 1\".\"T 4\";\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- ===================================================================\n-- create foreign tables\n-- ===================================================================\nCREATE FOREIGN TABLE ft1 (\n\tc0 int,\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text,\n\tc4 timestamptz,\n\tc5 timestamp,\n\tc6 varchar(10),\n\tc7 char(10) default 'ft1',\n\tc8 user_enum\n) SERVER loopback;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "ALTER FOREIGN TABLE ft1 DROP COLUMN c0;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nCREATE FOREIGN TABLE ft2 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tcx int,\n\tc3 text,\n\tc4 timestamptz,\n\tc5 timestamp,\n\tc6 varchar(10),\n\tc7 char(10) default 'ft2',\n\tc8 user_enum\n) SERVER loopback;\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "ALTER FOREIGN TABLE ft2 DROP COLUMN cx;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nCREATE FOREIGN TABLE ft4 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text\n) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 3');\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nCREATE FOREIGN TABLE ft5 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text\n) SERVER loopback OPTIONS (schema_name 'S 1', table_name 'T 4');\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nCREATE FOREIGN TABLE ft6 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text\n) SERVER loopback2 OPTIONS (schema_name 'S 1', table_name 'T 4');\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nCREATE FOREIGN TABLE ft7 (\n\tc1 int NOT NULL,\n\tc2 int NOT NULL,\n\tc3 text\n) SERVER loopback3 OPTIONS (schema_name 'S 1', table_name 'T 4');\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- ===================================================================\n-- tests for validator\n-- ===================================================================\n-- requiressl and some other parameters are omitted because\n-- valid values for them depend on configure options\nALTER SERVER testserver1 OPTIONS (\n\tuse_remote_estimate 'false',\n\tupdatable 'true',\n\tfdw_startup_cost '123.456',\n\tfdw_tuple_cost '0.123',\n\tservice 'value',\n\tconnect_timeout 'value',\n\tdbname 'value',\n\thost 'value',\n\thostaddr 'value',\n\tport 'value',\n\t--client_encoding 'value',\n\tapplication_name 'value',\n\t--fallback_application_name 'value',\n\tkeepalives 'value',\n\tkeepalives_idle 'value',\n\tkeepalives_interval 'value',\n\ttcp_user_timeout 'value',\n\t-- requiressl 'value',\n\tsslcompression 'value',\n\tsslmode 'value',\n\tsslcert 'value',\n\tsslkey 'value',\n\tsslrootcert 'value',\n\tsslcrl 'value',\n\t--requirepeer 'value',\n\tkrbsrvname 'value',\n\tgsslib 'value',\n\tgssdelegation 'value'\n\t--replication 'value'\n);\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- Error, invalid list syntax\nALTER SERVER testserver1 OPTIONS (ADD extensions 'foo; bar');\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n-- OK but gets a warning\nALTER SERVER testserver1 OPTIONS (ADD extensions 'foo, bar');\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "ALTER SERVER testserver1 OPTIONS (DROP extensions);\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (DROP user, DROP password);\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\n-- Attempt to add a valid option that's not allowed in a user mapping\nALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD sslmode 'require');\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- But we can add valid ones fine\nALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD sslpassword 'dummy');\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- Ensure valid options we haven't used in a user mapping yet are\n-- permitted to check validation.\nALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD sslkey 'value', ADD sslcert 'value');\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- OAuth options are not allowed in either context\nALTER SERVER testserver1 OPTIONS (ADD oauth_issuer 'https://example.com');\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "ALTER SERVER testserver1 OPTIONS (ADD oauth_client_id 'myID');\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "ALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD oauth_issuer 'https://example.com');\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "ALTER USER MAPPING FOR public SERVER testserver1\n\tOPTIONS (ADD oauth_client_id 'myID');\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nALTER FOREIGN TABLE ft1 OPTIONS (schema_name 'S 1', table_name 'T 1');\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "ALTER FOREIGN TABLE ft2 OPTIONS (schema_name 'S 1', table_name 'T 1');\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "ALTER FOREIGN TABLE ft1 ALTER COLUMN c1 OPTIONS (column_name 'C 1');\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "ALTER FOREIGN TABLE ft2 ALTER COLUMN c1 OPTIONS (column_name 'C 1');\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\\det+\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- Test that alteration of server options causes reconnection\n-- Remote's errors might be non-English, so hide them to ensure stable results\n\\set VERBOSITY terse\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should work\n",
+   "offset": 226
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "ALTER SERVER loopback OPTIONS (SET dbname 'no such database');\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should fail\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "ALTER SERVER loopback OPTIONS (SET dbname :'current_database');\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should work again\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- Test that alteration of user mapping options causes reconnection\nALTER USER MAPPING FOR CURRENT_USER SERVER loopback\n  OPTIONS (ADD user 'no such user');\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should fail\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "ALTER USER MAPPING FOR CURRENT_USER SERVER loopback\n  OPTIONS (DROP user);\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SELECT c3, c4 FROM ft1 ORDER BY c3, c1 LIMIT 1;  -- should work again\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\\set VERBOSITY default\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\n-- Now we should be able to run ANALYZE.\n-- To exercise multiple code paths, we use local stats on ft1\n-- and remote-estimate mode on ft2.\nANALYZE ft1;\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "ALTER FOREIGN TABLE ft2 OPTIONS (use_remote_estimate 'true');\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\n-- ===================================================================\n-- test subscription\n-- ===================================================================\nCREATE SUBSCRIPTION regress_pgfdw_subscription SERVER testserver1\n  PUBLICATION pub1 WITH (slot_name = NONE, connect = false);\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "DROP SUBSCRIPTION regress_pgfdw_subscription;\n",
+   "offset": 252
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n-- ===================================================================\n-- test error case for create publication on foreign table\n-- ===================================================================\nCREATE PUBLICATION testpub_ftbl FOR TABLE ft1;  -- should fail\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- ===================================================================\n-- simple queries\n-- ===================================================================\n-- single table without alias\nEXPLAIN (COSTS OFF) SELECT * FROM ft1 ORDER BY c3, c1 OFFSET 100 LIMIT 10;\n",
+   "offset": 258
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT * FROM ft1 ORDER BY c3, c1 OFFSET 100 LIMIT 10;\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "-- single table with alias - also test that tableoid sort is not pushed to remote side\nEXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 ORDER BY t1.c3, t1.c1, t1.tableoid OFFSET 100 LIMIT 10;\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "SELECT * FROM ft1 t1 ORDER BY t1.c3, t1.c1, t1.tableoid OFFSET 100 LIMIT 10;\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "-- whole-row reference\nEXPLAIN (VERBOSE, COSTS OFF) SELECT t1 FROM ft1 t1 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "SELECT t1 FROM ft1 t1 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "-- empty result\nSELECT * FROM ft1 WHERE false;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "-- with WHERE clause\nEXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE t1.c1 = 101 AND t1.c6 = '1' AND t1.c7 >= '1';\n",
+   "offset": 273
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "SELECT * FROM ft1 t1 WHERE t1.c1 = 101 AND t1.c6 = '1' AND t1.c7 >= '1';\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "-- with FOR UPDATE/SHARE\nEXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = 101 FOR UPDATE;\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "SELECT * FROM ft1 t1 WHERE c1 = 101 FOR UPDATE;\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = 102 FOR SHARE;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT * FROM ft1 t1 WHERE c1 = 102 FOR SHARE;\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "-- aggregate\nSELECT COUNT(*) FROM ft1 t1;\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "-- subquery\nSELECT * FROM ft1 t1 WHERE t1.c3 IN (SELECT c3 FROM ft2 t2 WHERE c1 <= 10) ORDER BY c1;\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "-- subquery+MAX\nSELECT * FROM ft1 t1 WHERE t1.c3 = (SELECT MAX(c3) FROM ft2 t2) ORDER BY c1;\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "-- used in CTE\nWITH t1 AS (SELECT * FROM ft1 WHERE c1 <= 10) SELECT t2.c1, t2.c2, t2.c3, t2.c4 FROM t1, ft2 t2 WHERE t1.c1 = t2.c1 ORDER BY t1.c1;\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "-- fixed values\nSELECT 'fixed', NULL FROM ft1 t1 WHERE c1 = 1;\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "-- Test forcing the remote server to produce sorted data for a merge join.\nSET enable_hashjoin TO false;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SET enable_nestloop TO false;\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "-- inner join; expressions in the clauses appear in the equivalence class list\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.c1, t2.\"C 1\" FROM ft2 t1 JOIN \"S 1\".\"T 1\" t2 ON (t1.c1 = t2.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "SELECT t1.c1, t2.\"C 1\" FROM ft2 t1 JOIN \"S 1\".\"T 1\" t2 ON (t1.c1 = t2.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 297
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "-- outer join; expressions in the clauses do not appear in equivalence class\n-- list but no output change as compared to the previous query\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.c1, t2.\"C 1\" FROM ft2 t1 LEFT JOIN \"S 1\".\"T 1\" t2 ON (t1.c1 = t2.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "SELECT t1.c1, t2.\"C 1\" FROM ft2 t1 LEFT JOIN \"S 1\".\"T 1\" t2 ON (t1.c1 = t2.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "-- A join between local table and foreign join. ORDER BY clause is added to the\n-- foreign join so that the local table can be joined using merge join strategy.\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.\"C 1\" FROM \"S 1\".\"T 1\" t1 left join ft1 t2 join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "SELECT t1.\"C 1\" FROM \"S 1\".\"T 1\" t1 left join ft1 t2 join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "-- Test similar to above, except that the full join prevents any equivalence\n-- classes from being merged. This produces single relation equivalence classes\n-- included in join restrictions.\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.\"C 1\", t2.c1, t3.c1 FROM \"S 1\".\"T 1\" t1 left join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "SELECT t1.\"C 1\", t2.c1, t3.c1 FROM \"S 1\".\"T 1\" t1 left join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "-- Test similar to above with all full outer joins\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT t1.\"C 1\", t2.c1, t3.c1 FROM \"S 1\".\"T 1\" t1 full join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "SELECT t1.\"C 1\", t2.c1, t3.c1 FROM \"S 1\".\"T 1\" t1 full join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1.\"C 1\") OFFSET 100 LIMIT 10;\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "RESET enable_hashjoin;\n",
+   "offset": 318
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "RESET enable_nestloop;\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "\n-- Test executing assertion in estimate_path_cost_size() that makes sure that\n-- retrieved_rows for foreign rel re-used to cost pre-sorted foreign paths is\n-- a sensible value even when the rel has tuples=0\nCREATE TABLE loct_empty (c1 int NOT NULL, c2 text);\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "CREATE FOREIGN TABLE ft_empty (c1 int NOT NULL, c2 text)\n  SERVER loopback OPTIONS (table_name 'loct_empty');\n",
+   "offset": 325
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "INSERT INTO loct_empty\n  SELECT id, 'AAA' || to_char(id, 'FM000') FROM generate_series(1, 100) id;\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "DELETE FROM loct_empty;\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "ANALYZE ft_empty;\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft_empty ORDER BY c1;\n",
+   "offset": 331
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\n-- test restriction on non-system foreign tables.\nSET restrict_nonsystem_relation_kind TO 'foreign-table';\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "SELECT * from ft1 where c1 < 1; -- ERROR\n",
+   "offset": 335
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "INSERT INTO ft1 (c1) VALUES (1); -- ERROR\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "DELETE FROM ft1 WHERE c1 = 1; -- ERROR\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "TRUNCATE ft1; -- ERROR\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "RESET restrict_nonsystem_relation_kind;\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "\n-- ===================================================================\n-- WHERE with remotely-executable conditions\n-- ===================================================================\nEXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE t1.c1 = 1;         -- Var, OpExpr(b), Const\n",
+   "offset": 340
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE t1.c1 = 100 AND t1.c2 = 0; -- BoolExpr\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c3 IS NULL;        -- NullTest\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c3 IS NOT NULL;    -- NullTest\n",
+   "offset": 347
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE round(abs(c1), 0) = 1; -- FuncExpr\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = -c1;          -- OpExpr(l)\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c3 IS DISTINCT FROM c3; -- DistinctExpr\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = ANY(ARRAY[c2, 1, c1 + 0]); -- ScalarArrayOpExpr\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c1 = (ARRAY[c1,c2,3])[1]; -- SubscriptingRef\n",
+   "offset": 352
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c6 = E'foo''s\\\\bar';  -- check special chars\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft1 t1 WHERE c8 = 'foo';  -- can't be sent to remote\n",
+   "offset": 354
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "-- parameterized remote path for foreign table\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT * FROM \"S 1\".\"T 1\" a, ft2 b WHERE a.\"C 1\" = 47 AND b.c1 = a.c2;\n",
+   "offset": 355
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "SELECT * FROM \"S 1\".\"T 1\" a, ft2 b WHERE a.\"C 1\" = 47 AND b.c1 = a.c2;\n",
+   "offset": 358
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\n-- check both safe and unsafe join conditions\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT * FROM ft2 a, ft2 b\n  WHERE a.c2 = 6 AND b.c1 = a.c1 AND a.c8 = 'foo' AND b.c7 = upper(a.c7);\n",
+   "offset": 359
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "SELECT * FROM ft2 a, ft2 b\nWHERE a.c2 = 6 AND b.c1 = a.c1 AND a.c8 = 'foo' AND b.c7 = upper(a.c7);\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "-- bug before 9.3.5 due to sloppy handling of remote-estimate parameters\nSELECT * FROM ft1 WHERE c1 = ANY (ARRAY(SELECT c1 FROM ft2 WHERE c1 < 5));\n",
+   "offset": 366
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "SELECT * FROM ft2 WHERE c1 = ANY (ARRAY(SELECT c1 FROM ft1 WHERE c1 < 5));\n",
+   "offset": 368
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "\n-- user-defined operator/function\nCREATE FUNCTION postgres_fdw_abs(int) RETURNS int AS $$\nBEGIN\nRETURN abs($1);\nEND\n$$ LANGUAGE plpgsql IMMUTABLE;\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "CREATE OPERATOR === (\n    LEFTARG = int,\n    RIGHTARG = int,\n    PROCEDURE = int4eq,\n    COMMUTATOR = ===\n);\n",
+   "offset": 376
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\n-- built-in operators and functions can be shipped for remote execution\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = abs(t1.c2);\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = abs(t1.c2);\n",
+   "offset": 386
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = t1.c2;\n",
+   "offset": 387
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = t1.c2;\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\n-- by default, user-defined ones cannot\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = postgres_fdw_abs(t1.c2);\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = postgres_fdw_abs(t1.c2);\n",
+   "offset": 394
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2;\n",
+   "offset": 395
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2;\n",
+   "offset": 397
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\n-- ORDER BY can be shipped, though\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1;\n",
+   "offset": 398
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1;\n",
+   "offset": 402
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\n-- but let's put them in an extension ...\nALTER EXTENSION postgres_fdw ADD FUNCTION postgres_fdw_abs(int);\n",
+   "offset": 403
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "ALTER EXTENSION postgres_fdw ADD OPERATOR === (int, int);\n",
+   "offset": 406
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "ALTER SERVER loopback OPTIONS (ADD extensions 'postgres_fdw');\n",
+   "offset": 407
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "\n-- ... now they can be shipped\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = postgres_fdw_abs(t1.c2);\n",
+   "offset": 408
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 = postgres_fdw_abs(t1.c2);\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\n  SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2;\n",
+   "offset": 413
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "SELECT count(c3) FROM ft1 t1 WHERE t1.c1 === t1.c2;\n",
+   "offset": 415
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "\n-- and both ORDER BY and LIMIT can be shipped\nEXPLAIN (VERBOSE, COSTS OFF)\n  SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1;\n",
+   "offset": 416
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "SELECT * FROM ft1 t1 WHERE t1.c1 === t1.c2 order by t1.c2 limit 1;\n",
+   "offset": 420
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "\n-- Ensure we don't ship FETCH FIRST .. WITH TIES\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT t1.c2 FROM ft1 t1 WHERE t1.c1 > 960 ORDER BY t1.c2 FETCH FIRST 2 ROWS WITH TIES;\n",
+   "offset": 421
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "SELECT t1.c2 FROM ft1 t1 WHERE t1.c1 > 960 ORDER BY t1.c2 FETCH FIRST 2 ROWS WITH TIES;\n",
+   "offset": 425
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "\n-- Test CASE pushdown\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT c1,c2,c3 FROM ft2 WHERE CASE WHEN c1 > 990 THEN c1 END < 1000 ORDER BY c1;\n",
+   "offset": 426
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "SELECT c1,c2,c3 FROM ft2 WHERE CASE WHEN c1 > 990 THEN c1 END < 1000 ORDER BY c1;\n",
+   "offset": 430
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "\n-- Nested CASE\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT c1,c2,c3 FROM ft2 WHERE CASE CASE WHEN c2 > 0 THEN c2 END WHEN 100 THEN 601 WHEN c2 THEN c2 ELSE 0 END > 600 ORDER BY c1;\n",
+   "offset": 431
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "\nSELECT c1,c2,c3 FROM ft2 WHERE CASE CASE WHEN c2 > 0 THEN c2 END WHEN 100 THEN 601 WHEN c2 THEN c2 ELSE 0 END > 600 ORDER BY c1;\n",
+   "offset": 435
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "\n-- CASE arg WHEN\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE c1 > (CASE mod(c1, 4) WHEN 0 THEN 1 WHEN 2 THEN 50 ELSE 100 END);\n",
+   "offset": 437
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "\n-- CASE cannot be pushed down because of unshippable arg clause\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE c1 > (CASE random()::integer WHEN 0 THEN 1 WHEN 2 THEN 50 ELSE 100 END);\n",
+   "offset": 441
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "\n-- these are shippable\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE CASE c6 WHEN 'foo' THEN true ELSE c3 < 'bar' END;\n",
+   "offset": 445
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE CASE c3 WHEN c6 THEN true ELSE c3 < 'bar' END;\n",
+   "offset": 449
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "\n-- but this is not because of collation\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM ft1 WHERE CASE c3 COLLATE \"C\" WHEN c6 THEN true ELSE c3 < 'bar' END;\n",
+   "offset": 451
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "\n-- Test array type conversion pushdown\nSET plan_cache_mode = force_generic_plan;\n",
+   "offset": 455
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "PREPARE s(varchar[]) AS SELECT count(*) FROM ft2 WHERE c6 = ANY ($1);\n",
+   "offset": 458
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\nEXECUTE s(ARRAY['1','2']);\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "EXECUTE s(ARRAY['1','2']);\n",
+   "offset": 461
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "DEALLOCATE s;\n",
+   "offset": 462
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "RESET plan_cache_mode;\n",
+   "offset": 463
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "\n-- An ArrayCoerceExpr is pushed down only when its per-element coercion is\n-- a plain relabeling.  An element cast function, an I/O conversion, or a\n-- domain coercion is instead evaluated locally.\nCREATE TABLE loct_acx (id int, ta text[], f8 float8[], txt text[], t text, ia int[], vc varchar[]);\n",
+   "offset": 464
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "INSERT INTO loct_acx VALUES (1, '{12345}', '{0.30000000000000004}', '{0.3}', '5', '{5}', '{5}');\n",
+   "offset": 469
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "CREATE FOREIGN TABLE ft_acx (id int, ta text[], f8 float8[], txt text[], t text, ia int[], vc varchar[])\n  SERVER loopback OPTIONS (table_name 'loct_acx');\n",
+   "offset": 470
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "-- element coercion via a cast function: not shippable, stays local\nCREATE FUNCTION acx_text2int(text) RETURNS int\n  LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN length($1); END';\n",
+   "offset": 472
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "CREATE CAST (text AS integer) WITH FUNCTION acx_text2int(text);\n",
+   "offset": 475
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT id FROM ft_acx WHERE ta::int[] = ARRAY[5];\n",
+   "offset": 476
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "DROP CAST (text AS integer);\n",
+   "offset": 478
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "DROP FUNCTION acx_text2int(text);\n",
+   "offset": 479
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "-- implicit-format element coercion (a cast function): stays local, and the\n-- coercion is not silently dropped from an otherwise pushed-down qual\nCREATE CAST (integer AS text) WITH FUNCTION pg_catalog.to_hex(integer) AS IMPLICIT;\n",
+   "offset": 480
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT id FROM ft_acx WHERE t = ANY (ia);\n",
+   "offset": 483
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "DROP CAST (integer AS text);\n",
+   "offset": 485
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "-- element coercion via a GUC-sensitive I/O conversion: stays local, so the\n-- result matches local evaluation despite the forced remote extra_float_digits\nSET extra_float_digits = 0;\n",
+   "offset": 486
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT id FROM ft_acx WHERE f8::text[] = txt;\n",
+   "offset": 489
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "SELECT id FROM ft_acx WHERE f8::text[] = txt;\n",
+   "offset": 491
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "RESET extra_float_digits;\n",
+   "offset": 492
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "-- a plain relabeling element coercion (varchar[] to text[]) is still pushed down\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT id FROM ft_acx WHERE t = ANY (vc);\n",
+   "offset": 493
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "SELECT id FROM ft_acx WHERE t = ANY (vc);\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "DROP FOREIGN TABLE ft_acx;\n",
+   "offset": 497
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "DROP TABLE loct_acx;\n",
+   "offset": 498
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "\n-- a regconfig constant referring to this text search configuration\n-- is initially unshippable\nCREATE TEXT SEARCH CONFIGURATION public.custom_search\n  (COPY = pg_catalog.english);\n",
+   "offset": 499
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1\nWHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;\n",
+   "offset": 504
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1\nWHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;\n",
+   "offset": 507
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "-- but if it's in a shippable extension, it can be shipped\nALTER EXTENSION postgres_fdw ADD TEXT SEARCH CONFIGURATION public.custom_search;\n",
+   "offset": 509
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "-- however, that doesn't flush the shippability cache, so do a quick reconnect\n\\c -\n",
+   "offset": 511
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\nSELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1\nWHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;\n",
+   "offset": 513
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1\nWHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;\n",
+   "offset": 516
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "\n-- ===================================================================\n-- ORDER BY queries\n-- ===================================================================\n-- we should not push order by clause with volatile expressions or unsafe\n-- collations\nEXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT * FROM ft2 ORDER BY ft2.c1, random();\n",
+   "offset": 518
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "EXPLAIN (VERBOSE, COSTS OFF)\n\tSELECT * FROM ft2 ORDER BY ft2.c1, ft2.c3 collate \"C\";\n",
+   "offset": 526
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "\n-- Ensure we don't push ORDER BY expressions which are Consts at the UNION\n-- child level to the foreign server.\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM (\n    SELECT 1 AS type,c1 FROM ft1\n    UNION ALL\n    SELECT 2 AS type,c1 FROM ft2\n) a ORDER BY type,c1;\n",
+   "offset": 528
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM (\n    SELECT 1 AS type,c1 FROM ft1\n    UNION ALL\n    SELECT 2 AS type,c1 FROM ft2\n) a ORDER BY type;\n",
+   "offset": 537
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "\n-- Ensure the code works correctly when sort_pathkeys is empty due to\n-- a redundant pathkey.\nEXPLAIN (VERBOSE, COSTS OFF)\nSELECT * FROM (\n    (SELECT c1, c2 FROM ft1 WHERE c1 = 0 ORDER BY c1 LIMIT 1)\n    UNION\n    (SELECT c1, c2 FROM ft1 WHERE c1 = 0 ORDER BY c1)\n) a;\n",
+   "offset": 544
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/postgres_fdw/expected/postgres_fdw.out\", \"first_judged_line\": 544, \"judged_steps\": [200], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"prepare\", \"psql_variable\", \"set\"], \"set\": \"kcrash\", \"steps_lines\": [1, 552], \"test_file\": \"contrib/postgres_fdw/sql/postgres_fdw.sql\", \"unechoed_steps\": []}"
+}

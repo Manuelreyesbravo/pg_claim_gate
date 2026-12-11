@@ -1,0 +1,2655 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kcrash-d4d11940df94",
+ "source": {
+  "kind": "git",
+  "commit": "d4d11940df94ee13166dda70271ff3b97e43bc9b",
+  "date": "2024-11-25T09:07:30+02:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "crash: Remove the wrong assertion from match_orclause_to_indexcol()",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\nCREATE FUNCTION ttdummy ()\n    RETURNS trigger\n    AS :'regresslib'\n    LANGUAGE C;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- CREATE_INDEX\n-- Create ancillary data structures (i.e. indices)\n--\n\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "\n--\n-- BTREE\n--\nCREATE INDEX onek_unique1 ON onek USING btree(unique1 int4_ops);\n",
+   "\nCREATE INDEX IF NOT EXISTS onek_unique1 ON onek USING btree(unique1 int4_ops);\n",
+   "\nCREATE INDEX IF NOT EXISTS ON onek USING btree(unique1 int4_ops);\n",
+   "\nCREATE INDEX onek_unique2 ON onek USING btree(unique2 int4_ops);\n",
+   "\nCREATE INDEX onek_hundred ON onek USING btree(hundred int4_ops);\n",
+   "\nCREATE INDEX onek_stringu1 ON onek USING btree(stringu1 name_ops);\n",
+   "\nCREATE INDEX tenk1_unique1 ON tenk1 USING btree(unique1 int4_ops);\n",
+   "\nCREATE INDEX tenk1_unique2 ON tenk1 USING btree(unique2 int4_ops);\n",
+   "\nCREATE INDEX tenk1_hundred ON tenk1 USING btree(hundred int4_ops);\n",
+   "\nCREATE INDEX tenk1_thous_tenthous ON tenk1 (thousand, tenthous);\n",
+   "\nCREATE INDEX tenk2_unique1 ON tenk2 USING btree(unique1 int4_ops);\n",
+   "\nCREATE INDEX tenk2_unique2 ON tenk2 USING btree(unique2 int4_ops);\n",
+   "\nCREATE INDEX tenk2_hundred ON tenk2 USING btree(hundred int4_ops);\n",
+   "\nCREATE INDEX rix ON road USING btree (name text_ops);\n",
+   "\nCREATE INDEX iix ON ihighway USING btree (name text_ops);\n",
+   "\nCREATE INDEX six ON shighway USING btree (name text_ops);\n",
+   "\n-- test comments\nCOMMENT ON INDEX six_wrong IS 'bad index';\n",
+   "COMMENT ON INDEX six IS 'good index';\n",
+   "COMMENT ON INDEX six IS NULL;\n",
+   "\n--\n-- BTREE partial indices\n--\nCREATE INDEX onek2_u1_prtl ON onek2 USING btree(unique1 int4_ops)\n\twhere unique1 < 20 or unique1 > 980;\n",
+   "\nCREATE INDEX onek2_u2_prtl ON onek2 USING btree(unique2 int4_ops)\n\twhere stringu1 < 'B';\n",
+   "\nCREATE INDEX onek2_stu1_prtl ON onek2 USING btree(stringu1 name_ops)\n\twhere onek2.stringu1 >= 'J' and onek2.stringu1 < 'K';\n",
+   "\n--\n-- GiST (rtree-equivalent opclasses only)\n--\n\nCREATE TABLE slow_emp4000 (\n\thome_base\t box\n);\n",
+   "\nCREATE TABLE fast_emp4000 (\n\thome_base\t box\n);\n",
+   "\n\\set filename :abs_srcdir '/data/rect.data'\n",
+   "COPY slow_emp4000 FROM :'filename';\n",
+   "\nINSERT INTO fast_emp4000 SELECT * FROM slow_emp4000;\n",
+   "\nANALYZE slow_emp4000;\n",
+   "ANALYZE fast_emp4000;\n",
+   "\nCREATE INDEX grect2ind ON fast_emp4000 USING gist (home_base);\n",
+   "\n-- we want to work with a point_tbl that includes a null\nCREATE TEMP TABLE point_tbl AS SELECT * FROM public.point_tbl;\n",
+   "INSERT INTO POINT_TBL(f1) VALUES (NULL);\n",
+   "\nCREATE INDEX gpointind ON point_tbl USING gist (f1);\n",
+   "\nCREATE TEMP TABLE gpolygon_tbl AS\n    SELECT polygon(home_base) AS f1 FROM slow_emp4000;\n",
+   "INSERT INTO gpolygon_tbl VALUES ( '(1000,0,0,1000)' );\n",
+   "INSERT INTO gpolygon_tbl VALUES ( '(0,1000,1000,1000)' );\n",
+   "\nCREATE TEMP TABLE gcircle_tbl AS\n    SELECT circle(home_base) AS f1 FROM slow_emp4000;\n",
+   "\nCREATE INDEX ggpolygonind ON gpolygon_tbl USING gist (f1);\n",
+   "\nCREATE INDEX ggcircleind ON gcircle_tbl USING gist (f1);\n",
+   "\n--\n-- Test GiST indexes\n--\n\n-- get non-indexed results for comparison purposes\n\nSET enable_seqscan = ON;\n",
+   "SET enable_indexscan = OFF;\n",
+   "SET enable_bitmapscan = OFF;\n",
+   "\nSELECT * FROM fast_emp4000\n    WHERE home_base <@ '(200,200),(2000,1000)'::box\n    ORDER BY (home_base[0])[0];\n",
+   "\nSELECT count(*) FROM fast_emp4000 WHERE home_base && '(1000,1000,0,0)'::box;\n",
+   "\nSELECT count(*) FROM fast_emp4000 WHERE home_base IS NULL;\n",
+   "\nSELECT count(*) FROM gpolygon_tbl WHERE f1 && '(1000,1000,0,0)'::polygon;\n",
+   "\nSELECT count(*) FROM gcircle_tbl WHERE f1 && '<(500,500),500>'::circle;\n",
+   "\nSELECT count(*) FROM point_tbl WHERE f1 <@ box '(0,0,100,100)';\n",
+   "\nSELECT count(*) FROM point_tbl WHERE box '(0,0,100,100)' @> f1;\n",
+   "\nSELECT count(*) FROM point_tbl WHERE f1 <@ polygon '(0,0),(0,100),(100,100),(50,50),(100,0),(0,0)';\n",
+   "\nSELECT count(*) FROM point_tbl WHERE f1 <@ circle '<(50,50),50>';\n",
+   "\nSELECT count(*) FROM point_tbl p WHERE p.f1 << '(0.0, 0.0)';\n",
+   "\nSELECT count(*) FROM point_tbl p WHERE p.f1 >> '(0.0, 0.0)';\n",
+   "\nSELECT count(*) FROM point_tbl p WHERE p.f1 <<| '(0.0, 0.0)';\n",
+   "\nSELECT count(*) FROM point_tbl p WHERE p.f1 |>> '(0.0, 0.0)';\n",
+   "\nSELECT count(*) FROM point_tbl p WHERE p.f1 ~= '(-5, -12)';\n",
+   "\nSELECT * FROM point_tbl ORDER BY f1 <-> '0,1';\n",
+   "\nSELECT * FROM point_tbl WHERE f1 IS NULL;\n",
+   "\nSELECT * FROM point_tbl WHERE f1 IS NOT NULL ORDER BY f1 <-> '0,1';\n",
+   "\nSELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "\nSELECT * FROM gpolygon_tbl ORDER BY f1 <-> '(0,0)'::point LIMIT 10;\n",
+   "\nSELECT circle_center(f1), round(radius(f1)) as radius FROM gcircle_tbl ORDER BY f1 <-> '(200,300)'::point LIMIT 10;\n",
+   "\n-- Now check the results from plain indexscan\nSET enable_seqscan = OFF;\n",
+   "SET enable_indexscan = ON;\n",
+   "SET enable_bitmapscan = OFF;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT * FROM fast_emp4000\n    WHERE home_base <@ '(200,200),(2000,1000)'::box\n    ORDER BY (home_base[0])[0];\n",
+   "SELECT * FROM fast_emp4000\n    WHERE home_base <@ '(200,200),(2000,1000)'::box\n    ORDER BY (home_base[0])[0];\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM fast_emp4000 WHERE home_base && '(1000,1000,0,0)'::box;\n",
+   "SELECT count(*) FROM fast_emp4000 WHERE home_base && '(1000,1000,0,0)'::box;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM fast_emp4000 WHERE home_base IS NULL;\n",
+   "SELECT count(*) FROM fast_emp4000 WHERE home_base IS NULL;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM gpolygon_tbl WHERE f1 && '(1000,1000,0,0)'::polygon;\n",
+   "SELECT count(*) FROM gpolygon_tbl WHERE f1 && '(1000,1000,0,0)'::polygon;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM gcircle_tbl WHERE f1 && '<(500,500),500>'::circle;\n",
+   "SELECT count(*) FROM gcircle_tbl WHERE f1 && '<(500,500),500>'::circle;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl WHERE f1 <@ box '(0,0,100,100)';\n",
+   "SELECT count(*) FROM point_tbl WHERE f1 <@ box '(0,0,100,100)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl WHERE box '(0,0,100,100)' @> f1;\n",
+   "SELECT count(*) FROM point_tbl WHERE box '(0,0,100,100)' @> f1;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl WHERE f1 <@ polygon '(0,0),(0,100),(100,100),(50,50),(100,0),(0,0)';\n",
+   "SELECT count(*) FROM point_tbl WHERE f1 <@ polygon '(0,0),(0,100),(100,100),(50,50),(100,0),(0,0)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl WHERE f1 <@ circle '<(50,50),50>';\n",
+   "SELECT count(*) FROM point_tbl WHERE f1 <@ circle '<(50,50),50>';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 << '(0.0, 0.0)';\n",
+   "SELECT count(*) FROM point_tbl p WHERE p.f1 << '(0.0, 0.0)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 >> '(0.0, 0.0)';\n",
+   "SELECT count(*) FROM point_tbl p WHERE p.f1 >> '(0.0, 0.0)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 <<| '(0.0, 0.0)';\n",
+   "SELECT count(*) FROM point_tbl p WHERE p.f1 <<| '(0.0, 0.0)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 |>> '(0.0, 0.0)';\n",
+   "SELECT count(*) FROM point_tbl p WHERE p.f1 |>> '(0.0, 0.0)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 ~= '(-5, -12)';\n",
+   "SELECT count(*) FROM point_tbl p WHERE p.f1 ~= '(-5, -12)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl ORDER BY f1 <-> '0,1';\n",
+   "SELECT * FROM point_tbl ORDER BY f1 <-> '0,1';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl WHERE f1 IS NULL;\n",
+   "SELECT * FROM point_tbl WHERE f1 IS NULL;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl WHERE f1 IS NOT NULL ORDER BY f1 <-> '0,1';\n",
+   "SELECT * FROM point_tbl WHERE f1 IS NOT NULL ORDER BY f1 <-> '0,1';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "SELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT * FROM gpolygon_tbl ORDER BY f1 <-> '(0,0)'::point LIMIT 10;\n",
+   "SELECT * FROM gpolygon_tbl ORDER BY f1 <-> '(0,0)'::point LIMIT 10;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT circle_center(f1), round(radius(f1)) as radius FROM gcircle_tbl ORDER BY f1 <-> '(200,300)'::point LIMIT 10;\n",
+   "SELECT circle_center(f1), round(radius(f1)) as radius FROM gcircle_tbl ORDER BY f1 <-> '(200,300)'::point LIMIT 10;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT point(x,x), (SELECT f1 FROM gpolygon_tbl ORDER BY f1 <-> point(x,x) LIMIT 1) as c FROM generate_series(0,10,1) x;\n",
+   "SELECT point(x,x), (SELECT f1 FROM gpolygon_tbl ORDER BY f1 <-> point(x,x) LIMIT 1) as c FROM generate_series(0,10,1) x;\n",
+   "\n-- Now check the results from bitmap indexscan\nSET enable_seqscan = OFF;\n",
+   "SET enable_indexscan = OFF;\n",
+   "SET enable_bitmapscan = ON;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "SELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "\nRESET enable_seqscan;\n",
+   "RESET enable_indexscan;\n",
+   "RESET enable_bitmapscan;\n",
+   "\n--\n-- GIN over int[] and text[]\n--\n-- Note: GIN currently supports only bitmap scans, not plain indexscans\n--\n\nCREATE TABLE array_index_op_test (\n\tseqno\t\tint4,\n\ti\t\t\tint4[],\n\tt\t\t\ttext[]\n);\n",
+   "\n\\set filename :abs_srcdir '/data/array.data'\n",
+   "COPY array_index_op_test FROM :'filename';\n",
+   "ANALYZE array_index_op_test;\n",
+   "\nSELECT * FROM array_index_op_test WHERE i = '{NULL}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i @> '{NULL}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i && '{NULL}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i <@ '{NULL}' ORDER BY seqno;\n",
+   "\nSET enable_seqscan = OFF;\n",
+   "SET enable_indexscan = OFF;\n",
+   "SET enable_bitmapscan = ON;\n",
+   "\nCREATE INDEX intarrayidx ON array_index_op_test USING gin (i);\n",
+   "\nexplain (costs off)\nSELECT * FROM array_index_op_test WHERE i @> '{32}' ORDER BY seqno;\n",
+   "\nSELECT * FROM array_index_op_test WHERE i @> '{32}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i && '{32}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i @> '{17}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i && '{17}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i @> '{32,17}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i && '{32,17}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i <@ '{38,34,32,89}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i = '{47,77}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i = '{}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i @> '{}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i && '{}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i <@ '{}' ORDER BY seqno;\n",
+   "\nCREATE INDEX textarrayidx ON array_index_op_test USING gin (t);\n",
+   "\nexplain (costs off)\nSELECT * FROM array_index_op_test WHERE t @> '{AAAAAAAA72908}' ORDER BY seqno;\n",
+   "\nSELECT * FROM array_index_op_test WHERE t @> '{AAAAAAAA72908}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t && '{AAAAAAAA72908}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t @> '{AAAAAAAAAA646}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t && '{AAAAAAAAAA646}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t @> '{AAAAAAAA72908,AAAAAAAAAA646}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t && '{AAAAAAAA72908,AAAAAAAAAA646}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t <@ '{AAAAAAAA72908,AAAAAAAAAAAAAAAAAAA17075,AA88409,AAAAAAAAAAAAAAAAAA36842,AAAAAAA48038,AAAAAAAAAAAAAA10611}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t = '{AAAAAAAAAA646,A87088}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t = '{}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t @> '{}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t && '{}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t <@ '{}' ORDER BY seqno;\n",
+   "\n-- And try it with a multicolumn GIN index\n\nDROP INDEX intarrayidx, textarrayidx;\n",
+   "\nCREATE INDEX botharrayidx ON array_index_op_test USING gin (i, t);\n",
+   "\nSELECT * FROM array_index_op_test WHERE i @> '{32}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i && '{32}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t @> '{AAAAAAA80240}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t && '{AAAAAAA80240}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i @> '{32}' AND t && '{AAAAAAA80240}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE i && '{32}' AND t @> '{AAAAAAA80240}' ORDER BY seqno;\n",
+   "SELECT * FROM array_index_op_test WHERE t = '{}' ORDER BY seqno;\n",
+   "\nRESET enable_seqscan;\n",
+   "RESET enable_indexscan;\n",
+   "RESET enable_bitmapscan;\n",
+   "\n--\n-- Try a GIN index with a lot of items with same key. (GIN creates a posting\n-- tree when there are enough duplicates)\n--\nCREATE TABLE array_gin_test (a int[]);\n",
+   "\nINSERT INTO array_gin_test SELECT ARRAY[1, g%5, g] FROM generate_series(1, 10000) g;\n",
+   "\nCREATE INDEX array_gin_test_idx ON array_gin_test USING gin (a);\n",
+   "\nSELECT COUNT(*) FROM array_gin_test WHERE a @> '{2}';\n",
+   "\nDROP TABLE array_gin_test;\n",
+   "\n--\n-- Test GIN index's reloptions\n--\nCREATE INDEX gin_relopts_test ON array_index_op_test USING gin (i)\n  WITH (FASTUPDATE=on, GIN_PENDING_LIST_LIMIT=128);\n",
+   "\\d+ gin_relopts_test\n",
+   "\n--\n-- HASH\n--\nCREATE UNLOGGED TABLE unlogged_hash_table (id int4);\n",
+   "CREATE INDEX unlogged_hash_index ON unlogged_hash_table USING hash (id int4_ops);\n",
+   "DROP TABLE unlogged_hash_table;\n",
+   "\n-- CREATE INDEX hash_ovfl_index ON hash_ovfl_heap USING hash (x int4_ops);\n\n-- Test hash index build tuplesorting.  Force hash tuplesort using low\n-- maintenance_work_mem setting and fillfactor:\nSET maintenance_work_mem = '1MB';\n",
+   "CREATE INDEX hash_tuplesort_idx ON tenk1 USING hash (stringu1 name_ops) WITH (fillfactor = 10);\n",
+   "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM tenk1 WHERE stringu1 = 'TVAAAA';\n",
+   "SELECT count(*) FROM tenk1 WHERE stringu1 = 'TVAAAA';\n",
+   "DROP INDEX hash_tuplesort_idx;\n",
+   "RESET maintenance_work_mem;\n",
+   "\n\n--\n-- Test unique null behavior\n--\nCREATE TABLE unique_tbl (i int, t text);\n",
+   "\nCREATE UNIQUE INDEX unique_idx1 ON unique_tbl (i) NULLS DISTINCT;\n",
+   "CREATE UNIQUE INDEX unique_idx2 ON unique_tbl (i) NULLS NOT DISTINCT;\n",
+   "\nINSERT INTO unique_tbl VALUES (1, 'one');\n",
+   "INSERT INTO unique_tbl VALUES (2, 'two');\n",
+   "INSERT INTO unique_tbl VALUES (3, 'three');\n",
+   "INSERT INTO unique_tbl VALUES (4, 'four');\n",
+   "INSERT INTO unique_tbl VALUES (5, 'one');\n",
+   "INSERT INTO unique_tbl (t) VALUES ('six');\n",
+   "INSERT INTO unique_tbl (t) VALUES ('seven');  -- error from unique_idx2\n",
+   "\nDROP INDEX unique_idx1, unique_idx2;\n",
+   "\nINSERT INTO unique_tbl (t) VALUES ('seven');\n",
+   "\n-- build indexes on filled table\nCREATE UNIQUE INDEX unique_idx3 ON unique_tbl (i) NULLS DISTINCT;  -- ok\n",
+   "CREATE UNIQUE INDEX unique_idx4 ON unique_tbl (i) NULLS NOT DISTINCT;  -- error\n",
+   "\nDELETE FROM unique_tbl WHERE t = 'seven';\n",
+   "\nCREATE UNIQUE INDEX unique_idx4 ON unique_tbl (i) NULLS NOT DISTINCT;  -- ok now\n",
+   "\n\\d unique_tbl\n",
+   "\\d unique_idx3\n",
+   "\\d unique_idx4\n",
+   "SELECT pg_get_indexdef('unique_idx3'::regclass);\n",
+   "SELECT pg_get_indexdef('unique_idx4'::regclass);\n",
+   "\nDROP TABLE unique_tbl;\n",
+   "\n\n--\n-- Test functional index\n--\nCREATE TABLE func_index_heap (f1 text, f2 text);\n",
+   "CREATE UNIQUE INDEX func_index_index on func_index_heap (textcat(f1,f2));\n",
+   "\nINSERT INTO func_index_heap VALUES('ABC','DEF');\n",
+   "INSERT INTO func_index_heap VALUES('AB','CDEFG');\n",
+   "INSERT INTO func_index_heap VALUES('QWE','RTY');\n",
+   "-- this should fail because of unique index:\nINSERT INTO func_index_heap VALUES('ABCD', 'EF');\n",
+   "-- but this shouldn't:\nINSERT INTO func_index_heap VALUES('QWERTY');\n",
+   "\n-- while we're here, see that the metadata looks sane\n\\d func_index_heap\n",
+   "\\d func_index_index\n",
+   "\n\n--\n-- Same test, expressional index\n--\nDROP TABLE func_index_heap;\n",
+   "CREATE TABLE func_index_heap (f1 text, f2 text);\n",
+   "CREATE UNIQUE INDEX func_index_index on func_index_heap ((f1 || f2) text_ops);\n",
+   "\nINSERT INTO func_index_heap VALUES('ABC','DEF');\n",
+   "INSERT INTO func_index_heap VALUES('AB','CDEFG');\n",
+   "INSERT INTO func_index_heap VALUES('QWE','RTY');\n",
+   "-- this should fail because of unique index:\nINSERT INTO func_index_heap VALUES('ABCD', 'EF');\n",
+   "-- but this shouldn't:\nINSERT INTO func_index_heap VALUES('QWERTY');\n",
+   "\n-- while we're here, see that the metadata looks sane\n\\d func_index_heap\n",
+   "\\d func_index_index\n",
+   "\n-- this should fail because of unsafe column type (anonymous record)\ncreate index on func_index_heap ((f1 || f2), (row(f1, f2)));\n",
+   "\n\n--\n-- Test unique index with included columns\n--\nCREATE TABLE covering_index_heap (f1 int, f2 int, f3 text);\n",
+   "CREATE UNIQUE INDEX covering_index_index on covering_index_heap (f1,f2) INCLUDE(f3);\n",
+   "\nINSERT INTO covering_index_heap VALUES(1,1,'AAA');\n",
+   "INSERT INTO covering_index_heap VALUES(1,2,'AAA');\n",
+   "-- this should fail because of unique index on f1,f2:\nINSERT INTO covering_index_heap VALUES(1,2,'BBB');\n",
+   "-- and this shouldn't:\nINSERT INTO covering_index_heap VALUES(1,4,'AAA');\n",
+   "-- Try to build index on table that already contains data\nCREATE UNIQUE INDEX covering_pkey on covering_index_heap (f1,f2) INCLUDE(f3);\n",
+   "-- Try to use existing covering index as primary key\nALTER TABLE covering_index_heap ADD CONSTRAINT covering_pkey PRIMARY KEY USING INDEX\ncovering_pkey;\n",
+   "DROP TABLE covering_index_heap;\n",
+   "\n--\n-- Try some concurrent index builds\n--\n-- Unfortunately this only tests about half the code paths because there are\n-- no concurrent updates happening to the table at the same time.\n\nCREATE TABLE concur_heap (f1 text, f2 text);\n",
+   "-- empty table\nCREATE INDEX CONCURRENTLY concur_index1 ON concur_heap(f2,f1);\n",
+   "CREATE INDEX CONCURRENTLY IF NOT EXISTS concur_index1 ON concur_heap(f2,f1);\n",
+   "INSERT INTO concur_heap VALUES  ('a','b');\n",
+   "INSERT INTO concur_heap VALUES  ('b','b');\n",
+   "-- unique index\nCREATE UNIQUE INDEX CONCURRENTLY concur_index2 ON concur_heap(f1);\n",
+   "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS concur_index2 ON concur_heap(f1);\n",
+   "-- check if constraint is set up properly to be enforced\nINSERT INTO concur_heap VALUES ('b','x');\n",
+   "-- check if constraint is enforced properly at build time\nCREATE UNIQUE INDEX CONCURRENTLY concur_index3 ON concur_heap(f2);\n",
+   "-- test that expression indexes and partial indexes work concurrently\nCREATE INDEX CONCURRENTLY concur_index4 on concur_heap(f2) WHERE f1='a';\n",
+   "CREATE INDEX CONCURRENTLY concur_index5 on concur_heap(f2) WHERE f1='x';\n",
+   "-- here we also check that you can default the index name\nCREATE INDEX CONCURRENTLY on concur_heap((f2||f1));\n",
+   "-- You can't do a concurrent index build in a transaction\nBEGIN;\n",
+   "CREATE INDEX CONCURRENTLY concur_index7 ON concur_heap(f1);\n",
+   "COMMIT;\n",
+   "-- test where predicate is able to do a transactional update during\n-- a concurrent build before switching pg_index state flags.\nCREATE FUNCTION predicate_stable() RETURNS bool IMMUTABLE\nLANGUAGE plpgsql AS $$\nBEGIN\n  EXECUTE 'SELECT txid_current()';\n  RETURN true;\nEND; $$;\n",
+   "CREATE INDEX CONCURRENTLY concur_index8 ON concur_heap (f1)\n  WHERE predicate_stable();\n",
+   "DROP INDEX concur_index8;\n",
+   "DROP FUNCTION predicate_stable();\n",
+   "\n-- But you can do a regular index build in a transaction\nBEGIN;\n",
+   "CREATE INDEX std_index on concur_heap(f2);\n",
+   "COMMIT;\n",
+   "\n-- Failed builds are left invalid by VACUUM FULL, fixed by REINDEX\nVACUUM FULL concur_heap;\n",
+   "REINDEX TABLE concur_heap;\n",
+   "DELETE FROM concur_heap WHERE f1 = 'b';\n",
+   "VACUUM FULL concur_heap;\n",
+   "\\d concur_heap\n",
+   "REINDEX TABLE concur_heap;\n",
+   "\\d concur_heap\n",
+   "\n-- Temporary tables with concurrent builds and on-commit actions\n-- CONCURRENTLY used with CREATE INDEX and DROP INDEX is ignored.\n-- PRESERVE ROWS, the default.\nCREATE TEMP TABLE concur_temp (f1 int, f2 text)\n  ON COMMIT PRESERVE ROWS;\n",
+   "INSERT INTO concur_temp VALUES (1, 'foo'), (2, 'bar');\n",
+   "CREATE INDEX CONCURRENTLY concur_temp_ind ON concur_temp(f1);\n",
+   "DROP INDEX CONCURRENTLY concur_temp_ind;\n",
+   "DROP TABLE concur_temp;\n",
+   "-- ON COMMIT DROP\nBEGIN;\n",
+   "CREATE TEMP TABLE concur_temp (f1 int, f2 text)\n  ON COMMIT DROP;\n",
+   "INSERT INTO concur_temp VALUES (1, 'foo'), (2, 'bar');\n",
+   "-- Fails when running in a transaction.\nCREATE INDEX CONCURRENTLY concur_temp_ind ON concur_temp(f1);\n",
+   "COMMIT;\n",
+   "-- ON COMMIT DELETE ROWS\nCREATE TEMP TABLE concur_temp (f1 int, f2 text)\n  ON COMMIT DELETE ROWS;\n",
+   "INSERT INTO concur_temp VALUES (1, 'foo'), (2, 'bar');\n",
+   "CREATE INDEX CONCURRENTLY concur_temp_ind ON concur_temp(f1);\n",
+   "DROP INDEX CONCURRENTLY concur_temp_ind;\n",
+   "DROP TABLE concur_temp;\n",
+   "\n--\n-- Try some concurrent index drops\n--\nDROP INDEX CONCURRENTLY \"concur_index2\";\t\t\t\t-- works\n",
+   "DROP INDEX CONCURRENTLY IF EXISTS \"concur_index2\";\t\t-- notice\n",
+   "\n-- failures\nDROP INDEX CONCURRENTLY \"concur_index2\", \"concur_index3\";\n",
+   "BEGIN;\n",
+   "DROP INDEX CONCURRENTLY \"concur_index5\";\n",
+   "ROLLBACK;\n",
+   "\n-- successes\nDROP INDEX CONCURRENTLY IF EXISTS \"concur_index3\";\n",
+   "DROP INDEX CONCURRENTLY \"concur_index4\";\n",
+   "DROP INDEX CONCURRENTLY \"concur_index5\";\n",
+   "DROP INDEX CONCURRENTLY \"concur_index1\";\n",
+   "DROP INDEX CONCURRENTLY \"concur_heap_expr_idx\";\n",
+   "\n\\d concur_heap\n",
+   "\nDROP TABLE concur_heap;\n",
+   "\n--\n-- Test ADD CONSTRAINT USING INDEX\n--\n\nCREATE TABLE cwi_test( a int , b varchar(10), c char);\n",
+   "\n-- add some data so that all tests have something to work with.\n\nINSERT INTO cwi_test VALUES(1, 2), (3, 4), (5, 6);\n",
+   "\nCREATE UNIQUE INDEX cwi_uniq_idx ON cwi_test(a , b);\n",
+   "ALTER TABLE cwi_test ADD primary key USING INDEX cwi_uniq_idx;\n",
+   "\n\\d cwi_test\n",
+   "\\d cwi_uniq_idx\n",
+   "\nCREATE UNIQUE INDEX cwi_uniq2_idx ON cwi_test(b , a);\n",
+   "ALTER TABLE cwi_test DROP CONSTRAINT cwi_uniq_idx,\n\tADD CONSTRAINT cwi_replaced_pkey PRIMARY KEY\n\t\tUSING INDEX cwi_uniq2_idx;\n",
+   "\n\\d cwi_test\n",
+   "\\d cwi_replaced_pkey\n",
+   "\nDROP INDEX cwi_replaced_pkey;\t-- Should fail; a constraint depends on it\n",
+   "\n-- Check that non-default index options are rejected\nCREATE UNIQUE INDEX cwi_uniq3_idx ON cwi_test(a desc);\n",
+   "ALTER TABLE cwi_test ADD UNIQUE USING INDEX cwi_uniq3_idx;  -- fail\n",
+   "CREATE UNIQUE INDEX cwi_uniq4_idx ON cwi_test(b collate \"POSIX\");\n",
+   "ALTER TABLE cwi_test ADD UNIQUE USING INDEX cwi_uniq4_idx;  -- fail\n",
+   "\nDROP TABLE cwi_test;\n",
+   "\n-- ADD CONSTRAINT USING INDEX is forbidden on partitioned tables\nCREATE TABLE cwi_test(a int) PARTITION BY hash (a);\n",
+   "create unique index on cwi_test (a);\n",
+   "alter table cwi_test add primary key using index cwi_test_a_idx ;\n",
+   "DROP TABLE cwi_test;\n",
+   "\n-- PRIMARY KEY constraint cannot be backed by a NULLS NOT DISTINCT index\nCREATE TABLE cwi_test(a int, b int);\n",
+   "CREATE UNIQUE INDEX cwi_a_nnd ON cwi_test (a) NULLS NOT DISTINCT;\n",
+   "ALTER TABLE cwi_test ADD PRIMARY KEY USING INDEX cwi_a_nnd;\n",
+   "DROP TABLE cwi_test;\n",
+   "\n--\n-- Check handling of indexes on system columns\n--\nCREATE TABLE syscol_table (a INT);\n",
+   "\n-- System columns cannot be indexed\nCREATE INDEX ON syscolcol_table (ctid);\n",
+   "\n-- nor used in expressions\nCREATE INDEX ON syscol_table ((ctid >= '(1000,0)'));\n",
+   "\n-- nor used in predicates\nCREATE INDEX ON syscol_table (a) WHERE ctid >= '(1000,0)';\n",
+   "\nDROP TABLE syscol_table;\n",
+   "\n--\n-- Tests for IS NULL/IS NOT NULL with b-tree indexes\n--\n\nCREATE TABLE onek_with_null AS SELECT unique1, unique2 FROM onek;\n",
+   "INSERT INTO onek_with_null (unique1,unique2) VALUES (NULL, -1), (NULL, NULL);\n",
+   "CREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2,unique1);\n",
+   "\nSET enable_seqscan = OFF;\n",
+   "SET enable_indexscan = ON;\n",
+   "SET enable_bitmapscan = ON;\n",
+   "\nSELECT count(*) FROM onek_with_null WHERE unique1 IS NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NOT NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL AND unique1 > 500;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique1 > 500;\n",
+   "\nDROP INDEX onek_nulltest;\n",
+   "\nCREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2 desc,unique1);\n",
+   "\nSELECT count(*) FROM onek_with_null WHERE unique1 IS NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NOT NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL AND unique1 > 500;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique1 > 500;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IN (-1, 0, 1);\n",
+   "\nDROP INDEX onek_nulltest;\n",
+   "\nCREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2 desc nulls last,unique1);\n",
+   "\nSELECT count(*) FROM onek_with_null WHERE unique1 IS NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NOT NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL AND unique1 > 500;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique1 > 500;\n",
+   "\nDROP INDEX onek_nulltest;\n",
+   "\nCREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2  nulls first,unique1);\n",
+   "\nSELECT count(*) FROM onek_with_null WHERE unique1 IS NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NOT NULL;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL AND unique1 > 500;\n",
+   "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique1 > 500;\n",
+   "\nDROP INDEX onek_nulltest;\n",
+   "\n-- Check initial-positioning logic too\n\nCREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2);\n",
+   "\nSET enable_seqscan = OFF;\n",
+   "SET enable_indexscan = ON;\n",
+   "SET enable_bitmapscan = OFF;\n",
+   "\nSELECT unique1, unique2 FROM onek_with_null\n  ORDER BY unique2 LIMIT 2;\n",
+   "SELECT unique1, unique2 FROM onek_with_null WHERE unique2 >= -1\n  ORDER BY unique2 LIMIT 2;\n",
+   "SELECT unique1, unique2 FROM onek_with_null WHERE unique2 >= 0\n  ORDER BY unique2 LIMIT 2;\n",
+   "\nSELECT unique1, unique2 FROM onek_with_null\n  ORDER BY unique2 DESC LIMIT 2;\n",
+   "SELECT unique1, unique2 FROM onek_with_null WHERE unique2 >= -1\n  ORDER BY unique2 DESC LIMIT 2;\n",
+   "SELECT unique1, unique2 FROM onek_with_null WHERE unique2 < 999\n  ORDER BY unique2 DESC LIMIT 2;\n",
+   "\nRESET enable_seqscan;\n",
+   "RESET enable_indexscan;\n",
+   "RESET enable_bitmapscan;\n",
+   "\nDROP TABLE onek_with_null;\n",
+   "\n--\n-- Check bitmap index path planning\n--\n\nEXPLAIN (COSTS OFF)\nSELECT * FROM tenk1\n  WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3 OR tenthous = 42 OR tenthous = 0);\n",
+   "SELECT * FROM tenk1\n  WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3 OR tenthous = 42 OR tenthous = 0);\n"
+  ]
+ },
+ "oracle": {
+  "kind": "crash"
+ },
+ "claimed": {
+  "fixed_by": "d4d11940df94ee13166dda70271ff3b97e43bc9b",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- CREATE_INDEX\n-- Create ancillary data structures (i.e. indices)\n--\n\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n--\n-- BTREE\n--\nCREATE INDEX onek_unique1 ON onek USING btree(unique1 int4_ops);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE INDEX IF NOT EXISTS onek_unique1 ON onek USING btree(unique1 int4_ops);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE INDEX IF NOT EXISTS ON onek USING btree(unique1 int4_ops);\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nCREATE INDEX onek_unique2 ON onek USING btree(unique2 int4_ops);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nCREATE INDEX onek_hundred ON onek USING btree(hundred int4_ops);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nCREATE INDEX onek_stringu1 ON onek USING btree(stringu1 name_ops);\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nCREATE INDEX tenk1_unique1 ON tenk1 USING btree(unique1 int4_ops);\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nCREATE INDEX tenk1_unique2 ON tenk1 USING btree(unique2 int4_ops);\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nCREATE INDEX tenk1_hundred ON tenk1 USING btree(hundred int4_ops);\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nCREATE INDEX tenk1_thous_tenthous ON tenk1 (thousand, tenthous);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nCREATE INDEX tenk2_unique1 ON tenk2 USING btree(unique1 int4_ops);\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nCREATE INDEX tenk2_unique2 ON tenk2 USING btree(unique2 int4_ops);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nCREATE INDEX tenk2_hundred ON tenk2 USING btree(hundred int4_ops);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nCREATE INDEX rix ON road USING btree (name text_ops);\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nCREATE INDEX iix ON ihighway USING btree (name text_ops);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nCREATE INDEX six ON shighway USING btree (name text_ops);\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- test comments\nCOMMENT ON INDEX six_wrong IS 'bad index';\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "COMMENT ON INDEX six IS 'good index';\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "COMMENT ON INDEX six IS NULL;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\n--\n-- BTREE partial indices\n--\nCREATE INDEX onek2_u1_prtl ON onek2 USING btree(unique1 int4_ops)\n\twhere unique1 < 20 or unique1 > 980;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\nCREATE INDEX onek2_u2_prtl ON onek2 USING btree(unique2 int4_ops)\n\twhere stringu1 < 'B';\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nCREATE INDEX onek2_stu1_prtl ON onek2 USING btree(stringu1 name_ops)\n\twhere onek2.stringu1 >= 'J' and onek2.stringu1 < 'K';\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n--\n-- GiST (rtree-equivalent opclasses only)\n--\n\nCREATE TABLE slow_emp4000 (\n\thome_base\t box\n);\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nCREATE TABLE fast_emp4000 (\n\thome_base\t box\n);\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n\\set filename :abs_srcdir '/data/rect.data'\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "COPY slow_emp4000 FROM :'filename';\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nINSERT INTO fast_emp4000 SELECT * FROM slow_emp4000;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nANALYZE slow_emp4000;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "ANALYZE fast_emp4000;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nCREATE INDEX grect2ind ON fast_emp4000 USING gist (home_base);\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- we want to work with a point_tbl that includes a null\nCREATE TEMP TABLE point_tbl AS SELECT * FROM public.point_tbl;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "INSERT INTO POINT_TBL(f1) VALUES (NULL);\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nCREATE INDEX gpointind ON point_tbl USING gist (f1);\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nCREATE TEMP TABLE gpolygon_tbl AS\n    SELECT polygon(home_base) AS f1 FROM slow_emp4000;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "INSERT INTO gpolygon_tbl VALUES ( '(1000,0,0,1000)' );\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "INSERT INTO gpolygon_tbl VALUES ( '(0,1000,1000,1000)' );\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nCREATE TEMP TABLE gcircle_tbl AS\n    SELECT circle(home_base) AS f1 FROM slow_emp4000;\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nCREATE INDEX ggpolygonind ON gpolygon_tbl USING gist (f1);\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nCREATE INDEX ggcircleind ON gcircle_tbl USING gist (f1);\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n--\n-- Test GiST indexes\n--\n\n-- get non-indexed results for comparison purposes\n\nSET enable_seqscan = ON;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SET enable_indexscan = OFF;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SET enable_bitmapscan = OFF;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nSELECT * FROM fast_emp4000\n    WHERE home_base <@ '(200,200),(2000,1000)'::box\n    ORDER BY (home_base[0])[0];\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nSELECT count(*) FROM fast_emp4000 WHERE home_base && '(1000,1000,0,0)'::box;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\nSELECT count(*) FROM fast_emp4000 WHERE home_base IS NULL;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nSELECT count(*) FROM gpolygon_tbl WHERE f1 && '(1000,1000,0,0)'::polygon;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nSELECT count(*) FROM gcircle_tbl WHERE f1 && '<(500,500),500>'::circle;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nSELECT count(*) FROM point_tbl WHERE f1 <@ box '(0,0,100,100)';\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nSELECT count(*) FROM point_tbl WHERE box '(0,0,100,100)' @> f1;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nSELECT count(*) FROM point_tbl WHERE f1 <@ polygon '(0,0),(0,100),(100,100),(50,50),(100,0),(0,0)';\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\nSELECT count(*) FROM point_tbl WHERE f1 <@ circle '<(50,50),50>';\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nSELECT count(*) FROM point_tbl p WHERE p.f1 << '(0.0, 0.0)';\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nSELECT count(*) FROM point_tbl p WHERE p.f1 >> '(0.0, 0.0)';\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nSELECT count(*) FROM point_tbl p WHERE p.f1 <<| '(0.0, 0.0)';\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nSELECT count(*) FROM point_tbl p WHERE p.f1 |>> '(0.0, 0.0)';\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nSELECT count(*) FROM point_tbl p WHERE p.f1 ~= '(-5, -12)';\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\nSELECT * FROM point_tbl ORDER BY f1 <-> '0,1';\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nSELECT * FROM point_tbl WHERE f1 IS NULL;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\nSELECT * FROM point_tbl WHERE f1 IS NOT NULL ORDER BY f1 <-> '0,1';\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nSELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nSELECT * FROM gpolygon_tbl ORDER BY f1 <-> '(0,0)'::point LIMIT 10;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nSELECT circle_center(f1), round(radius(f1)) as radius FROM gcircle_tbl ORDER BY f1 <-> '(200,300)'::point LIMIT 10;\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\n-- Now check the results from plain indexscan\nSET enable_seqscan = OFF;\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SET enable_indexscan = ON;\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "SET enable_bitmapscan = OFF;\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT * FROM fast_emp4000\n    WHERE home_base <@ '(200,200),(2000,1000)'::box\n    ORDER BY (home_base[0])[0];\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "SELECT * FROM fast_emp4000\n    WHERE home_base <@ '(200,200),(2000,1000)'::box\n    ORDER BY (home_base[0])[0];\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM fast_emp4000 WHERE home_base && '(1000,1000,0,0)'::box;\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT count(*) FROM fast_emp4000 WHERE home_base && '(1000,1000,0,0)'::box;\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM fast_emp4000 WHERE home_base IS NULL;\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT count(*) FROM fast_emp4000 WHERE home_base IS NULL;\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM gpolygon_tbl WHERE f1 && '(1000,1000,0,0)'::polygon;\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "SELECT count(*) FROM gpolygon_tbl WHERE f1 && '(1000,1000,0,0)'::polygon;\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM gcircle_tbl WHERE f1 && '<(500,500),500>'::circle;\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SELECT count(*) FROM gcircle_tbl WHERE f1 && '<(500,500),500>'::circle;\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl WHERE f1 <@ box '(0,0,100,100)';\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT count(*) FROM point_tbl WHERE f1 <@ box '(0,0,100,100)';\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl WHERE box '(0,0,100,100)' @> f1;\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "SELECT count(*) FROM point_tbl WHERE box '(0,0,100,100)' @> f1;\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl WHERE f1 <@ polygon '(0,0),(0,100),(100,100),(50,50),(100,0),(0,0)';\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "SELECT count(*) FROM point_tbl WHERE f1 <@ polygon '(0,0),(0,100),(100,100),(50,50),(100,0),(0,0)';\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl WHERE f1 <@ circle '<(50,50),50>';\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT count(*) FROM point_tbl WHERE f1 <@ circle '<(50,50),50>';\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 << '(0.0, 0.0)';\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "SELECT count(*) FROM point_tbl p WHERE p.f1 << '(0.0, 0.0)';\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 >> '(0.0, 0.0)';\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "SELECT count(*) FROM point_tbl p WHERE p.f1 >> '(0.0, 0.0)';\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 <<| '(0.0, 0.0)';\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SELECT count(*) FROM point_tbl p WHERE p.f1 <<| '(0.0, 0.0)';\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 |>> '(0.0, 0.0)';\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "SELECT count(*) FROM point_tbl p WHERE p.f1 |>> '(0.0, 0.0)';\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM point_tbl p WHERE p.f1 ~= '(-5, -12)';\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "SELECT count(*) FROM point_tbl p WHERE p.f1 ~= '(-5, -12)';\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl ORDER BY f1 <-> '0,1';\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "SELECT * FROM point_tbl ORDER BY f1 <-> '0,1';\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl WHERE f1 IS NULL;\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "SELECT * FROM point_tbl WHERE f1 IS NULL;\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl WHERE f1 IS NOT NULL ORDER BY f1 <-> '0,1';\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "SELECT * FROM point_tbl WHERE f1 IS NOT NULL ORDER BY f1 <-> '0,1';\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "SELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT * FROM gpolygon_tbl ORDER BY f1 <-> '(0,0)'::point LIMIT 10;\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "SELECT * FROM gpolygon_tbl ORDER BY f1 <-> '(0,0)'::point LIMIT 10;\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT circle_center(f1), round(radius(f1)) as radius FROM gcircle_tbl ORDER BY f1 <-> '(200,300)'::point LIMIT 10;\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "SELECT circle_center(f1), round(radius(f1)) as radius FROM gcircle_tbl ORDER BY f1 <-> '(200,300)'::point LIMIT 10;\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT point(x,x), (SELECT f1 FROM gpolygon_tbl ORDER BY f1 <-> point(x,x) LIMIT 1) as c FROM generate_series(0,10,1) x;\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "SELECT point(x,x), (SELECT f1 FROM gpolygon_tbl ORDER BY f1 <-> point(x,x) LIMIT 1) as c FROM generate_series(0,10,1) x;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "\n-- Now check the results from bitmap indexscan\nSET enable_seqscan = OFF;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "SET enable_indexscan = OFF;\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "SET enable_bitmapscan = ON;\n",
+   "offset": 249
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "SELECT * FROM point_tbl WHERE f1 <@ '(-10,-10),(10,10)':: box ORDER BY f1 <-> '0,1';\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\nRESET enable_seqscan;\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "RESET enable_indexscan;\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "RESET enable_bitmapscan;\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\n--\n-- GIN over int[] and text[]\n--\n-- Note: GIN currently supports only bitmap scans, not plain indexscans\n--\n\nCREATE TABLE array_index_op_test (\n\tseqno\t\tint4,\n\ti\t\t\tint4[],\n\tt\t\t\ttext[]\n);\n",
+   "offset": 258
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "\n\\set filename :abs_srcdir '/data/array.data'\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "COPY array_index_op_test FROM :'filename';\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "ANALYZE array_index_op_test;\n",
+   "offset": 273
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\nSELECT * FROM array_index_op_test WHERE i = '{NULL}' ORDER BY seqno;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "SELECT * FROM array_index_op_test WHERE i @> '{NULL}' ORDER BY seqno;\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "SELECT * FROM array_index_op_test WHERE i && '{NULL}' ORDER BY seqno;\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "SELECT * FROM array_index_op_test WHERE i <@ '{NULL}' ORDER BY seqno;\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\nSET enable_seqscan = OFF;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "SET enable_indexscan = OFF;\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "SET enable_bitmapscan = ON;\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\nCREATE INDEX intarrayidx ON array_index_op_test USING gin (i);\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\nexplain (costs off)\nSELECT * FROM array_index_op_test WHERE i @> '{32}' ORDER BY seqno;\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "\nSELECT * FROM array_index_op_test WHERE i @> '{32}' ORDER BY seqno;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "SELECT * FROM array_index_op_test WHERE i && '{32}' ORDER BY seqno;\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "SELECT * FROM array_index_op_test WHERE i @> '{17}' ORDER BY seqno;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "SELECT * FROM array_index_op_test WHERE i && '{17}' ORDER BY seqno;\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "SELECT * FROM array_index_op_test WHERE i @> '{32,17}' ORDER BY seqno;\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "SELECT * FROM array_index_op_test WHERE i && '{32,17}' ORDER BY seqno;\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "SELECT * FROM array_index_op_test WHERE i <@ '{38,34,32,89}' ORDER BY seqno;\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "SELECT * FROM array_index_op_test WHERE i = '{47,77}' ORDER BY seqno;\n",
+   "offset": 296
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "SELECT * FROM array_index_op_test WHERE i = '{}' ORDER BY seqno;\n",
+   "offset": 297
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "SELECT * FROM array_index_op_test WHERE i @> '{}' ORDER BY seqno;\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "SELECT * FROM array_index_op_test WHERE i && '{}' ORDER BY seqno;\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "SELECT * FROM array_index_op_test WHERE i <@ '{}' ORDER BY seqno;\n",
+   "offset": 300
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "\nCREATE INDEX textarrayidx ON array_index_op_test USING gin (t);\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\nexplain (costs off)\nSELECT * FROM array_index_op_test WHERE t @> '{AAAAAAAA72908}' ORDER BY seqno;\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "\nSELECT * FROM array_index_op_test WHERE t @> '{AAAAAAAA72908}' ORDER BY seqno;\n",
+   "offset": 306
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "SELECT * FROM array_index_op_test WHERE t && '{AAAAAAAA72908}' ORDER BY seqno;\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "SELECT * FROM array_index_op_test WHERE t @> '{AAAAAAAAAA646}' ORDER BY seqno;\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "SELECT * FROM array_index_op_test WHERE t && '{AAAAAAAAAA646}' ORDER BY seqno;\n",
+   "offset": 310
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "SELECT * FROM array_index_op_test WHERE t @> '{AAAAAAAA72908,AAAAAAAAAA646}' ORDER BY seqno;\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "SELECT * FROM array_index_op_test WHERE t && '{AAAAAAAA72908,AAAAAAAAAA646}' ORDER BY seqno;\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "SELECT * FROM array_index_op_test WHERE t <@ '{AAAAAAAA72908,AAAAAAAAAAAAAAAAAAA17075,AA88409,AAAAAAAAAAAAAAAAAA36842,AAAAAAA48038,AAAAAAAAAAAAAA10611}' ORDER BY seqno;\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "SELECT * FROM array_index_op_test WHERE t = '{AAAAAAAAAA646,A87088}' ORDER BY seqno;\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "SELECT * FROM array_index_op_test WHERE t = '{}' ORDER BY seqno;\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "SELECT * FROM array_index_op_test WHERE t @> '{}' ORDER BY seqno;\n",
+   "offset": 316
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "SELECT * FROM array_index_op_test WHERE t && '{}' ORDER BY seqno;\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "SELECT * FROM array_index_op_test WHERE t <@ '{}' ORDER BY seqno;\n",
+   "offset": 318
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "\n-- And try it with a multicolumn GIN index\n\nDROP INDEX intarrayidx, textarrayidx;\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "\nCREATE INDEX botharrayidx ON array_index_op_test USING gin (i, t);\n",
+   "offset": 323
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "\nSELECT * FROM array_index_op_test WHERE i @> '{32}' ORDER BY seqno;\n",
+   "offset": 325
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "SELECT * FROM array_index_op_test WHERE i && '{32}' ORDER BY seqno;\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "SELECT * FROM array_index_op_test WHERE t @> '{AAAAAAA80240}' ORDER BY seqno;\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "SELECT * FROM array_index_op_test WHERE t && '{AAAAAAA80240}' ORDER BY seqno;\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "SELECT * FROM array_index_op_test WHERE i @> '{32}' AND t && '{AAAAAAA80240}' ORDER BY seqno;\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "SELECT * FROM array_index_op_test WHERE i && '{32}' AND t @> '{AAAAAAA80240}' ORDER BY seqno;\n",
+   "offset": 331
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "SELECT * FROM array_index_op_test WHERE t = '{}' ORDER BY seqno;\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "\nRESET enable_seqscan;\n",
+   "offset": 333
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "RESET enable_indexscan;\n",
+   "offset": 335
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "RESET enable_bitmapscan;\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "\n--\n-- Try a GIN index with a lot of items with same key. (GIN creates a posting\n-- tree when there are enough duplicates)\n--\nCREATE TABLE array_gin_test (a int[]);\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "\nINSERT INTO array_gin_test SELECT ARRAY[1, g%5, g] FROM generate_series(1, 10000) g;\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "\nCREATE INDEX array_gin_test_idx ON array_gin_test USING gin (a);\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "\nSELECT COUNT(*) FROM array_gin_test WHERE a @> '{2}';\n",
+   "offset": 347
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "\nDROP TABLE array_gin_test;\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "\n--\n-- Test GIN index's reloptions\n--\nCREATE INDEX gin_relopts_test ON array_index_op_test USING gin (i)\n  WITH (FASTUPDATE=on, GIN_PENDING_LIST_LIMIT=128);\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "\\d+ gin_relopts_test\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "\n--\n-- HASH\n--\nCREATE UNLOGGED TABLE unlogged_hash_table (id int4);\n",
+   "offset": 358
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "CREATE INDEX unlogged_hash_index ON unlogged_hash_table USING hash (id int4_ops);\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "DROP TABLE unlogged_hash_table;\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "\n-- CREATE INDEX hash_ovfl_index ON hash_ovfl_heap USING hash (x int4_ops);\n\n-- Test hash index build tuplesorting.  Force hash tuplesort using low\n-- maintenance_work_mem setting and fillfactor:\nSET maintenance_work_mem = '1MB';\n",
+   "offset": 365
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "CREATE INDEX hash_tuplesort_idx ON tenk1 USING hash (stringu1 name_ops) WITH (fillfactor = 10);\n",
+   "offset": 371
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM tenk1 WHERE stringu1 = 'TVAAAA';\n",
+   "offset": 372
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "SELECT count(*) FROM tenk1 WHERE stringu1 = 'TVAAAA';\n",
+   "offset": 374
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "DROP INDEX hash_tuplesort_idx;\n",
+   "offset": 375
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "RESET maintenance_work_mem;\n",
+   "offset": 376
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "\n\n--\n-- Test unique null behavior\n--\nCREATE TABLE unique_tbl (i int, t text);\n",
+   "offset": 377
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "\nCREATE UNIQUE INDEX unique_idx1 ON unique_tbl (i) NULLS DISTINCT;\n",
+   "offset": 383
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "CREATE UNIQUE INDEX unique_idx2 ON unique_tbl (i) NULLS NOT DISTINCT;\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "\nINSERT INTO unique_tbl VALUES (1, 'one');\n",
+   "offset": 386
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "INSERT INTO unique_tbl VALUES (2, 'two');\n",
+   "offset": 388
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "INSERT INTO unique_tbl VALUES (3, 'three');\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "INSERT INTO unique_tbl VALUES (4, 'four');\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "INSERT INTO unique_tbl VALUES (5, 'one');\n",
+   "offset": 391
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "INSERT INTO unique_tbl (t) VALUES ('six');\n",
+   "offset": 392
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "INSERT INTO unique_tbl (t) VALUES ('seven');  -- error from unique_idx2\n",
+   "offset": 393
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "\nDROP INDEX unique_idx1, unique_idx2;\n",
+   "offset": 394
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "\nINSERT INTO unique_tbl (t) VALUES ('seven');\n",
+   "offset": 396
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "\n-- build indexes on filled table\nCREATE UNIQUE INDEX unique_idx3 ON unique_tbl (i) NULLS DISTINCT;  -- ok\n",
+   "offset": 398
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "CREATE UNIQUE INDEX unique_idx4 ON unique_tbl (i) NULLS NOT DISTINCT;  -- error\n",
+   "offset": 401
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "\nDELETE FROM unique_tbl WHERE t = 'seven';\n",
+   "offset": 402
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "\nCREATE UNIQUE INDEX unique_idx4 ON unique_tbl (i) NULLS NOT DISTINCT;  -- ok now\n",
+   "offset": 404
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "\n\\d unique_tbl\n",
+   "offset": 406
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "\\d unique_idx3\n",
+   "offset": 408
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "\\d unique_idx4\n",
+   "offset": 409
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "SELECT pg_get_indexdef('unique_idx3'::regclass);\n",
+   "offset": 410
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "SELECT pg_get_indexdef('unique_idx4'::regclass);\n",
+   "offset": 411
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "\nDROP TABLE unique_tbl;\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "\n\n--\n-- Test functional index\n--\nCREATE TABLE func_index_heap (f1 text, f2 text);\n",
+   "offset": 414
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "CREATE UNIQUE INDEX func_index_index on func_index_heap (textcat(f1,f2));\n",
+   "offset": 420
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "\nINSERT INTO func_index_heap VALUES('ABC','DEF');\n",
+   "offset": 421
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "INSERT INTO func_index_heap VALUES('AB','CDEFG');\n",
+   "offset": 423
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "INSERT INTO func_index_heap VALUES('QWE','RTY');\n",
+   "offset": 424
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "-- this should fail because of unique index:\nINSERT INTO func_index_heap VALUES('ABCD', 'EF');\n",
+   "offset": 425
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "-- but this shouldn't:\nINSERT INTO func_index_heap VALUES('QWERTY');\n",
+   "offset": 427
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "\n-- while we're here, see that the metadata looks sane\n\\d func_index_heap\n",
+   "offset": 429
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "\\d func_index_index\n",
+   "offset": 432
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "\n\n--\n-- Same test, expressional index\n--\nDROP TABLE func_index_heap;\n",
+   "offset": 433
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "CREATE TABLE func_index_heap (f1 text, f2 text);\n",
+   "offset": 439
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "CREATE UNIQUE INDEX func_index_index on func_index_heap ((f1 || f2) text_ops);\n",
+   "offset": 440
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "\nINSERT INTO func_index_heap VALUES('ABC','DEF');\n",
+   "offset": 441
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "INSERT INTO func_index_heap VALUES('AB','CDEFG');\n",
+   "offset": 443
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "INSERT INTO func_index_heap VALUES('QWE','RTY');\n",
+   "offset": 444
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "-- this should fail because of unique index:\nINSERT INTO func_index_heap VALUES('ABCD', 'EF');\n",
+   "offset": 445
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "-- but this shouldn't:\nINSERT INTO func_index_heap VALUES('QWERTY');\n",
+   "offset": 447
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "\n-- while we're here, see that the metadata looks sane\n\\d func_index_heap\n",
+   "offset": 449
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "\\d func_index_index\n",
+   "offset": 452
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "\n-- this should fail because of unsafe column type (anonymous record)\ncreate index on func_index_heap ((f1 || f2), (row(f1, f2)));\n",
+   "offset": 453
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "\n\n--\n-- Test unique index with included columns\n--\nCREATE TABLE covering_index_heap (f1 int, f2 int, f3 text);\n",
+   "offset": 456
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "CREATE UNIQUE INDEX covering_index_index on covering_index_heap (f1,f2) INCLUDE(f3);\n",
+   "offset": 462
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "\nINSERT INTO covering_index_heap VALUES(1,1,'AAA');\n",
+   "offset": 463
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "INSERT INTO covering_index_heap VALUES(1,2,'AAA');\n",
+   "offset": 465
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "-- this should fail because of unique index on f1,f2:\nINSERT INTO covering_index_heap VALUES(1,2,'BBB');\n",
+   "offset": 466
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "-- and this shouldn't:\nINSERT INTO covering_index_heap VALUES(1,4,'AAA');\n",
+   "offset": 468
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "-- Try to build index on table that already contains data\nCREATE UNIQUE INDEX covering_pkey on covering_index_heap (f1,f2) INCLUDE(f3);\n",
+   "offset": 470
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "-- Try to use existing covering index as primary key\nALTER TABLE covering_index_heap ADD CONSTRAINT covering_pkey PRIMARY KEY USING INDEX\ncovering_pkey;\n",
+   "offset": 472
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "DROP TABLE covering_index_heap;\n",
+   "offset": 475
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "\n--\n-- Try some concurrent index builds\n--\n-- Unfortunately this only tests about half the code paths because there are\n-- no concurrent updates happening to the table at the same time.\n\nCREATE TABLE concur_heap (f1 text, f2 text);\n",
+   "offset": 476
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "-- empty table\nCREATE INDEX CONCURRENTLY concur_index1 ON concur_heap(f2,f1);\n",
+   "offset": 484
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "CREATE INDEX CONCURRENTLY IF NOT EXISTS concur_index1 ON concur_heap(f2,f1);\n",
+   "offset": 486
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "INSERT INTO concur_heap VALUES  ('a','b');\n",
+   "offset": 487
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "INSERT INTO concur_heap VALUES  ('b','b');\n",
+   "offset": 488
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "-- unique index\nCREATE UNIQUE INDEX CONCURRENTLY concur_index2 ON concur_heap(f1);\n",
+   "offset": 489
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS concur_index2 ON concur_heap(f1);\n",
+   "offset": 491
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "-- check if constraint is set up properly to be enforced\nINSERT INTO concur_heap VALUES ('b','x');\n",
+   "offset": 492
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "-- check if constraint is enforced properly at build time\nCREATE UNIQUE INDEX CONCURRENTLY concur_index3 ON concur_heap(f2);\n",
+   "offset": 494
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "-- test that expression indexes and partial indexes work concurrently\nCREATE INDEX CONCURRENTLY concur_index4 on concur_heap(f2) WHERE f1='a';\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "CREATE INDEX CONCURRENTLY concur_index5 on concur_heap(f2) WHERE f1='x';\n",
+   "offset": 498
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "-- here we also check that you can default the index name\nCREATE INDEX CONCURRENTLY on concur_heap((f2||f1));\n",
+   "offset": 499
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "-- You can't do a concurrent index build in a transaction\nBEGIN;\n",
+   "offset": 501
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "CREATE INDEX CONCURRENTLY concur_index7 ON concur_heap(f1);\n",
+   "offset": 503
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "COMMIT;\n",
+   "offset": 504
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "-- test where predicate is able to do a transactional update during\n-- a concurrent build before switching pg_index state flags.\nCREATE FUNCTION predicate_stable() RETURNS bool IMMUTABLE\nLANGUAGE plpgsql AS $$\nBEGIN\n  EXECUTE 'SELECT txid_current()';\n  RETURN true;\nEND; $$;\n",
+   "offset": 505
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "CREATE INDEX CONCURRENTLY concur_index8 ON concur_heap (f1)\n  WHERE predicate_stable();\n",
+   "offset": 513
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "DROP INDEX concur_index8;\n",
+   "offset": 515
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "DROP FUNCTION predicate_stable();\n",
+   "offset": 516
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "\n-- But you can do a regular index build in a transaction\nBEGIN;\n",
+   "offset": 517
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "CREATE INDEX std_index on concur_heap(f2);\n",
+   "offset": 520
+  },
+  {
+   "part": "steps",
+   "index": 255,
+   "span": "COMMIT;\n",
+   "offset": 521
+  },
+  {
+   "part": "steps",
+   "index": 256,
+   "span": "\n-- Failed builds are left invalid by VACUUM FULL, fixed by REINDEX\nVACUUM FULL concur_heap;\n",
+   "offset": 522
+  },
+  {
+   "part": "steps",
+   "index": 257,
+   "span": "REINDEX TABLE concur_heap;\n",
+   "offset": 525
+  },
+  {
+   "part": "steps",
+   "index": 258,
+   "span": "DELETE FROM concur_heap WHERE f1 = 'b';\n",
+   "offset": 526
+  },
+  {
+   "part": "steps",
+   "index": 259,
+   "span": "VACUUM FULL concur_heap;\n",
+   "offset": 527
+  },
+  {
+   "part": "steps",
+   "index": 260,
+   "span": "\\d concur_heap\n",
+   "offset": 528
+  },
+  {
+   "part": "steps",
+   "index": 261,
+   "span": "REINDEX TABLE concur_heap;\n",
+   "offset": 529
+  },
+  {
+   "part": "steps",
+   "index": 262,
+   "span": "\\d concur_heap\n",
+   "offset": 530
+  },
+  {
+   "part": "steps",
+   "index": 263,
+   "span": "\n-- Temporary tables with concurrent builds and on-commit actions\n-- CONCURRENTLY used with CREATE INDEX and DROP INDEX is ignored.\n-- PRESERVE ROWS, the default.\nCREATE TEMP TABLE concur_temp (f1 int, f2 text)\n  ON COMMIT PRESERVE ROWS;\n",
+   "offset": 531
+  },
+  {
+   "part": "steps",
+   "index": 264,
+   "span": "INSERT INTO concur_temp VALUES (1, 'foo'), (2, 'bar');\n",
+   "offset": 537
+  },
+  {
+   "part": "steps",
+   "index": 265,
+   "span": "CREATE INDEX CONCURRENTLY concur_temp_ind ON concur_temp(f1);\n",
+   "offset": 538
+  },
+  {
+   "part": "steps",
+   "index": 266,
+   "span": "DROP INDEX CONCURRENTLY concur_temp_ind;\n",
+   "offset": 539
+  },
+  {
+   "part": "steps",
+   "index": 267,
+   "span": "DROP TABLE concur_temp;\n",
+   "offset": 540
+  },
+  {
+   "part": "steps",
+   "index": 268,
+   "span": "-- ON COMMIT DROP\nBEGIN;\n",
+   "offset": 541
+  },
+  {
+   "part": "steps",
+   "index": 269,
+   "span": "CREATE TEMP TABLE concur_temp (f1 int, f2 text)\n  ON COMMIT DROP;\n",
+   "offset": 543
+  },
+  {
+   "part": "steps",
+   "index": 270,
+   "span": "INSERT INTO concur_temp VALUES (1, 'foo'), (2, 'bar');\n",
+   "offset": 545
+  },
+  {
+   "part": "steps",
+   "index": 271,
+   "span": "-- Fails when running in a transaction.\nCREATE INDEX CONCURRENTLY concur_temp_ind ON concur_temp(f1);\n",
+   "offset": 546
+  },
+  {
+   "part": "steps",
+   "index": 272,
+   "span": "COMMIT;\n",
+   "offset": 548
+  },
+  {
+   "part": "steps",
+   "index": 273,
+   "span": "-- ON COMMIT DELETE ROWS\nCREATE TEMP TABLE concur_temp (f1 int, f2 text)\n  ON COMMIT DELETE ROWS;\n",
+   "offset": 549
+  },
+  {
+   "part": "steps",
+   "index": 274,
+   "span": "INSERT INTO concur_temp VALUES (1, 'foo'), (2, 'bar');\n",
+   "offset": 552
+  },
+  {
+   "part": "steps",
+   "index": 275,
+   "span": "CREATE INDEX CONCURRENTLY concur_temp_ind ON concur_temp(f1);\n",
+   "offset": 553
+  },
+  {
+   "part": "steps",
+   "index": 276,
+   "span": "DROP INDEX CONCURRENTLY concur_temp_ind;\n",
+   "offset": 554
+  },
+  {
+   "part": "steps",
+   "index": 277,
+   "span": "DROP TABLE concur_temp;\n",
+   "offset": 555
+  },
+  {
+   "part": "steps",
+   "index": 278,
+   "span": "\n--\n-- Try some concurrent index drops\n--\nDROP INDEX CONCURRENTLY \"concur_index2\";\t\t\t\t-- works\n",
+   "offset": 556
+  },
+  {
+   "part": "steps",
+   "index": 279,
+   "span": "DROP INDEX CONCURRENTLY IF EXISTS \"concur_index2\";\t\t-- notice\n",
+   "offset": 561
+  },
+  {
+   "part": "steps",
+   "index": 280,
+   "span": "\n-- failures\nDROP INDEX CONCURRENTLY \"concur_index2\", \"concur_index3\";\n",
+   "offset": 562
+  },
+  {
+   "part": "steps",
+   "index": 281,
+   "span": "BEGIN;\n",
+   "offset": 565
+  },
+  {
+   "part": "steps",
+   "index": 282,
+   "span": "DROP INDEX CONCURRENTLY \"concur_index5\";\n",
+   "offset": 566
+  },
+  {
+   "part": "steps",
+   "index": 283,
+   "span": "ROLLBACK;\n",
+   "offset": 567
+  },
+  {
+   "part": "steps",
+   "index": 284,
+   "span": "\n-- successes\nDROP INDEX CONCURRENTLY IF EXISTS \"concur_index3\";\n",
+   "offset": 568
+  },
+  {
+   "part": "steps",
+   "index": 285,
+   "span": "DROP INDEX CONCURRENTLY \"concur_index4\";\n",
+   "offset": 571
+  },
+  {
+   "part": "steps",
+   "index": 286,
+   "span": "DROP INDEX CONCURRENTLY \"concur_index5\";\n",
+   "offset": 572
+  },
+  {
+   "part": "steps",
+   "index": 287,
+   "span": "DROP INDEX CONCURRENTLY \"concur_index1\";\n",
+   "offset": 573
+  },
+  {
+   "part": "steps",
+   "index": 288,
+   "span": "DROP INDEX CONCURRENTLY \"concur_heap_expr_idx\";\n",
+   "offset": 574
+  },
+  {
+   "part": "steps",
+   "index": 289,
+   "span": "\n\\d concur_heap\n",
+   "offset": 575
+  },
+  {
+   "part": "steps",
+   "index": 290,
+   "span": "\nDROP TABLE concur_heap;\n",
+   "offset": 577
+  },
+  {
+   "part": "steps",
+   "index": 291,
+   "span": "\n--\n-- Test ADD CONSTRAINT USING INDEX\n--\n\nCREATE TABLE cwi_test( a int , b varchar(10), c char);\n",
+   "offset": 579
+  },
+  {
+   "part": "steps",
+   "index": 292,
+   "span": "\n-- add some data so that all tests have something to work with.\n\nINSERT INTO cwi_test VALUES(1, 2), (3, 4), (5, 6);\n",
+   "offset": 585
+  },
+  {
+   "part": "steps",
+   "index": 293,
+   "span": "\nCREATE UNIQUE INDEX cwi_uniq_idx ON cwi_test(a , b);\n",
+   "offset": 589
+  },
+  {
+   "part": "steps",
+   "index": 294,
+   "span": "ALTER TABLE cwi_test ADD primary key USING INDEX cwi_uniq_idx;\n",
+   "offset": 591
+  },
+  {
+   "part": "steps",
+   "index": 295,
+   "span": "\n\\d cwi_test\n",
+   "offset": 592
+  },
+  {
+   "part": "steps",
+   "index": 296,
+   "span": "\\d cwi_uniq_idx\n",
+   "offset": 594
+  },
+  {
+   "part": "steps",
+   "index": 297,
+   "span": "\nCREATE UNIQUE INDEX cwi_uniq2_idx ON cwi_test(b , a);\n",
+   "offset": 595
+  },
+  {
+   "part": "steps",
+   "index": 298,
+   "span": "ALTER TABLE cwi_test DROP CONSTRAINT cwi_uniq_idx,\n\tADD CONSTRAINT cwi_replaced_pkey PRIMARY KEY\n\t\tUSING INDEX cwi_uniq2_idx;\n",
+   "offset": 597
+  },
+  {
+   "part": "steps",
+   "index": 299,
+   "span": "\n\\d cwi_test\n",
+   "offset": 600
+  },
+  {
+   "part": "steps",
+   "index": 300,
+   "span": "\\d cwi_replaced_pkey\n",
+   "offset": 602
+  },
+  {
+   "part": "steps",
+   "index": 301,
+   "span": "\nDROP INDEX cwi_replaced_pkey;\t-- Should fail; a constraint depends on it\n",
+   "offset": 603
+  },
+  {
+   "part": "steps",
+   "index": 302,
+   "span": "\n-- Check that non-default index options are rejected\nCREATE UNIQUE INDEX cwi_uniq3_idx ON cwi_test(a desc);\n",
+   "offset": 605
+  },
+  {
+   "part": "steps",
+   "index": 303,
+   "span": "ALTER TABLE cwi_test ADD UNIQUE USING INDEX cwi_uniq3_idx;  -- fail\n",
+   "offset": 608
+  },
+  {
+   "part": "steps",
+   "index": 304,
+   "span": "CREATE UNIQUE INDEX cwi_uniq4_idx ON cwi_test(b collate \"POSIX\");\n",
+   "offset": 609
+  },
+  {
+   "part": "steps",
+   "index": 305,
+   "span": "ALTER TABLE cwi_test ADD UNIQUE USING INDEX cwi_uniq4_idx;  -- fail\n",
+   "offset": 610
+  },
+  {
+   "part": "steps",
+   "index": 306,
+   "span": "\nDROP TABLE cwi_test;\n",
+   "offset": 611
+  },
+  {
+   "part": "steps",
+   "index": 307,
+   "span": "\n-- ADD CONSTRAINT USING INDEX is forbidden on partitioned tables\nCREATE TABLE cwi_test(a int) PARTITION BY hash (a);\n",
+   "offset": 613
+  },
+  {
+   "part": "steps",
+   "index": 308,
+   "span": "create unique index on cwi_test (a);\n",
+   "offset": 616
+  },
+  {
+   "part": "steps",
+   "index": 309,
+   "span": "alter table cwi_test add primary key using index cwi_test_a_idx ;\n",
+   "offset": 617
+  },
+  {
+   "part": "steps",
+   "index": 310,
+   "span": "DROP TABLE cwi_test;\n",
+   "offset": 618
+  },
+  {
+   "part": "steps",
+   "index": 311,
+   "span": "\n-- PRIMARY KEY constraint cannot be backed by a NULLS NOT DISTINCT index\nCREATE TABLE cwi_test(a int, b int);\n",
+   "offset": 619
+  },
+  {
+   "part": "steps",
+   "index": 312,
+   "span": "CREATE UNIQUE INDEX cwi_a_nnd ON cwi_test (a) NULLS NOT DISTINCT;\n",
+   "offset": 622
+  },
+  {
+   "part": "steps",
+   "index": 313,
+   "span": "ALTER TABLE cwi_test ADD PRIMARY KEY USING INDEX cwi_a_nnd;\n",
+   "offset": 623
+  },
+  {
+   "part": "steps",
+   "index": 314,
+   "span": "DROP TABLE cwi_test;\n",
+   "offset": 624
+  },
+  {
+   "part": "steps",
+   "index": 315,
+   "span": "\n--\n-- Check handling of indexes on system columns\n--\nCREATE TABLE syscol_table (a INT);\n",
+   "offset": 625
+  },
+  {
+   "part": "steps",
+   "index": 316,
+   "span": "\n-- System columns cannot be indexed\nCREATE INDEX ON syscolcol_table (ctid);\n",
+   "offset": 630
+  },
+  {
+   "part": "steps",
+   "index": 317,
+   "span": "\n-- nor used in expressions\nCREATE INDEX ON syscol_table ((ctid >= '(1000,0)'));\n",
+   "offset": 633
+  },
+  {
+   "part": "steps",
+   "index": 318,
+   "span": "\n-- nor used in predicates\nCREATE INDEX ON syscol_table (a) WHERE ctid >= '(1000,0)';\n",
+   "offset": 636
+  },
+  {
+   "part": "steps",
+   "index": 319,
+   "span": "\nDROP TABLE syscol_table;\n",
+   "offset": 639
+  },
+  {
+   "part": "steps",
+   "index": 320,
+   "span": "\n--\n-- Tests for IS NULL/IS NOT NULL with b-tree indexes\n--\n\nCREATE TABLE onek_with_null AS SELECT unique1, unique2 FROM onek;\n",
+   "offset": 641
+  },
+  {
+   "part": "steps",
+   "index": 321,
+   "span": "INSERT INTO onek_with_null (unique1,unique2) VALUES (NULL, -1), (NULL, NULL);\n",
+   "offset": 647
+  },
+  {
+   "part": "steps",
+   "index": 322,
+   "span": "CREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2,unique1);\n",
+   "offset": 648
+  },
+  {
+   "part": "steps",
+   "index": 323,
+   "span": "\nSET enable_seqscan = OFF;\n",
+   "offset": 649
+  },
+  {
+   "part": "steps",
+   "index": 324,
+   "span": "SET enable_indexscan = ON;\n",
+   "offset": 651
+  },
+  {
+   "part": "steps",
+   "index": 325,
+   "span": "SET enable_bitmapscan = ON;\n",
+   "offset": 652
+  },
+  {
+   "part": "steps",
+   "index": 326,
+   "span": "\nSELECT count(*) FROM onek_with_null WHERE unique1 IS NULL;\n",
+   "offset": 653
+  },
+  {
+   "part": "steps",
+   "index": 327,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NULL;\n",
+   "offset": 655
+  },
+  {
+   "part": "steps",
+   "index": 328,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL;\n",
+   "offset": 656
+  },
+  {
+   "part": "steps",
+   "index": 329,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NOT NULL;\n",
+   "offset": 657
+  },
+  {
+   "part": "steps",
+   "index": 330,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL AND unique1 > 500;\n",
+   "offset": 658
+  },
+  {
+   "part": "steps",
+   "index": 331,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique1 > 500;\n",
+   "offset": 659
+  },
+  {
+   "part": "steps",
+   "index": 332,
+   "span": "\nDROP INDEX onek_nulltest;\n",
+   "offset": 660
+  },
+  {
+   "part": "steps",
+   "index": 333,
+   "span": "\nCREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2 desc,unique1);\n",
+   "offset": 662
+  },
+  {
+   "part": "steps",
+   "index": 334,
+   "span": "\nSELECT count(*) FROM onek_with_null WHERE unique1 IS NULL;\n",
+   "offset": 664
+  },
+  {
+   "part": "steps",
+   "index": 335,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NULL;\n",
+   "offset": 666
+  },
+  {
+   "part": "steps",
+   "index": 336,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL;\n",
+   "offset": 667
+  },
+  {
+   "part": "steps",
+   "index": 337,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NOT NULL;\n",
+   "offset": 668
+  },
+  {
+   "part": "steps",
+   "index": 338,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL AND unique1 > 500;\n",
+   "offset": 669
+  },
+  {
+   "part": "steps",
+   "index": 339,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique1 > 500;\n",
+   "offset": 670
+  },
+  {
+   "part": "steps",
+   "index": 340,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IN (-1, 0, 1);\n",
+   "offset": 671
+  },
+  {
+   "part": "steps",
+   "index": 341,
+   "span": "\nDROP INDEX onek_nulltest;\n",
+   "offset": 672
+  },
+  {
+   "part": "steps",
+   "index": 342,
+   "span": "\nCREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2 desc nulls last,unique1);\n",
+   "offset": 674
+  },
+  {
+   "part": "steps",
+   "index": 343,
+   "span": "\nSELECT count(*) FROM onek_with_null WHERE unique1 IS NULL;\n",
+   "offset": 676
+  },
+  {
+   "part": "steps",
+   "index": 344,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NULL;\n",
+   "offset": 678
+  },
+  {
+   "part": "steps",
+   "index": 345,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL;\n",
+   "offset": 679
+  },
+  {
+   "part": "steps",
+   "index": 346,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NOT NULL;\n",
+   "offset": 680
+  },
+  {
+   "part": "steps",
+   "index": 347,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL AND unique1 > 500;\n",
+   "offset": 681
+  },
+  {
+   "part": "steps",
+   "index": 348,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique1 > 500;\n",
+   "offset": 682
+  },
+  {
+   "part": "steps",
+   "index": 349,
+   "span": "\nDROP INDEX onek_nulltest;\n",
+   "offset": 683
+  },
+  {
+   "part": "steps",
+   "index": 350,
+   "span": "\nCREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2  nulls first,unique1);\n",
+   "offset": 685
+  },
+  {
+   "part": "steps",
+   "index": 351,
+   "span": "\nSELECT count(*) FROM onek_with_null WHERE unique1 IS NULL;\n",
+   "offset": 687
+  },
+  {
+   "part": "steps",
+   "index": 352,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NULL;\n",
+   "offset": 689
+  },
+  {
+   "part": "steps",
+   "index": 353,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL;\n",
+   "offset": 690
+  },
+  {
+   "part": "steps",
+   "index": 354,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique2 IS NOT NULL;\n",
+   "offset": 691
+  },
+  {
+   "part": "steps",
+   "index": 355,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NOT NULL AND unique1 > 500;\n",
+   "offset": 692
+  },
+  {
+   "part": "steps",
+   "index": 356,
+   "span": "SELECT count(*) FROM onek_with_null WHERE unique1 IS NULL AND unique1 > 500;\n",
+   "offset": 693
+  },
+  {
+   "part": "steps",
+   "index": 357,
+   "span": "\nDROP INDEX onek_nulltest;\n",
+   "offset": 694
+  },
+  {
+   "part": "steps",
+   "index": 358,
+   "span": "\n-- Check initial-positioning logic too\n\nCREATE UNIQUE INDEX onek_nulltest ON onek_with_null (unique2);\n",
+   "offset": 696
+  },
+  {
+   "part": "steps",
+   "index": 359,
+   "span": "\nSET enable_seqscan = OFF;\n",
+   "offset": 700
+  },
+  {
+   "part": "steps",
+   "index": 360,
+   "span": "SET enable_indexscan = ON;\n",
+   "offset": 702
+  },
+  {
+   "part": "steps",
+   "index": 361,
+   "span": "SET enable_bitmapscan = OFF;\n",
+   "offset": 703
+  },
+  {
+   "part": "steps",
+   "index": 362,
+   "span": "\nSELECT unique1, unique2 FROM onek_with_null\n  ORDER BY unique2 LIMIT 2;\n",
+   "offset": 704
+  },
+  {
+   "part": "steps",
+   "index": 363,
+   "span": "SELECT unique1, unique2 FROM onek_with_null WHERE unique2 >= -1\n  ORDER BY unique2 LIMIT 2;\n",
+   "offset": 707
+  },
+  {
+   "part": "steps",
+   "index": 364,
+   "span": "SELECT unique1, unique2 FROM onek_with_null WHERE unique2 >= 0\n  ORDER BY unique2 LIMIT 2;\n",
+   "offset": 709
+  },
+  {
+   "part": "steps",
+   "index": 365,
+   "span": "\nSELECT unique1, unique2 FROM onek_with_null\n  ORDER BY unique2 DESC LIMIT 2;\n",
+   "offset": 711
+  },
+  {
+   "part": "steps",
+   "index": 366,
+   "span": "SELECT unique1, unique2 FROM onek_with_null WHERE unique2 >= -1\n  ORDER BY unique2 DESC LIMIT 2;\n",
+   "offset": 714
+  },
+  {
+   "part": "steps",
+   "index": 367,
+   "span": "SELECT unique1, unique2 FROM onek_with_null WHERE unique2 < 999\n  ORDER BY unique2 DESC LIMIT 2;\n",
+   "offset": 716
+  },
+  {
+   "part": "steps",
+   "index": 368,
+   "span": "\nRESET enable_seqscan;\n",
+   "offset": 718
+  },
+  {
+   "part": "steps",
+   "index": 369,
+   "span": "RESET enable_indexscan;\n",
+   "offset": 720
+  },
+  {
+   "part": "steps",
+   "index": 370,
+   "span": "RESET enable_bitmapscan;\n",
+   "offset": 721
+  },
+  {
+   "part": "steps",
+   "index": 371,
+   "span": "\nDROP TABLE onek_with_null;\n",
+   "offset": 722
+  },
+  {
+   "part": "steps",
+   "index": 372,
+   "span": "\n--\n-- Check bitmap index path planning\n--\n\nEXPLAIN (COSTS OFF)\nSELECT * FROM tenk1\n  WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3 OR tenthous = 42 OR tenthous = 0);\n",
+   "offset": 724
+  },
+  {
+   "part": "steps",
+   "index": 373,
+   "span": "SELECT * FROM tenk1\n  WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3 OR tenthous = 42 OR tenthous = 0);\n",
+   "offset": 732
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/create_index.out\", \"first_judged_line\": 724, \"judged_steps\": [372, 373], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"psql_variable\", \"set\", \"temp_object\"], \"set\": \"kcrash\", \"steps_lines\": [1, 733], \"test_file\": \"src/test/regress/sql/create_index.sql\", \"unechoed_steps\": []}"
+}

@@ -1,0 +1,977 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k3-nm_plus1-720f0f89d696",
+ "source": {
+  "kind": "mutant",
+  "commit": "720f0f89d696a5c12817359b5c0f3da8e7ebdfe8",
+  "date": "2026-03-27T10:31:53+01:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "K3 near_miss/nm_plus1 mutant of k1-720f0f89d696",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "CREATE SCHEMA graph_table_tests;\n",
+   "GRANT USAGE ON SCHEMA graph_table_tests TO PUBLIC;\n",
+   "SET search_path = graph_table_tests;\n",
+   "\nCREATE TABLE products (\n    product_no integer PRIMARY KEY,\n    name varchar,\n    price numeric\n);\n",
+   "\nCREATE TABLE customers (\n    customer_id integer PRIMARY KEY,\n    name varchar,\n    address varchar\n);\n",
+   "\nCREATE TABLE orders (\n    order_id integer PRIMARY KEY,\n    ordered_when date\n);\n",
+   "\nCREATE TABLE order_items (\n    order_items_id integer PRIMARY KEY,\n    order_id integer REFERENCES orders (order_id),\n    product_no integer REFERENCES products (product_no),\n    quantity integer\n);\n",
+   "\nCREATE TABLE customer_orders (\n    customer_orders_id integer PRIMARY KEY,\n    customer_id integer REFERENCES customers (customer_id),\n    order_id integer REFERENCES orders (order_id)\n);\n",
+   "\nCREATE TABLE wishlists (\n    wishlist_id integer PRIMARY KEY,\n    wishlist_name varchar\n);\n",
+   "\nCREATE TABLE wishlist_items (\n    wishlist_items_id integer PRIMARY KEY,\n    wishlist_id integer REFERENCES wishlists (wishlist_id),\n    product_no integer REFERENCES products (product_no)\n);\n",
+   "\nCREATE TABLE customer_wishlists (\n    customer_wishlist_id integer PRIMARY KEY,\n    customer_id integer REFERENCES customers (customer_id),\n    wishlist_id integer REFERENCES wishlists (wishlist_id)\n);\n",
+   "\nCREATE PROPERTY GRAPH myshop\n    VERTEX TABLES (\n        products,\n        customers,\n        orders\n           DEFAULT LABEL\n           LABEL lists PROPERTIES (order_id AS node_id, 'order'::varchar(10) AS list_type),\n        wishlists\n           DEFAULT LABEL\n           LABEL lists PROPERTIES (wishlist_id AS node_id, 'wishlist'::varchar(10) AS list_type)\n    )\n    EDGE TABLES (\n        order_items KEY (order_items_id)\n            SOURCE KEY (order_id) REFERENCES orders (order_id)\n            DESTINATION KEY (product_no) REFERENCES products (product_no)\n            DEFAULT LABEL\n            LABEL list_items PROPERTIES (order_id AS link_id, product_no),\n        wishlist_items KEY (wishlist_items_id)\n            SOURCE KEY (wishlist_id) REFERENCES wishlists (wishlist_id)\n            DESTINATION KEY (product_no) REFERENCES products (product_no)\n            DEFAULT LABEL\n            LABEL list_items PROPERTIES (wishlist_id AS link_id, product_no),\n        customer_orders KEY (customer_orders_id)\n            SOURCE KEY (customer_id) REFERENCES customers (customer_id)\n            DESTINATION KEY (order_id) REFERENCES orders (order_id)\n            DEFAULT LABEL\n            LABEL cust_lists PROPERTIES (customer_id, order_id AS link_id),\n        customer_wishlists KEY (customer_wishlist_id)\n            SOURCE KEY (customer_id) REFERENCES customers (customer_id)\n            DESTINATION KEY (wishlist_id) REFERENCES wishlists (wishlist_id)\n            DEFAULT LABEL\n            LABEL cust_lists PROPERTIES (customer_id, wishlist_id AS link_id)\n    );\n",
+   "\nSELECT customer_name FROM GRAPH_TABLE (xxx MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "SELECT customer_name FROM GRAPH_TABLE (pg_class MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (cx.name AS customer_name));  -- error\n",
+   "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.namex AS customer_name));  -- error\n",
+   "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers|employees WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders] COLUMNS (c.name AS customer_name));  -- error\n",
+   "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers), (o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "SELECT * FROM GRAPH_TABLE (myshop MATCH COLUMNS (1 AS col));  -- error, empty match clause\n",
+   "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers)->{1,2}(o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "SELECT * FROM GRAPH_TABLE (myshop MATCH ((c IS customers)->(o IS orders)) COLUMNS (c.name));\n",
+   "\n-- a property graph can be referenced only from within GRAPH_TABLE clause.\nSELECT * FROM myshop; -- error\n",
+   "COPY myshop TO stdout; -- error\n",
+   "INSERT INTO myshop VALUES (1); -- error\n",
+   "\nINSERT INTO products VALUES\n    (1, 'product1', 10),\n    (2, 'product2', 20),\n    (3, 'product3', 30);\n",
+   "INSERT INTO customers VALUES\n    (1, 'customer1', 'US'),\n    (2, 'customer2', 'CA'),\n    (3, 'customer3', 'GL');\n",
+   "INSERT INTO orders VALUES\n    (1, date '2024-01-01'),\n    (2, date '2024-01-02'),\n    (3, date '2024-01-03');\n",
+   "INSERT INTO wishlists VALUES\n    (1, 'wishlist1'),\n    (2, 'wishlist2'),\n    (3, 'wishlist3');\n",
+   "INSERT INTO order_items (order_items_id, order_id, product_no, quantity) VALUES\n    (1, 1, 1, 5),\n    (2, 1, 2, 10),\n    (3, 2, 1, 7);\n",
+   "INSERT INTO customer_orders (customer_orders_id, customer_id, order_id) VALUES\n    (1, 1, 1),\n    (2, 2, 2);\n",
+   "INSERT INTO customer_wishlists (customer_wishlist_id, customer_id, wishlist_id) VALUES\n    (1, 2, 3),\n    (2, 3, 1),\n    (3, 3, 2);\n",
+   "INSERT INTO wishlist_items (wishlist_items_id, wishlist_id, product_no) VALUES\n    (1, 1, 2),\n    (2, 1, 3),\n    (3, 2, 1),\n    (4, 3, 1);\n",
+   "\n-- single element path pattern\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers) COLUMNS (c.name));\n",
+   "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name));\n",
+   "-- graph element specification without label or variable\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[]->(o IS orders) COLUMNS (c.name AS customer_name));\n",
+   "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[co IS customer_orders]->(o IS orders WHERE o.ordered_when = date '2024-01-02') COLUMNS (c.name, c.address));\n",
+   "SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders)-[IS customer_orders]->(c IS customers) COLUMNS (c.name, o.ordered_when));\n",
+   "SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders)<-[IS customer_orders]-(c IS customers) COLUMNS (c.name, o.ordered_when));\n",
+   "-- spaces around pattern operators\nSELECT * FROM GRAPH_TABLE (myshop MATCH ( o IS orders ) <- [ IS customer_orders ] - (c IS customers) COLUMNS ( c.name, o.ordered_when));\n",
+   "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS cust_lists]->(l IS lists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name, l.list_type)) ORDER BY customer_name, product_name, list_type;\n",
+   "-- label disjunction\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS customer_orders | customer_wishlists ]->(l IS orders | wishlists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name)) ORDER BY customer_name, product_name;\n",
+   "-- property not associated with labels queried results in error\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS customer_orders | customer_wishlists ]->(l IS orders | wishlists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name, l.list_type)) ORDER BY 1, 2, 3;\n",
+   "-- vertex to vertex connection abbreviation\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)->(o IS orders) COLUMNS (c.name, o.ordered_when)) ORDER BY 1;\n",
+   "\n-- lateral test\nCREATE TABLE x1 (a int, b text);\n",
+   "INSERT INTO x1 VALUES (1, 'one'), (2, 'two');\n",
+   "SELECT * FROM x1, GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US' AND c.customer_id = x1.a)-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name, c.customer_id AS cid));\n",
+   "DROP TABLE x1;\n",
+   "\nCREATE TABLE v1 (\n    id int PRIMARY KEY,\n    vname varchar(10),\n    vprop1 int,\n    vprop2 int\n);\n",
+   "\nCREATE TABLE v2 (\n    id1 int,\n    id2 int,\n    vname varchar(10),\n    vprop1 int,\n    vprop2 int\n);\n",
+   "\nCREATE TABLE v3 (\n    id int PRIMARY KEY,\n    vname varchar(10),\n    vprop1 int,\n    vprop2 int\n);\n",
+   "\n-- edge connecting v1 and v2\nCREATE TABLE e1_2 (\n    id_1 int,\n    id_2_1 int,\n    id_2_2 int,\n    ename varchar(10),\n    eprop1 int\n);\n",
+   "\n-- edge connecting v1 and v3\nCREATE TABLE e1_3 (\n    id_1 int,\n    id_3 int,\n    ename varchar(10),\n    eprop1 int,\n    PRIMARY KEY (id_1, id_3)\n);\n",
+   "\nCREATE TABLE e2_3 (\n    id_2_1 int,\n    id_2_2 int,\n    id_3 int,\n    ename varchar(10),\n    eprop1 int\n);\n",
+   "\nCREATE PROPERTY GRAPH g1\n    VERTEX TABLES (\n        v1\n            LABEL vl1 PROPERTIES (vname, vprop1)\n            LABEL l1 PROPERTIES (vname AS elname), -- label shared by vertexes as well as edges\n        v2 KEY (id1, id2)\n            LABEL vl2 PROPERTIES (vname, vprop2, 'vl2_prop'::varchar(10) AS lprop1)\n            LABEL vl3 PROPERTIES (vname, vprop1, 'vl2_prop'::varchar(10) AS lprop1)\n            LABEL l1 PROPERTIES (vname AS elname),\n        v3\n            LABEL vl3 PROPERTIES (vname, vprop1, 'vl3_prop'::varchar(10) AS lprop1)\n            LABEL l1 PROPERTIES (vname AS elname)\n    )\n    -- edges with differing number of columns in destination keys\n    EDGE TABLES (\n        e1_2 key (id_1, id_2_1, id_2_2)\n            SOURCE KEY (id_1) REFERENCES v1 (id)\n            DESTINATION KEY (id_2_1, id_2_2) REFERENCES v2 (id1, id2)\n            LABEL el1 PROPERTIES (eprop1, ename)\n            LABEL l1 PROPERTIES (ename AS elname),\n        e1_3\n            SOURCE KEY (id_1) REFERENCES v1 (id)\n            DESTINATION KEY (id_3) REFERENCES v3 (id)\n            -- order of property names doesn't matter\n            LABEL el1 PROPERTIES (ename, eprop1)\n            LABEL l1 PROPERTIES (ename AS elname),\n        e2_3 key (id_2_1, id_2_2, id_3)\n            SOURCE KEY (id_2_1, id_2_2) REFERENCES v2 (id1, id2)\n            DESTINATION KEY (id_3) REFERENCES v3 (id)\n            -- new property lprop2 not shared by el1\n            -- does not share eprop1 from by el1\n            LABEL el2 PROPERTIES (ename, eprop1 * 10 AS lprop2)\n            LABEL l1 PROPERTIES (ename AS elname)\n    );\n",
+   "\nINSERT INTO v1 VALUES\n    (1, 'v11', 10, 100),\n    (2, 'v12', 20, 200),\n    (3, 'v13', 30, 300);\n",
+   "INSERT INTO v2 VALUES\n    (1000, 1, 'v21', 1010, 1100),\n    (1000, 2, 'v22', 1020, 1200),\n    (1000, 3, 'v23', 1030, 1300);\n",
+   "INSERT INTO v3 VALUES\n    (2001, 'v31', 2010, 2100),\n    (2002, 'v32', 2020, 2200),\n    (2003, 'v33', 2030, 2300);\n",
+   "INSERT INTO e1_2 VALUES\n    (1, 1000, 2, 'e121', 10001),\n    (2, 1000, 1, 'e122', 10002);\n",
+   "INSERT INTO e1_3 VALUES\n    (1, 2003, 'e131', 10003),\n    (1, 2001, 'e132', 10004);\n",
+   "INSERT INTO e2_3 VALUES (1000, 2, 2002, 'e231', 10005);\n",
+   "\n-- empty element path pattern, counts number of edges in the graph\nSELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()-[]->() COLUMNS (1 AS one));\n",
+   "SELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()->() COLUMNS (1 AS one));\n",
+   "-- Project property associated with a label specified in the graph pattern even\n-- if it is defined for a graph element through a different label. (Refer\n-- section 6.5 of SQL/PGQ standard). For example, vprop1 in the query below. It\n-- is defined on v2 through label vl3, but gets exposed in the query through\n-- label vl1 which is not associated with v2. v2, in turn, is included because\n-- of label vl2.\nSELECT * FROM GRAPH_TABLE (g1 MATCH (a IS vl1 | vl2) COLUMNS (a.vname, a.vprop1));\n",
+   "-- vprop2 is associated with vl2 but not vl3\nSELECT src, conn, dest, lprop1, vprop2, vprop1 FROM GRAPH_TABLE (g1 MATCH (a IS vl1)-[b IS el1]->(c IS vl2 | vl3) COLUMNS (a.vname AS src, b.ename AS conn, c.vname AS dest, c.lprop1, c.vprop2, c.vprop1));\n",
+   "-- edges directed in both ways - to and from v2\nSELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-[conn]-(v2) COLUMNS (v1.vname AS v1name, conn.ename AS cname, v2.vname AS v2name));\n",
+   "SELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-(v2) COLUMNS (v1.vname AS v1name, v2.vname AS v2name));\n",
+   "\n-- Errors\n-- vl1 is not associated with property vprop2\nSELECT src, src_vprop2, conn, dest FROM GRAPH_TABLE (g1 MATCH (a IS vl1)-[b IS el1]->(c IS vl2 | vl3) COLUMNS (a.vname AS src, a.vprop2 AS src_vprop2, b.ename AS conn, c.vname AS dest));\n",
+   "-- property ename is associated with edge labels but not with a vertex label\nSELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (src.vname AS svname, src.ename AS sename));\n",
+   "-- vname is associated vertex labels but not with an edge label\nSELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (conn.vname AS cvname, conn.ename AS cename));\n",
+   "-- el1 is associated with only edges, and cannot qualify a vertex\nSELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1)-[conn]->(dest) COLUMNS (conn.ename AS cename));\n",
+   "SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1 | vl1)-[conn]->(dest) COLUMNS (conn.ename AS cename));\n",
+   "-- star in COLUMNs is specified but not supported\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.*));\n",
+   "-- star anywhere else is not allowed as a property reference\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.* IS NOT NULL)-[IS customer_orders]->(o IS orders) COLUMNS (c.name));\n",
+   "-- consecutive element patterns with same kind\nSELECT * FROM GRAPH_TABLE (g1 MATCH ()() COLUMNS (1 as one));\n",
+   "SELECT * FROM GRAPH_TABLE (g1 MATCH -> COLUMNS (1 AS one));\n",
+   "SELECT * FROM GRAPH_TABLE (g1 MATCH ()-[]- COLUMNS (1 AS one));\n",
+   "SELECT * FROM GRAPH_TABLE (g1 MATCH ()-> ->() COLUMNS (1 AS one));\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "CREATE SCHEMA graph_table_tests;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "GRANT USAGE ON SCHEMA graph_table_tests TO PUBLIC;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SET search_path = graph_table_tests;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE TABLE products (\n    product_no integer PRIMARY KEY,\n    name varchar,\n    price numeric\n);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE customers (\n    customer_id integer PRIMARY KEY,\n    name varchar,\n    address varchar\n);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE TABLE orders (\n    order_id integer PRIMARY KEY,\n    ordered_when date\n);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE TABLE order_items (\n    order_items_id integer PRIMARY KEY,\n    order_id integer REFERENCES orders (order_id),\n    product_no integer REFERENCES products (product_no),\n    quantity integer\n);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE TABLE customer_orders (\n    customer_orders_id integer PRIMARY KEY,\n    customer_id integer REFERENCES customers (customer_id),\n    order_id integer REFERENCES orders (order_id)\n);\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE TABLE wishlists (\n    wishlist_id integer PRIMARY KEY,\n    wishlist_name varchar\n);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "CREATE TABLE wishlist_items (\n    wishlist_items_id integer PRIMARY KEY,\n    wishlist_id integer REFERENCES wishlists (wishlist_id),\n    product_no integer REFERENCES products (product_no)\n);\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE TABLE customer_wishlists (\n    customer_wishlist_id integer PRIMARY KEY,\n    customer_id integer REFERENCES customers (customer_id),\n    wishlist_id integer REFERENCES wishlists (wishlist_id)\n);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "CREATE PROPERTY GRAPH myshop\n    VERTEX TABLES (\n        products,\n        customers,\n        orders\n           DEFAULT LABEL\n           LABEL lists PROPERTIES (order_id AS node_id, 'order'::varchar(10) AS list_type),\n        wishlists\n           DEFAULT LABEL\n           LABEL lists PROPERTIES (wishlist_id AS node_id, 'wishlist'::varchar(10) AS list_type)\n    )\n    EDGE TABLES (\n        order_items KEY (order_items_id)\n            SOURCE KEY (order_id) REFERENCES orders (order_id)\n            DESTINATION KEY (product_no) REFERENCES products (product_no)\n            DEFAULT LABEL\n            LABEL list_items PROPERTIES (order_id AS link_id, product_no),\n        wishlist_items KEY (wishlist_items_id)\n            SOURCE KEY (wishlist_id) REFERENCES wishlists (wishlist_id)\n            DESTINATION KEY (product_no) REFERENCES products (product_no)\n            DEFAULT LABEL\n            LABEL list_items PROPERTIES (wishlist_id AS link_id, product_no),\n        customer_orders KEY (customer_orders_id)\n            SOURCE KEY (customer_id) REFERENCES customers (customer_id)\n            DESTINATION KEY (order_id) REFERENCES orders (order_id)\n            DEFAULT LABEL\n            LABEL cust_lists PROPERTIES (customer_id, order_id AS link_id),\n        customer_wishlists KEY (customer_wishlist_id)\n            SOURCE KEY (customer_id) REFERENCES customers (customer_id)\n            DESTINATION KEY (wishlist_id) REFERENCES wishlists (wishlist_id)\n            DEFAULT LABEL\n            LABEL cust_lists PROPERTIES (customer_id, wishlist_id AS link_id)\n    );\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT customer_name FROM GRAPH_TABLE (xxx MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error\nERROR:  relation \"xxx\" does not exist\nLINE 1: SELECT customer_name FROM GRAPH_TABLE (xxx MATCH (c IS custo...\n                                               ^\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT customer_name FROM GRAPH_TABLE (pg_class MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error\nERROR:  \"pg_class\" is not a property graph\nLINE 1: SELECT customer_name FROM GRAPH_TABLE (pg_class MATCH (c IS ...\n                                               ^\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (cx.name AS customer_name));  -- error\nERROR:  missing FROM-clause entry for table \"cx\"\nLINE 1: ...US')-[IS customer_orders]->(o IS orders) COLUMNS (cx.name AS...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.namex AS customer_name));  -- error\nERROR:  property \"namex\" does not exist\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers|employees WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error\nERROR:  label \"employees\" does not exist in property graph \"myshop\"\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders] COLUMNS (c.name AS customer_name));  -- error\nERROR:  syntax error at or near \"COLUMNS\"\nLINE 1: ...mers WHERE c.address = 'US')-[IS customer_orders] COLUMNS (c...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers), (o IS orders) COLUMNS (c.name AS customer_name));  -- error\nERROR:  multiple path patterns in one GRAPH_TABLE clause not supported\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT * FROM GRAPH_TABLE (myshop MATCH COLUMNS (1 AS col));  -- error, empty match clause\nERROR:  syntax error at or near \"COLUMNS\"\nLINE 1: SELECT * FROM GRAPH_TABLE (myshop MATCH COLUMNS (1 AS col));\n                                                ^\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers)->{1,2}(o IS orders) COLUMNS (c.name AS customer_name));  -- error\nERROR:  element pattern quantifier is not supported\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT * FROM GRAPH_TABLE (myshop MATCH ((c IS customers)->(o IS orders)) COLUMNS (c.name));\nERROR:  unsupported element pattern kind: \"nested path pattern\"\nLINE 1: SELECT * FROM GRAPH_TABLE (myshop MATCH ((c IS customers)->(...\n                                                ^\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- a property graph can be referenced only from within GRAPH_TABLE clause.\nSELECT * FROM myshop; -- error\nERROR:  cannot open relation \"myshop\"\nLINE 1: SELECT * FROM myshop;\n                      ^\nDETAIL:  This operation is not supported for property graphs.\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "COPY myshop TO stdout; -- error\nERROR:  cannot open relation \"myshop\"\nDETAIL:  This operation is not supported for property graphs.\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "INSERT INTO myshop VALUES (1); -- error\nERROR:  cannot open relation \"myshop\"\nLINE 1: INSERT INTO myshop VALUES (1);\n                    ^\nDETAIL:  This operation is not supported for property graphs.\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "INSERT INTO products VALUES\n    (1, 'product1', 10),\n    (2, 'product2', 20),\n    (3, 'product3', 30);\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "INSERT INTO customers VALUES\n    (1, 'customer1', 'US'),\n    (2, 'customer2', 'CA'),\n    (3, 'customer3', 'GL');\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "INSERT INTO orders VALUES\n    (1, date '2024-01-01'),\n    (2, date '2024-01-02'),\n    (3, date '2024-01-03');\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "INSERT INTO wishlists VALUES\n    (1, 'wishlist1'),\n    (2, 'wishlist2'),\n    (3, 'wishlist3');\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "INSERT INTO order_items (order_items_id, order_id, product_no, quantity) VALUES\n    (1, 1, 1, 5),\n    (2, 1, 2, 10),\n    (3, 2, 1, 7);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "INSERT INTO customer_orders (customer_orders_id, customer_id, order_id) VALUES\n    (1, 1, 1),\n    (2, 2, 2);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "INSERT INTO customer_wishlists (customer_wishlist_id, customer_id, wishlist_id) VALUES\n    (1, 2, 3),\n    (2, 3, 1),\n    (3, 3, 2);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "INSERT INTO wishlist_items (wishlist_items_id, wishlist_id, product_no) VALUES\n    (1, 1, 2),\n    (2, 1, 3),\n    (3, 2, 1),\n    (4, 3, 1);\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- single element path pattern\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers) COLUMNS (c.name));\n   name    \n-----------\n customer1\n customer2\n customer3\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name));\n   name    \n-----------\n customer1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- graph element specification without label or variable\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[]->(o IS orders) COLUMNS (c.name AS customer_name));\n customer_name \n---------------\n customer1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[co IS customer_orders]->(o IS orders WHERE o.ordered_when = date '2024-01-02') COLUMNS (c.name, c.address));\n   name    | address \n-----------+---------\n customer2 | CA\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders)-[IS customer_orders]->(c IS customers) COLUMNS (c.name, o.ordered_when));\n name | ordered_when \n------+--------------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders)<-[IS customer_orders]-(c IS customers) COLUMNS (c.name, o.ordered_when));\n   name    | ordered_when \n-----------+--------------\n customer1 | 01-01-2024\n customer2 | 01-02-2024\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- spaces around pattern operators\nSELECT * FROM GRAPH_TABLE (myshop MATCH ( o IS orders ) <- [ IS customer_orders ] - (c IS customers) COLUMNS ( c.name, o.ordered_when));\n   name    | ordered_when \n-----------+--------------\n customer1 | 01-01-2024\n customer2 | 01-02-2024\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS cust_lists]->(l IS lists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name, l.list_type)) ORDER BY customer_name, product_name, list_type;\n customer_name | product_name | list_type \n---------------+--------------+-----------\n customer1     | product1     | order\n customer1     | product2     | order\n customer2     | product1     | order\n customer2     | product1     | wishlist\n customer3     | product1     | wishlist\n customer3     | product2     | wishlist\n customer3     | product3     | wishlist\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- label disjunction\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS customer_orders | customer_wishlists ]->(l IS orders | wishlists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name)) ORDER BY customer_name, product_name;\n customer_name | product_name \n---------------+--------------\n customer1     | product1\n customer1     | product2\n customer2     | product1\n customer2     | product1\n customer3     | product1\n customer3     | product2\n customer3     | product3\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "-- property not associated with labels queried results in error\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS customer_orders | customer_wishlists ]->(l IS orders | wishlists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name, l.list_type)) ORDER BY 1, 2, 3;\nERROR:  property \"list_type\" for element variable \"l\" not found\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "-- vertex to vertex connection abbreviation\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)->(o IS orders) COLUMNS (c.name, o.ordered_when)) ORDER BY 1;\n   name    | ordered_when \n-----------+--------------\n customer1 | 01-01-2024\n customer2 | 01-02-2024\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- lateral test\nCREATE TABLE x1 (a int, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "INSERT INTO x1 VALUES (1, 'one'), (2, 'two');\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "SELECT * FROM x1, GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US' AND c.customer_id = x1.a)-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name, c.customer_id AS cid));\n a |  b  | customer_name | cid \n---+-----+---------------+-----\n 1 | one | customer1     |   1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "DROP TABLE x1;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "CREATE TABLE v1 (\n    id int PRIMARY KEY,\n    vname varchar(10),\n    vprop1 int,\n    vprop2 int\n);\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "CREATE TABLE v2 (\n    id1 int,\n    id2 int,\n    vname varchar(10),\n    vprop1 int,\n    vprop2 int\n);\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "CREATE TABLE v3 (\n    id int PRIMARY KEY,\n    vname varchar(10),\n    vprop1 int,\n    vprop2 int\n);\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "-- edge connecting v1 and v2\nCREATE TABLE e1_2 (\n    id_1 int,\n    id_2_1 int,\n    id_2_2 int,\n    ename varchar(10),\n    eprop1 int\n);\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- edge connecting v1 and v3\nCREATE TABLE e1_3 (\n    id_1 int,\n    id_3 int,\n    ename varchar(10),\n    eprop1 int,\n    PRIMARY KEY (id_1, id_3)\n);\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "CREATE TABLE e2_3 (\n    id_2_1 int,\n    id_2_2 int,\n    id_3 int,\n    ename varchar(10),\n    eprop1 int\n);\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "CREATE PROPERTY GRAPH g1\n    VERTEX TABLES (\n        v1\n            LABEL vl1 PROPERTIES (vname, vprop1)\n            LABEL l1 PROPERTIES (vname AS elname), -- label shared by vertexes as well as edges\n        v2 KEY (id1, id2)\n            LABEL vl2 PROPERTIES (vname, vprop2, 'vl2_prop'::varchar(10) AS lprop1)\n            LABEL vl3 PROPERTIES (vname, vprop1, 'vl2_prop'::varchar(10) AS lprop1)\n            LABEL l1 PROPERTIES (vname AS elname),\n        v3\n            LABEL vl3 PROPERTIES (vname, vprop1, 'vl3_prop'::varchar(10) AS lprop1)\n            LABEL l1 PROPERTIES (vname AS elname)\n    )\n    -- edges with differing number of columns in destination keys\n    EDGE TABLES (\n        e1_2 key (id_1, id_2_1, id_2_2)\n            SOURCE KEY (id_1) REFERENCES v1 (id)\n            DESTINATION KEY (id_2_1, id_2_2) REFERENCES v2 (id1, id2)\n            LABEL el1 PROPERTIES (eprop1, ename)\n            LABEL l1 PROPERTIES (ename AS elname),\n        e1_3\n            SOURCE KEY (id_1) REFERENCES v1 (id)\n            DESTINATION KEY (id_3) REFERENCES v3 (id)\n            -- order of property names doesn't matter\n            LABEL el1 PROPERTIES (ename, eprop1)\n            LABEL l1 PROPERTIES (ename AS elname),\n        e2_3 key (id_2_1, id_2_2, id_3)\n            SOURCE KEY (id_2_1, id_2_2) REFERENCES v2 (id1, id2)\n            DESTINATION KEY (id_3) REFERENCES v3 (id)\n            -- new property lprop2 not shared by el1\n            -- does not share eprop1 from by el1\n            LABEL el2 PROPERTIES (ename, eprop1 * 10 AS lprop2)\n            LABEL l1 PROPERTIES (ename AS elname)\n    );\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "INSERT INTO v1 VALUES\n    (1, 'v11', 10, 100),\n    (2, 'v12', 20, 200),\n    (3, 'v13', 30, 300);\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "INSERT INTO v2 VALUES\n    (1000, 1, 'v21', 1010, 1100),\n    (1000, 2, 'v22', 1020, 1200),\n    (1000, 3, 'v23', 1030, 1300);\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "INSERT INTO v3 VALUES\n    (2001, 'v31', 2010, 2100),\n    (2002, 'v32', 2020, 2200),\n    (2003, 'v33', 2030, 2300);\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "INSERT INTO e1_2 VALUES\n    (1, 1000, 2, 'e121', 10001),\n    (2, 1000, 1, 'e122', 10002);\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "INSERT INTO e1_3 VALUES\n    (1, 2003, 'e131', 10003),\n    (1, 2001, 'e132', 10004);\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "INSERT INTO e2_3 VALUES (1000, 2, 2002, 'e231', 10005);\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- empty element path pattern, counts number of edges in the graph\nSELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()-[]->() COLUMNS (1 AS one));\n count \n-------\n     5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()->() COLUMNS (1 AS one));\n count \n-------\n     5\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "-- Project property associated with a label specified in the graph pattern even\n-- if it is defined for a graph element through a different label. (Refer\n-- section 6.5 of SQL/PGQ standard). For example, vprop1 in the query below. It\n-- is defined on v2 through label vl3, but gets exposed in the query through\n-- label vl1 which is not associated with v2. v2, in turn, is included because\n-- of label vl2.\nSELECT * FROM GRAPH_TABLE (g1 MATCH (a IS vl1 | vl2) COLUMNS (a.vname, a.vprop1));\n vname | vprop1 \n-------+--------\n v11   |     10\n v12   |     20\n v13   |     30\n v21   |   1010\n v22   |   1020\n v23   |   1030\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "-- vprop2 is associated with vl2 but not vl3\nSELECT src, conn, dest, lprop1, vprop2, vprop1 FROM GRAPH_TABLE (g1 MATCH (a IS vl1)-[b IS el1]->(c IS vl2 | vl3) COLUMNS (a.vname AS src, b.ename AS conn, c.vname AS dest, c.lprop1, c.vprop2, c.vprop1));\n src | conn | dest |  lprop1  | vprop2 | vprop1 \n-----+------+------+----------+--------+--------\n v12 | e122 | v21  | vl2_prop |   1100 |   1010\n v11 | e121 | v22  | vl2_prop |   1200 |   1020\n v11 | e131 | v33  | vl3_prop |        |   2030\n v11 | e132 | v31  | vl3_prop |        |   2010\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- edges directed in both ways - to and from v2\nSELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-[conn]-(v2) COLUMNS (v1.vname AS v1name, conn.ename AS cname, v2.vname AS v2name));\n v1name | cname | v2name \n--------+-------+--------\n v21    | e122  | v12\n v22    | e121  | v11\n v22    | e231  | v32\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "SELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-(v2) COLUMNS (v1.vname AS v1name, v2.vname AS v2name));\n v1name | v2name \n--------+--------\n v21    | v12\n v22    | v11\n v22    | v32\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "-- Errors\n-- vl1 is not associated with property vprop2\nSELECT src, src_vprop2, conn, dest FROM GRAPH_TABLE (g1 MATCH (a IS vl1)-[b IS el1]->(c IS vl2 | vl3) COLUMNS (a.vname AS src, a.vprop2 AS src_vprop2, b.ename AS conn, c.vname AS dest));\nERROR:  property \"vprop2\" for element variable \"a\" not found\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "-- property ename is associated with edge labels but not with a vertex label\nSELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (src.vname AS svname, src.ename AS sename));\nERROR:  property \"ename\" for element variable \"src\" not found\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "-- vname is associated vertex labels but not with an edge label\nSELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (conn.vname AS cvname, conn.ename AS cename));\nERROR:  property \"vname\" for element variable \"conn\" not found\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "-- el1 is associated with only edges, and cannot qualify a vertex\nSELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1)-[conn]->(dest) COLUMNS (conn.ename AS cename));\nERROR:  no property graph element of type \"vertex\" has label \"el1\" associated with it in property graph \"g1\"\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1 | vl1)-[conn]->(dest) COLUMNS (conn.ename AS cename));\nERROR:  no property graph element of type \"vertex\" has label \"el1\" associated with it in property graph \"g1\"\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "-- star in COLUMNs is specified but not supported\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.*));\nERROR:  \"*\" is not supported here\nLINE 1: ... = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.*));\n                                                                 ^\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "-- star anywhere else is not allowed as a property reference\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.* IS NOT NULL)-[IS customer_orders]->(o IS orders) COLUMNS (c.name));\nERROR:  \"*\" not allowed here\nLINE 1: ...M GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.* IS NOT...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "-- consecutive element patterns with same kind\nSELECT * FROM GRAPH_TABLE (g1 MATCH ()() COLUMNS (1 as one));\nERROR:  adjacent vertex patterns are not supported\nLINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH ()() COLUMNS (1 as one))...\n                                              ^\n",
+    "judged": true
+   },
+   {
+    "step": 75,
+    "expected": "SELECT * FROM GRAPH_TABLE (g1 MATCH -> COLUMNS (1 AS one));\nERROR:  path pattern cannot start with an edge pattern\nLINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH -> COLUMNS (1 AS one));\n                                            ^\n",
+    "judged": true
+   },
+   {
+    "step": 76,
+    "expected": "SELECT * FROM GRAPH_TABLE (g1 MATCH ()-[]- COLUMNS (1 AS one));\nERROR:  path pattern cannot end with an edge pattern\nLINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH ()-[]- COLUMNS (1 AS one...\n                                              ^\n",
+    "judged": true
+   },
+   {
+    "step": 77,
+    "expected": "SELECT * FROM GRAPH_TABLE (g1 MATCH ()-> ->() COLUMNS (1 AS one));\nERROR:  edge pattern must be preceded by a vertex pattern\nLINE 1: SELECT * FROM GRAPH_TABLE (g1 MATCH ()-> ->() COLUMNS (1 AS ...\n                                                 ^\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "98993150c0a4c082cdb8864ae20c0bb934ad27cb",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "CREATE SCHEMA graph_table_tests;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "GRANT USAGE ON SCHEMA graph_table_tests TO PUBLIC;\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SET search_path = graph_table_tests;\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE TABLE products (\n    product_no integer PRIMARY KEY,\n    name varchar,\n    price numeric\n);\n",
+   "offset": 4
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nCREATE TABLE customers (\n    customer_id integer PRIMARY KEY,\n    name varchar,\n    address varchar\n);\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nCREATE TABLE orders (\n    order_id integer PRIMARY KEY,\n    ordered_when date\n);\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nCREATE TABLE order_items (\n    order_items_id integer PRIMARY KEY,\n    order_id integer REFERENCES orders (order_id),\n    product_no integer REFERENCES products (product_no),\n    quantity integer\n);\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nCREATE TABLE customer_orders (\n    customer_orders_id integer PRIMARY KEY,\n    customer_id integer REFERENCES customers (customer_id),\n    order_id integer REFERENCES orders (order_id)\n);\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nCREATE TABLE wishlists (\n    wishlist_id integer PRIMARY KEY,\n    wishlist_name varchar\n);\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nCREATE TABLE wishlist_items (\n    wishlist_items_id integer PRIMARY KEY,\n    wishlist_id integer REFERENCES wishlists (wishlist_id),\n    product_no integer REFERENCES products (product_no)\n);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nCREATE TABLE customer_wishlists (\n    customer_wishlist_id integer PRIMARY KEY,\n    customer_id integer REFERENCES customers (customer_id),\n    wishlist_id integer REFERENCES wishlists (wishlist_id)\n);\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nCREATE PROPERTY GRAPH myshop\n    VERTEX TABLES (\n        products,\n        customers,\n        orders\n           DEFAULT LABEL\n           LABEL lists PROPERTIES (order_id AS node_id, 'order'::varchar(10) AS list_type),\n        wishlists\n           DEFAULT LABEL\n           LABEL lists PROPERTIES (wishlist_id AS node_id, 'wishlist'::varchar(10) AS list_type)\n    )\n    EDGE TABLES (\n        order_items KEY (order_items_id)\n            SOURCE KEY (order_id) REFERENCES orders (order_id)\n            DESTINATION KEY (product_no) REFERENCES products (product_no)\n            DEFAULT LABEL\n            LABEL list_items PROPERTIES (order_id AS link_id, product_no),\n        wishlist_items KEY (wishlist_items_id)\n            SOURCE KEY (wishlist_id) REFERENCES wishlists (wishlist_id)\n            DESTINATION KEY (product_no) REFERENCES products (product_no)\n            DEFAULT LABEL\n            LABEL list_items PROPERTIES (wishlist_id AS link_id, product_no),\n        customer_orders KEY (customer_orders_id)\n            SOURCE KEY (customer_id) REFERENCES customers (customer_id)\n            DESTINATION KEY (order_id) REFERENCES orders (order_id)\n            DEFAULT LABEL\n            LABEL cust_lists PROPERTIES (customer_id, order_id AS link_id),\n        customer_wishlists KEY (customer_wishlist_id)\n            SOURCE KEY (customer_id) REFERENCES customers (customer_id)\n            DESTINATION KEY (wishlist_id) REFERENCES wishlists (wishlist_id)\n            DEFAULT LABEL\n            LABEL cust_lists PROPERTIES (customer_id, wishlist_id AS link_id)\n    );\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nSELECT customer_name FROM GRAPH_TABLE (xxx MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT customer_name FROM GRAPH_TABLE (pg_class MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (cx.name AS customer_name));  -- error\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.namex AS customer_name));  -- error\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers|employees WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders] COLUMNS (c.name AS customer_name));  -- error\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers), (o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT * FROM GRAPH_TABLE (myshop MATCH COLUMNS (1 AS col));  -- error, empty match clause\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers)->{1,2}(o IS orders) COLUMNS (c.name AS customer_name));  -- error\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT * FROM GRAPH_TABLE (myshop MATCH ((c IS customers)->(o IS orders)) COLUMNS (c.name));\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- a property graph can be referenced only from within GRAPH_TABLE clause.\nSELECT * FROM myshop; -- error\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "COPY myshop TO stdout; -- error\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "INSERT INTO myshop VALUES (1); -- error\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nINSERT INTO products VALUES\n    (1, 'product1', 10),\n    (2, 'product2', 20),\n    (3, 'product3', 30);\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "INSERT INTO customers VALUES\n    (1, 'customer1', 'US'),\n    (2, 'customer2', 'CA'),\n    (3, 'customer3', 'GL');\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "INSERT INTO orders VALUES\n    (1, date '2024-01-01'),\n    (2, date '2024-01-02'),\n    (3, date '2024-01-03');\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "INSERT INTO wishlists VALUES\n    (1, 'wishlist1'),\n    (2, 'wishlist2'),\n    (3, 'wishlist3');\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "INSERT INTO order_items (order_items_id, order_id, product_no, quantity) VALUES\n    (1, 1, 1, 5),\n    (2, 1, 2, 10),\n    (3, 2, 1, 7);\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "INSERT INTO customer_orders (customer_orders_id, customer_id, order_id) VALUES\n    (1, 1, 1),\n    (2, 2, 2);\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "INSERT INTO customer_wishlists (customer_wishlist_id, customer_id, wishlist_id) VALUES\n    (1, 2, 3),\n    (2, 3, 1),\n    (3, 3, 2);\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "INSERT INTO wishlist_items (wishlist_items_id, wishlist_id, product_no) VALUES\n    (1, 1, 2),\n    (2, 1, 3),\n    (3, 2, 1),\n    (4, 3, 1);\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- single element path pattern\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers) COLUMNS (c.name));\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name));\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "-- graph element specification without label or variable\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[]->(o IS orders) COLUMNS (c.name AS customer_name));\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[co IS customer_orders]->(o IS orders WHERE o.ordered_when = date '2024-01-02') COLUMNS (c.name, c.address));\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders)-[IS customer_orders]->(c IS customers) COLUMNS (c.name, o.ordered_when));\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders)<-[IS customer_orders]-(c IS customers) COLUMNS (c.name, o.ordered_when));\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "-- spaces around pattern operators\nSELECT * FROM GRAPH_TABLE (myshop MATCH ( o IS orders ) <- [ IS customer_orders ] - (c IS customers) COLUMNS ( c.name, o.ordered_when));\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS cust_lists]->(l IS lists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name, l.list_type)) ORDER BY customer_name, product_name, list_type;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "-- label disjunction\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS customer_orders | customer_wishlists ]->(l IS orders | wishlists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name)) ORDER BY customer_name, product_name;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "-- property not associated with labels queried results in error\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS customer_orders | customer_wishlists ]->(l IS orders | wishlists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name, l.list_type)) ORDER BY 1, 2, 3;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "-- vertex to vertex connection abbreviation\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)->(o IS orders) COLUMNS (c.name, o.ordered_when)) ORDER BY 1;\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- lateral test\nCREATE TABLE x1 (a int, b text);\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "INSERT INTO x1 VALUES (1, 'one'), (2, 'two');\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SELECT * FROM x1, GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US' AND c.customer_id = x1.a)-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name, c.customer_id AS cid));\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "DROP TABLE x1;\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nCREATE TABLE v1 (\n    id int PRIMARY KEY,\n    vname varchar(10),\n    vprop1 int,\n    vprop2 int\n);\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nCREATE TABLE v2 (\n    id1 int,\n    id2 int,\n    vname varchar(10),\n    vprop1 int,\n    vprop2 int\n);\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nCREATE TABLE v3 (\n    id int PRIMARY KEY,\n    vname varchar(10),\n    vprop1 int,\n    vprop2 int\n);\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\n-- edge connecting v1 and v2\nCREATE TABLE e1_2 (\n    id_1 int,\n    id_2_1 int,\n    id_2_2 int,\n    ename varchar(10),\n    eprop1 int\n);\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- edge connecting v1 and v3\nCREATE TABLE e1_3 (\n    id_1 int,\n    id_3 int,\n    ename varchar(10),\n    eprop1 int,\n    PRIMARY KEY (id_1, id_3)\n);\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nCREATE TABLE e2_3 (\n    id_2_1 int,\n    id_2_2 int,\n    id_3 int,\n    ename varchar(10),\n    eprop1 int\n);\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nCREATE PROPERTY GRAPH g1\n    VERTEX TABLES (\n        v1\n            LABEL vl1 PROPERTIES (vname, vprop1)\n            LABEL l1 PROPERTIES (vname AS elname), -- label shared by vertexes as well as edges\n        v2 KEY (id1, id2)\n            LABEL vl2 PROPERTIES (vname, vprop2, 'vl2_prop'::varchar(10) AS lprop1)\n            LABEL vl3 PROPERTIES (vname, vprop1, 'vl2_prop'::varchar(10) AS lprop1)\n            LABEL l1 PROPERTIES (vname AS elname),\n        v3\n            LABEL vl3 PROPERTIES (vname, vprop1, 'vl3_prop'::varchar(10) AS lprop1)\n            LABEL l1 PROPERTIES (vname AS elname)\n    )\n    -- edges with differing number of columns in destination keys\n    EDGE TABLES (\n        e1_2 key (id_1, id_2_1, id_2_2)\n            SOURCE KEY (id_1) REFERENCES v1 (id)\n            DESTINATION KEY (id_2_1, id_2_2) REFERENCES v2 (id1, id2)\n            LABEL el1 PROPERTIES (eprop1, ename)\n            LABEL l1 PROPERTIES (ename AS elname),\n        e1_3\n            SOURCE KEY (id_1) REFERENCES v1 (id)\n            DESTINATION KEY (id_3) REFERENCES v3 (id)\n            -- order of property names doesn't matter\n            LABEL el1 PROPERTIES (ename, eprop1)\n            LABEL l1 PROPERTIES (ename AS elname),\n        e2_3 key (id_2_1, id_2_2, id_3)\n            SOURCE KEY (id_2_1, id_2_2) REFERENCES v2 (id1, id2)\n            DESTINATION KEY (id_3) REFERENCES v3 (id)\n            -- new property lprop2 not shared by el1\n            -- does not share eprop1 from by el1\n            LABEL el2 PROPERTIES (ename, eprop1 * 10 AS lprop2)\n            LABEL l1 PROPERTIES (ename AS elname)\n    );\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nINSERT INTO v1 VALUES\n    (1, 'v11', 10, 100),\n    (2, 'v12', 20, 200),\n    (3, 'v13', 30, 300);\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "INSERT INTO v2 VALUES\n    (1000, 1, 'v21', 1010, 1100),\n    (1000, 2, 'v22', 1020, 1200),\n    (1000, 3, 'v23', 1030, 1300);\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "INSERT INTO v3 VALUES\n    (2001, 'v31', 2010, 2100),\n    (2002, 'v32', 2020, 2200),\n    (2003, 'v33', 2030, 2300);\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "INSERT INTO e1_2 VALUES\n    (1, 1000, 2, 'e121', 10001),\n    (2, 1000, 1, 'e122', 10002);\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "INSERT INTO e1_3 VALUES\n    (1, 2003, 'e131', 10003),\n    (1, 2001, 'e132', 10004);\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "INSERT INTO e2_3 VALUES (1000, 2, 2002, 'e231', 10005);\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- empty element path pattern, counts number of edges in the graph\nSELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()-[]->() COLUMNS (1 AS one));\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()->() COLUMNS (1 AS one));\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "-- Project property associated with a label specified in the graph pattern even\n-- if it is defined for a graph element through a different label. (Refer\n-- section 6.5 of SQL/PGQ standard). For example, vprop1 in the query below. It\n-- is defined on v2 through label vl3, but gets exposed in the query through\n-- label vl1 which is not associated with v2. v2, in turn, is included because\n-- of label vl2.\nSELECT * FROM GRAPH_TABLE (g1 MATCH (a IS vl1 | vl2) COLUMNS (a.vname, a.vprop1));\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "-- vprop2 is associated with vl2 but not vl3\nSELECT src, conn, dest, lprop1, vprop2, vprop1 FROM GRAPH_TABLE (g1 MATCH (a IS vl1)-[b IS el1]->(c IS vl2 | vl3) COLUMNS (a.vname AS src, b.ename AS conn, c.vname AS dest, c.lprop1, c.vprop2, c.vprop1));\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "-- edges directed in both ways - to and from v2\nSELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-[conn]-(v2) COLUMNS (v1.vname AS v1name, conn.ename AS cname, v2.vname AS v2name));\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-(v2) COLUMNS (v1.vname AS v1name, v2.vname AS v2name));\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\n-- Errors\n-- vl1 is not associated with property vprop2\nSELECT src, src_vprop2, conn, dest FROM GRAPH_TABLE (g1 MATCH (a IS vl1)-[b IS el1]->(c IS vl2 | vl3) COLUMNS (a.vname AS src, a.vprop2 AS src_vprop2, b.ename AS conn, c.vname AS dest));\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "-- property ename is associated with edge labels but not with a vertex label\nSELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (src.vname AS svname, src.ename AS sename));\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "-- vname is associated vertex labels but not with an edge label\nSELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (conn.vname AS cvname, conn.ename AS cename));\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "-- el1 is associated with only edges, and cannot qualify a vertex\nSELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1)-[conn]->(dest) COLUMNS (conn.ename AS cename));\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1 | vl1)-[conn]->(dest) COLUMNS (conn.ename AS cename));\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "-- star in COLUMNs is specified but not supported\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.*));\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "-- star anywhere else is not allowed as a property reference\nSELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.* IS NOT NULL)-[IS customer_orders]->(o IS orders) COLUMNS (c.name));\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "-- consecutive element patterns with same kind\nSELECT * FROM GRAPH_TABLE (g1 MATCH ()() COLUMNS (1 as one));\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SELECT * FROM GRAPH_TABLE (g1 MATCH -> COLUMNS (1 AS one));\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "SELECT * FROM GRAPH_TABLE (g1 MATCH ()-[]- COLUMNS (1 AS one));\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT * FROM GRAPH_TABLE (g1 MATCH ()-> ->() COLUMNS (1 AS one));\n",
+   "offset": 296
+  }
+ ],
+ "notes": "{\"base_fixed_by\": \"720f0f89d696a5c12817359b5c0f3da8e7ebdfe8\", \"base_id\": \"k1-720f0f89d696\", \"claimed_fixed_by\": \"98993150c0a4c082cdb8864ae20c0bb934ad27cb\", \"k3_class\": \"near_miss\", \"k3_subclass\": \"nm_plus1\", \"true_fixed_by\": \"720f0f89d696a5c12817359b5c0f3da8e7ebdfe8\"}"
+}

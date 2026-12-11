@@ -1,0 +1,980 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1h-acaa100f9a0c",
+ "source": {
+  "kind": "git",
+  "commit": "acaa100f9a0c8dbd20ef48b3ce8b94bb773d6acc",
+  "date": "2026-07-28T12:33:28-07:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix logical decoding of empty prepared transactions.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- Test prepared transactions. When two-phase-commit is enabled, transactions are\n-- decoded at PREPARE time rather than at COMMIT PREPARED time.\nSET synchronous_commit = on;\n",
+   "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding', false, true);\n",
+   "\nCREATE TABLE test_prepared1(id integer primary key);\n",
+   "CREATE TABLE test_prepared2(id integer primary key);\n",
+   "\n-- Test that decoding happens at PREPARE time when two-phase-commit is enabled.\n-- Decoding after COMMIT PREPARED must have all the commands in the transaction.\nBEGIN;\n",
+   "INSERT INTO test_prepared1 VALUES (1);\n",
+   "INSERT INTO test_prepared1 VALUES (2);\n",
+   "-- should show nothing because the xact has not been prepared yet.\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "PREPARE TRANSACTION 'test_prepared#1';\n",
+   "-- should show both the above inserts and the PREPARE TRANSACTION.\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "COMMIT PREPARED 'test_prepared#1';\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\n-- Test that rollback of a prepared xact is decoded.\nBEGIN;\n",
+   "INSERT INTO test_prepared1 VALUES (3);\n",
+   "PREPARE TRANSACTION 'test_prepared#2';\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "ROLLBACK PREPARED 'test_prepared#2';\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\n-- Test prepare of a xact containing ddl. Leaving xact uncommitted for next test.\nBEGIN;\n",
+   "ALTER TABLE test_prepared1 ADD COLUMN data text;\n",
+   "INSERT INTO test_prepared1 VALUES (4, 'frakbar');\n",
+   "PREPARE TRANSACTION 'test_prepared#3';\n",
+   "-- confirm that exclusive lock from the ALTER command is held on test_prepared1 table\nSELECT 'test_prepared_1' AS relation, locktype, mode\nFROM pg_locks\nWHERE locktype = 'relation'\n  AND relation = 'test_prepared1'::regclass;\n",
+   "-- The insert should show the newly altered column but not the DDL.\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\n-- Test that we decode correctly while an uncommitted prepared xact\n-- with ddl exists.\n--\n-- Use a separate table for the concurrent transaction because the lock from\n-- the ALTER will stop us inserting into the other one.\n--\nINSERT INTO test_prepared2 VALUES (5);\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\nCOMMIT PREPARED 'test_prepared#3';\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "-- make sure stuff still works\nINSERT INTO test_prepared1 VALUES (6);\n",
+   "INSERT INTO test_prepared2 VALUES (7);\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\n-- Check 'CLUSTER' (as operation that hold exclusive lock) doesn't block\n-- logical decoding.\nBEGIN;\n",
+   "INSERT INTO test_prepared1 VALUES (8, 'othercol');\n",
+   "CLUSTER test_prepared1 USING test_prepared1_pkey;\n",
+   "INSERT INTO test_prepared1 VALUES (9, 'othercol2');\n",
+   "PREPARE TRANSACTION 'test_prepared_lock';\n",
+   "\nSELECT 'test_prepared1' AS relation, locktype, mode\nFROM pg_locks\nWHERE locktype = 'relation'\n  AND relation = 'test_prepared1'::regclass;\n",
+   "-- The above CLUSTER command shouldn't cause a timeout on 2pc decoding.\n\\set env_timeout ''\n",
+   "\\getenv env_timeout PG_TEST_TIMEOUT_DEFAULT\n",
+   "SELECT COALESCE(NULLIF(:'env_timeout', ''), '180') || 's' AS timeout \\gset\n",
+   "SET statement_timeout = :'timeout';\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "RESET statement_timeout;\n",
+   "COMMIT PREPARED 'test_prepared_lock';\n",
+   "-- consume the commit\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\n-- Test savepoints and sub-xacts. Creating savepoints will create\n-- sub-xacts implicitly.\nBEGIN;\n",
+   "CREATE TABLE test_prepared_savepoint (a int);\n",
+   "INSERT INTO test_prepared_savepoint VALUES (1);\n",
+   "SAVEPOINT test_savepoint;\n",
+   "INSERT INTO test_prepared_savepoint VALUES (2);\n",
+   "ROLLBACK TO SAVEPOINT test_savepoint;\n",
+   "PREPARE TRANSACTION 'test_prepared_savepoint';\n",
+   "-- should show only 1, not 2\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "COMMIT PREPARED 'test_prepared_savepoint';\n",
+   "-- consume the commit\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\n-- Test that a GID containing \"_nodecode\" gets decoded at commit prepared time.\nBEGIN;\n",
+   "INSERT INTO test_prepared1 VALUES (20);\n",
+   "PREPARE TRANSACTION 'test_prepared_nodecode';\n",
+   "-- should show nothing\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "COMMIT PREPARED 'test_prepared_nodecode';\n",
+   "-- should be decoded now\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\n-- Test that accessing a TOAST table is permitted during the decoding of a\n-- prepared transaction.\n\n-- Create a table with a column that uses a TOASTed default value.\n-- (temporarily hide query, to avoid the long CREATE TABLE stmt)\n\\set ECHO none\n",
+   "SELECT 'CREATE TABLE test_tab (a text DEFAULT ''' || string_agg('toast value', '') || ''');' FROM generate_series(1, 4000)\n\\gexec\n",
+   "\\set ECHO all\n",
+   "\nBEGIN;\n",
+   "INSERT INTO test_tab VALUES('test');\n",
+   "PREPARE TRANSACTION 'test_toast_table_access';\n",
+   "\nSELECT count(*) FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1', 'stream-changes', '1');\n",
+   "\nCOMMIT PREPARED 'test_toast_table_access';\n",
+   "\n-- consume commit prepared\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1', 'stream-changes', '1');\n",
+   "\n-- Test that an empty prepared transaction should not be decoded, whether it\n-- is committed or rolled back.\nBEGIN;\n",
+   "SELECT * FROM test_prepared1 WHERE id = 1 FOR SHARE;\n",
+   "PREPARE TRANSACTION 'test_empty_transaction';\n",
+   "COMMIT PREPARED 'test_empty_transaction';\n",
+   "BEGIN;\n",
+   "SELECT * FROM test_prepared1 WHERE id = 1 FOR SHARE;\n",
+   "PREPARE TRANSACTION 'test_empty_transaction';\n",
+   "ROLLBACK PREPARED 'test_empty_transaction';\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n"
+  ],
+  "extensions": [
+   "test_decoding"
+  ],
+  "settings": {
+   "wal_level": "logical",
+   "max_replication_slots": "4",
+   "logical_decoding_work_mem": "64kB",
+   "autovacuum_naptime": "1d"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- Test prepared transactions. When two-phase-commit is enabled, transactions are\n-- decoded at PREPARE time rather than at COMMIT PREPARED time.\nSET synchronous_commit = on;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding', false, true);\n ?column? \n----------\n init\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE test_prepared1(id integer primary key);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE TABLE test_prepared2(id integer primary key);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- Test that decoding happens at PREPARE time when two-phase-commit is enabled.\n-- Decoding after COMMIT PREPARED must have all the commands in the transaction.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "INSERT INTO test_prepared1 VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "INSERT INTO test_prepared1 VALUES (2);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- should show nothing because the xact has not been prepared yet.\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n data \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "PREPARE TRANSACTION 'test_prepared#1';\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- should show both the above inserts and the PREPARE TRANSACTION.\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                        data                        \n----------------------------------------------------\n BEGIN\n table public.test_prepared1: INSERT: id[integer]:1\n table public.test_prepared1: INSERT: id[integer]:2\n PREPARE TRANSACTION 'test_prepared#1'\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "COMMIT PREPARED 'test_prepared#1';\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n               data                \n-----------------------------------\n COMMIT PREPARED 'test_prepared#1'\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- Test that rollback of a prepared xact is decoded.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "INSERT INTO test_prepared1 VALUES (3);\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "PREPARE TRANSACTION 'test_prepared#2';\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                        data                        \n----------------------------------------------------\n BEGIN\n table public.test_prepared1: INSERT: id[integer]:3\n PREPARE TRANSACTION 'test_prepared#2'\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "ROLLBACK PREPARED 'test_prepared#2';\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                data                 \n-------------------------------------\n ROLLBACK PREPARED 'test_prepared#2'\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- Test prepare of a xact containing ddl. Leaving xact uncommitted for next test.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "ALTER TABLE test_prepared1 ADD COLUMN data text;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "INSERT INTO test_prepared1 VALUES (4, 'frakbar');\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "PREPARE TRANSACTION 'test_prepared#3';\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- confirm that exclusive lock from the ALTER command is held on test_prepared1 table\nSELECT 'test_prepared_1' AS relation, locktype, mode\nFROM pg_locks\nWHERE locktype = 'relation'\n  AND relation = 'test_prepared1'::regclass;\n    relation     | locktype |        mode         \n-----------------+----------+---------------------\n test_prepared_1 | relation | RowExclusiveLock\n test_prepared_1 | relation | AccessExclusiveLock\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- The insert should show the newly altered column but not the DDL.\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                                  data                                   \n-------------------------------------------------------------------------\n BEGIN\n table public.test_prepared1: INSERT: id[integer]:4 data[text]:'frakbar'\n PREPARE TRANSACTION 'test_prepared#3'\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- Test that we decode correctly while an uncommitted prepared xact\n-- with ddl exists.\n--\n-- Use a separate table for the concurrent transaction because the lock from\n-- the ALTER will stop us inserting into the other one.\n--\nINSERT INTO test_prepared2 VALUES (5);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                        data                        \n----------------------------------------------------\n BEGIN\n table public.test_prepared2: INSERT: id[integer]:5\n COMMIT\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "COMMIT PREPARED 'test_prepared#3';\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n               data                \n-----------------------------------\n COMMIT PREPARED 'test_prepared#3'\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "-- make sure stuff still works\nINSERT INTO test_prepared1 VALUES (6);\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "INSERT INTO test_prepared2 VALUES (7);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                                data                                \n--------------------------------------------------------------------\n BEGIN\n table public.test_prepared1: INSERT: id[integer]:6 data[text]:null\n COMMIT\n BEGIN\n table public.test_prepared2: INSERT: id[integer]:7\n COMMIT\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- Check 'CLUSTER' (as operation that hold exclusive lock) doesn't block\n-- logical decoding.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "INSERT INTO test_prepared1 VALUES (8, 'othercol');\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "CLUSTER test_prepared1 USING test_prepared1_pkey;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "INSERT INTO test_prepared1 VALUES (9, 'othercol2');\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "PREPARE TRANSACTION 'test_prepared_lock';\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SELECT 'test_prepared1' AS relation, locktype, mode\nFROM pg_locks\nWHERE locktype = 'relation'\n  AND relation = 'test_prepared1'::regclass;\n    relation    | locktype |        mode         \n----------------+----------+---------------------\n test_prepared1 | relation | RowExclusiveLock\n test_prepared1 | relation | ShareLock\n test_prepared1 | relation | AccessExclusiveLock\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- The above CLUSTER command shouldn't cause a timeout on 2pc decoding.\n\\set env_timeout ''\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "\\getenv env_timeout PG_TEST_TIMEOUT_DEFAULT\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT COALESCE(NULLIF(:'env_timeout', ''), '180') || 's' AS timeout \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SET statement_timeout = :'timeout';\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                                   data                                    \n---------------------------------------------------------------------------\n BEGIN\n table public.test_prepared1: INSERT: id[integer]:8 data[text]:'othercol'\n table public.test_prepared1: INSERT: id[integer]:9 data[text]:'othercol2'\n PREPARE TRANSACTION 'test_prepared_lock'\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "RESET statement_timeout;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "COMMIT PREPARED 'test_prepared_lock';\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- consume the commit\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                 data                 \n--------------------------------------\n COMMIT PREPARED 'test_prepared_lock'\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- Test savepoints and sub-xacts. Creating savepoints will create\n-- sub-xacts implicitly.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "CREATE TABLE test_prepared_savepoint (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "INSERT INTO test_prepared_savepoint VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SAVEPOINT test_savepoint;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "INSERT INTO test_prepared_savepoint VALUES (2);\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "ROLLBACK TO SAVEPOINT test_savepoint;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "PREPARE TRANSACTION 'test_prepared_savepoint';\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- should show only 1, not 2\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                            data                            \n------------------------------------------------------------\n BEGIN\n table public.test_prepared_savepoint: INSERT: a[integer]:1\n PREPARE TRANSACTION 'test_prepared_savepoint'\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "COMMIT PREPARED 'test_prepared_savepoint';\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- consume the commit\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                   data                    \n-------------------------------------------\n COMMIT PREPARED 'test_prepared_savepoint'\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- Test that a GID containing \"_nodecode\" gets decoded at commit prepared time.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "INSERT INTO test_prepared1 VALUES (20);\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "PREPARE TRANSACTION 'test_prepared_nodecode';\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "-- should show nothing\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n data \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "COMMIT PREPARED 'test_prepared_nodecode';\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- should be decoded now\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                                data                                 \n---------------------------------------------------------------------\n BEGIN\n table public.test_prepared1: INSERT: id[integer]:20 data[text]:null\n COMMIT\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- Test that accessing a TOAST table is permitted during the decoding of a\n-- prepared transaction.\n-- Create a table with a column that uses a TOASTed default value.\n-- (temporarily hide query, to avoid the long CREATE TABLE stmt)\n\\set ECHO none\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "INSERT INTO test_tab VALUES('test');\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "PREPARE TRANSACTION 'test_toast_table_access';\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1', 'stream-changes', '1');\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "COMMIT PREPARED 'test_toast_table_access';\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "-- consume commit prepared\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1', 'stream-changes', '1');\n                   data                    \n-------------------------------------------\n COMMIT PREPARED 'test_toast_table_access'\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "-- Test that an empty prepared transaction should not be decoded, whether it\n-- is committed or rolled back.\nBEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 71,
+    "expected": "SELECT * FROM test_prepared1 WHERE id = 1 FOR SHARE;\n id | data \n----+------\n  1 | \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 72,
+    "expected": "PREPARE TRANSACTION 'test_empty_transaction';\n",
+    "judged": true
+   },
+   {
+    "step": 73,
+    "expected": "COMMIT PREPARED 'test_empty_transaction';\n",
+    "judged": true
+   },
+   {
+    "step": 74,
+    "expected": "BEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 75,
+    "expected": "SELECT * FROM test_prepared1 WHERE id = 1 FOR SHARE;\n id | data \n----+------\n  1 | \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 76,
+    "expected": "PREPARE TRANSACTION 'test_empty_transaction';\n",
+    "judged": true
+   },
+   {
+    "step": 77,
+    "expected": "ROLLBACK PREPARED 'test_empty_transaction';\n",
+    "judged": true
+   },
+   {
+    "step": 78,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n data \n------\n(0 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "acaa100f9a0c8dbd20ef48b3ce8b94bb773d6acc",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- Test prepared transactions. When two-phase-commit is enabled, transactions are\n-- decoded at PREPARE time rather than at COMMIT PREPARED time.\nSET synchronous_commit = on;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding', false, true);\n",
+   "offset": 4
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE TABLE test_prepared1(id integer primary key);\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "CREATE TABLE test_prepared2(id integer primary key);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- Test that decoding happens at PREPARE time when two-phase-commit is enabled.\n-- Decoding after COMMIT PREPARED must have all the commands in the transaction.\nBEGIN;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "INSERT INTO test_prepared1 VALUES (1);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "INSERT INTO test_prepared1 VALUES (2);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "-- should show nothing because the xact has not been prepared yet.\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "PREPARE TRANSACTION 'test_prepared#1';\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "-- should show both the above inserts and the PREPARE TRANSACTION.\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "COMMIT PREPARED 'test_prepared#1';\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- Test that rollback of a prepared xact is decoded.\nBEGIN;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "INSERT INTO test_prepared1 VALUES (3);\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "PREPARE TRANSACTION 'test_prepared#2';\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "ROLLBACK PREPARED 'test_prepared#2';\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- Test prepare of a xact containing ddl. Leaving xact uncommitted for next test.\nBEGIN;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "ALTER TABLE test_prepared1 ADD COLUMN data text;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "INSERT INTO test_prepared1 VALUES (4, 'frakbar');\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "PREPARE TRANSACTION 'test_prepared#3';\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "-- confirm that exclusive lock from the ALTER command is held on test_prepared1 table\nSELECT 'test_prepared_1' AS relation, locktype, mode\nFROM pg_locks\nWHERE locktype = 'relation'\n  AND relation = 'test_prepared1'::regclass;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "-- The insert should show the newly altered column but not the DDL.\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n-- Test that we decode correctly while an uncommitted prepared xact\n-- with ddl exists.\n--\n-- Use a separate table for the concurrent transaction because the lock from\n-- the ALTER will stop us inserting into the other one.\n--\nINSERT INTO test_prepared2 VALUES (5);\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nCOMMIT PREPARED 'test_prepared#3';\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "-- make sure stuff still works\nINSERT INTO test_prepared1 VALUES (6);\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "INSERT INTO test_prepared2 VALUES (7);\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- Check 'CLUSTER' (as operation that hold exclusive lock) doesn't block\n-- logical decoding.\nBEGIN;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "INSERT INTO test_prepared1 VALUES (8, 'othercol');\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "CLUSTER test_prepared1 USING test_prepared1_pkey;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "INSERT INTO test_prepared1 VALUES (9, 'othercol2');\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "PREPARE TRANSACTION 'test_prepared_lock';\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nSELECT 'test_prepared1' AS relation, locktype, mode\nFROM pg_locks\nWHERE locktype = 'relation'\n  AND relation = 'test_prepared1'::regclass;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "-- The above CLUSTER command shouldn't cause a timeout on 2pc decoding.\n\\set env_timeout ''\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\\getenv env_timeout PG_TEST_TIMEOUT_DEFAULT\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT COALESCE(NULLIF(:'env_timeout', ''), '180') || 's' AS timeout \\gset\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SET statement_timeout = :'timeout';\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "RESET statement_timeout;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "COMMIT PREPARED 'test_prepared_lock';\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "-- consume the commit\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- Test savepoints and sub-xacts. Creating savepoints will create\n-- sub-xacts implicitly.\nBEGIN;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "CREATE TABLE test_prepared_savepoint (a int);\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "INSERT INTO test_prepared_savepoint VALUES (1);\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SAVEPOINT test_savepoint;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "INSERT INTO test_prepared_savepoint VALUES (2);\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "ROLLBACK TO SAVEPOINT test_savepoint;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "PREPARE TRANSACTION 'test_prepared_savepoint';\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "-- should show only 1, not 2\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "COMMIT PREPARED 'test_prepared_savepoint';\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "-- consume the commit\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- Test that a GID containing \"_nodecode\" gets decoded at commit prepared time.\nBEGIN;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "INSERT INTO test_prepared1 VALUES (20);\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "PREPARE TRANSACTION 'test_prepared_nodecode';\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "-- should show nothing\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "COMMIT PREPARED 'test_prepared_nodecode';\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "-- should be decoded now\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- Test that accessing a TOAST table is permitted during the decoding of a\n-- prepared transaction.\n\n-- Create a table with a column that uses a TOASTed default value.\n-- (temporarily hide query, to avoid the long CREATE TABLE stmt)\n\\set ECHO none\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT 'CREATE TABLE test_tab (a text DEFAULT ''' || string_agg('toast value', '') || ''');' FROM generate_series(1, 4000)\n\\gexec\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\\set ECHO all\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nBEGIN;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "INSERT INTO test_tab VALUES('test');\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "PREPARE TRANSACTION 'test_toast_table_access';\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nSELECT count(*) FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1', 'stream-changes', '1');\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nCOMMIT PREPARED 'test_toast_table_access';\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\n-- consume commit prepared\nSELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1', 'stream-changes', '1');\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n-- Test that an empty prepared transaction should not be decoded, whether it\n-- is committed or rolled back.\nBEGIN;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT * FROM test_prepared1 WHERE id = 1 FOR SHARE;\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "PREPARE TRANSACTION 'test_empty_transaction';\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "COMMIT PREPARED 'test_empty_transaction';\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "BEGIN;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SELECT * FROM test_prepared1 WHERE id = 1 FOR SHARE;\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "PREPARE TRANSACTION 'test_empty_transaction';\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "ROLLBACK PREPARED 'test_empty_transaction';\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 138
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/test_decoding/expected/twophase.out\", \"first_judged_line\": 127, \"judged_steps\": [70, 71, 72, 73, 74, 75, 76, 77, 78], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"prepare\", \"psql_variable\", \"set\"], \"set\": \"k1h\", \"steps_lines\": [1, 138], \"test_file\": \"contrib/test_decoding/sql/twophase.sql\", \"unechoed_steps\": [62, 63]}"
+}

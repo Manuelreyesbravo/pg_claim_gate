@@ -1,0 +1,437 @@
+diff --git a/src/backend/utils/adt/int8.c b/src/backend/utils/adt/int8.c
+index 9b429da86d9ee56a46b36856c0e4810062156cd1..1f59d831600f26b7c8c453aaf94f2e3d42d00b64 100644
+--- a/src/backend/utils/adt/int8.c
++++ b/src/backend/utils/adt/int8.c
+@@ -795,8 +795,38 @@ int8inc_support(PG_FUNCTION_ARGS)
+ 		MonotonicFunction monotonic = MONOTONICFUNC_NONE;
+ 		int			frameOptions = req->window_clause->frameOptions;
+ 
+-		/* No ORDER BY clause then all rows are peers */
+-		if (req->window_clause->orderClause == NIL)
++		/*
++		 * Because an EXCLUDE clauses in the window definition can exclude
++		 * rows that have previously been included in the aggregate result for
++		 * prior rows, this can break the monotonic properties that might
++		 * otherwise be guaranteed.  There's a narrow set of circumstances
++		 * that can be guaranteed, which we check for below.
++		 */
++		if (frameOptions & FRAMEOPTION_EXCLUSION)
++		{
++			WindowFunc *wfunc = req->window_func;
++
++			/*
++			 * To add handling for all valid monotonic cases with an EXCLUDE
++			 * clause is complex and likely not worth troubling over.  For
++			 * now, just bail unless we see EXCLUDE CURRENT ROW with COUNT(*)
++			 * and no FILTER.  Excluding the current row is fine when using
++			 * COUNT(*) as this always reduces the count by 1.  The same isn't
++			 * true for COUNY(ANY) as a NULL won't be counted, and a
++			 * subsequent non-NULL could make the count decrease.
++			 */
++			if ((frameOptions & FRAMEOPTION_EXCLUDE_CURRENT_ROW) == 0 ||
++				wfunc->winfnoid != F_COUNT_ ||
++				wfunc->aggfilter != NULL)
++			{
++				req->monotonic = MONOTONICFUNC_NONE;
++				PG_RETURN_POINTER(req);
++			}
++		}
++
++		/* No ORDER BY clause and RANGE mode means all rows are peers. */
++		if (req->window_clause->orderClause == NIL &&
++			(frameOptions & FRAMEOPTION_RANGE))
+ 			monotonic = MONOTONICFUNC_BOTH;
+ 		else
+ 		{
+diff --git a/src/test/regress/expected/window.out b/src/test/regress/expected/window.out
+index 90d9f953b81284b17736c3aae91179e31cfe5e1a..c0bde1c5eecef6541a2812a1d53327fc55e97caa 100644
+--- a/src/test/regress/expected/window.out
++++ b/src/test/regress/expected/window.out
+@@ -4232,23 +4232,59 @@ WHERE c <= 3;
+ (8 rows)
+ 
+ -- Ensure we get the correct run condition when the window function is both
+--- monotonically increasing and decreasing.
++-- monotonically increasing and decreasing in RANGE mode without an ORDER BY
+ EXPLAIN (COSTS OFF)
+ SELECT * FROM
+   (SELECT empno,
+           depname,
+           salary,
+-          count(empno) OVER () c
++          count(empno) OVER (RANGE BETWEEN CURRENT ROW AND CURRENT ROW) c
+    FROM empsalary) emp
+ WHERE c = 1;
+-                      QUERY PLAN                       
+--------------------------------------------------------
++                         QUERY PLAN                          
++-------------------------------------------------------------
+  WindowAgg
+-   Window: w1 AS ()
++   Window: w1 AS (RANGE BETWEEN CURRENT ROW AND CURRENT ROW)
+    Run Condition: (count(empsalary.empno) OVER w1 = 1)
+    ->  Seq Scan on empsalary
+ (4 rows)
+ 
++-- As above, but check we detect it's monotonically increasing
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          depname,
++          salary,
++          count(empno) OVER (RANGE BETWEEN CURRENT ROW AND CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                         QUERY PLAN                          
++-------------------------------------------------------------
++ WindowAgg
++   Window: w1 AS (RANGE BETWEEN CURRENT ROW AND CURRENT ROW)
++   Run Condition: (count(empsalary.empno) OVER w1 <= 3)
++   ->  Seq Scan on empsalary
++(4 rows)
++
++-- Ensure that ROWS mode without an ORDER BY doesn't think it's monotonically
++-- decreasing, i.e. don't push down the run condition.
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          depname,
++          salary,
++          count(empno) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c > 1;
++                            QUERY PLAN                            
++------------------------------------------------------------------
++ Subquery Scan on emp
++   Filter: (emp.c > 1)
++   ->  WindowAgg
++         Window: w1 AS (ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
++         ->  Seq Scan on empsalary
++(5 rows)
++
+ -- Try another case with a WindowFunc with a byref return type
+ SELECT * FROM
+   (SELECT row_number() OVER (PARTITION BY salary) AS rn,
+@@ -4436,6 +4472,181 @@ WHERE c = 1;
+                ->  Seq Scan on empsalary
+ (9 rows)
+ 
++--
++-- Ensure we get the correct behavior for run condition pushdown when the
++-- frame option has an EXCLUDE clause
++--
++-- Ensure pushdown occurs for ROWS BETWEEN UNBOUNDED PRECEDING with EXCLUDE
++-- CURRENT ROW with COUNT(*)
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                                                         QUERY PLAN                                                         
++----------------------------------------------------------------------------------------------------------------------------
++ WindowAgg
++   Window: w1 AS (ORDER BY empsalary.salary ROWS BETWEEN UNBOUNDED PRECEDING AND '0'::bigint PRECEDING EXCLUDE CURRENT ROW)
++   Run Condition: (count(*) OVER w1 <= 3)
++   ->  Sort
++         Sort Key: empsalary.salary
++         ->  Seq Scan on empsalary
++(6 rows)
++
++-- Ensure pushdown occurs for GROUPS BETWEEN UNBOUNDED PRECEDING with EXCLUDE
++-- CURRENT ROW with COUNT(*)
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                                                     QUERY PLAN                                                     
++--------------------------------------------------------------------------------------------------------------------
++ WindowAgg
++   Window: w1 AS (ORDER BY empsalary.salary GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
++   Run Condition: (count(*) OVER w1 <= 3)
++   ->  Sort
++         Sort Key: empsalary.salary
++         ->  Seq Scan on empsalary
++(6 rows)
++
++-- Ensure pushdown occurs for RANGE BETWEEN UNBOUNDED PRECEDING with EXCLUDE
++-- CURRENT ROW with COUNT(*)
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                                                    QUERY PLAN                                                     
++-------------------------------------------------------------------------------------------------------------------
++ WindowAgg
++   Window: w1 AS (ORDER BY empsalary.salary RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)
++   Run Condition: (count(*) OVER w1 <= 3)
++   ->  Sort
++         Sort Key: empsalary.salary
++         ->  Seq Scan on empsalary
++(6 rows)
++
++-- Ensure we don't get pushdown when a FILTER clause is present
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) FILTER (WHERE salary > 4000) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                                                            QUERY PLAN                                                            
++----------------------------------------------------------------------------------------------------------------------------------
++ Subquery Scan on emp
++   Filter: (emp.c <= 3)
++   ->  WindowAgg
++         Window: w1 AS (ORDER BY empsalary.salary ROWS BETWEEN UNBOUNDED PRECEDING AND '0'::bigint PRECEDING EXCLUDE CURRENT ROW)
++         ->  Sort
++               Sort Key: empsalary.salary
++               ->  Seq Scan on empsalary
++(7 rows)
++
++-- Ensure we don't get pushdown with COUNT(ANY)
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(salary) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                                                            QUERY PLAN                                                            
++----------------------------------------------------------------------------------------------------------------------------------
++ Subquery Scan on emp
++   Filter: (emp.c <= 3)
++   ->  WindowAgg
++         Window: w1 AS (ORDER BY empsalary.salary ROWS BETWEEN UNBOUNDED PRECEDING AND '0'::bigint PRECEDING EXCLUDE CURRENT ROW)
++         ->  Sort
++               Sort Key: empsalary.salary
++               ->  Seq Scan on empsalary
++(7 rows)
++
++-- Ensure we don't get pushdown with EXCLUDE GROUP
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE GROUP) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                                                         QUERY PLAN                                                         
++----------------------------------------------------------------------------------------------------------------------------
++ Subquery Scan on emp
++   Filter: (emp.c <= 3)
++   ->  WindowAgg
++         Window: w1 AS (ORDER BY empsalary.salary ROWS BETWEEN UNBOUNDED PRECEDING AND '0'::bigint PRECEDING EXCLUDE GROUP)
++         ->  Sort
++               Sort Key: empsalary.salary
++               ->  Seq Scan on empsalary
++(7 rows)
++
++-- Ensure we don't get pushdown with EXCLUDE TIES
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE TIES) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                                                        QUERY PLAN                                                         
++---------------------------------------------------------------------------------------------------------------------------
++ Subquery Scan on emp
++   Filter: (emp.c <= 3)
++   ->  WindowAgg
++         Window: w1 AS (ORDER BY empsalary.salary ROWS BETWEEN UNBOUNDED PRECEDING AND '0'::bigint PRECEDING EXCLUDE TIES)
++         ->  Sort
++               Sort Key: empsalary.salary
++               ->  Seq Scan on empsalary
++(7 rows)
++
++-- Ensure we don't get pushdown with GROUPS mode and EXCLUDE GROUP
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary GROUPS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE GROUP) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                                                          QUERY PLAN                                                          
++------------------------------------------------------------------------------------------------------------------------------
++ Subquery Scan on emp
++   Filter: (emp.c <= 3)
++   ->  WindowAgg
++         Window: w1 AS (ORDER BY empsalary.salary GROUPS BETWEEN UNBOUNDED PRECEDING AND '0'::bigint PRECEDING EXCLUDE GROUP)
++         ->  Sort
++               Sort Key: empsalary.salary
++               ->  Seq Scan on empsalary
++(7 rows)
++
++-- Ensure we don't get pushdown with GROUPS mode and EXCLUDE TIES
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary GROUPS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE TIES) c
++   FROM empsalary) emp
++WHERE c <= 3;
++                                                         QUERY PLAN                                                          
++-----------------------------------------------------------------------------------------------------------------------------
++ Subquery Scan on emp
++   Filter: (emp.c <= 3)
++   ->  WindowAgg
++         Window: w1 AS (ORDER BY empsalary.salary GROUPS BETWEEN UNBOUNDED PRECEDING AND '0'::bigint PRECEDING EXCLUDE TIES)
++         ->  Sort
++               Sort Key: empsalary.salary
++               ->  Seq Scan on empsalary
++(7 rows)
++
+ -- Test Sort node collapsing
+ EXPLAIN (COSTS OFF)
+ SELECT * FROM
+diff --git a/src/test/regress/sql/window.sql b/src/test/regress/sql/window.sql
+index 5ac3a486e1693c79f695c2c9dffb704782790ac3..8e6f92d94c70636f17f8149d3f6ab128fc336d8d 100644
+--- a/src/test/regress/sql/window.sql
++++ b/src/test/regress/sql/window.sql
+@@ -1361,16 +1361,37 @@ SELECT * FROM
+ WHERE c <= 3;
+ 
+ -- Ensure we get the correct run condition when the window function is both
+--- monotonically increasing and decreasing.
++-- monotonically increasing and decreasing in RANGE mode without an ORDER BY
+ EXPLAIN (COSTS OFF)
+ SELECT * FROM
+   (SELECT empno,
+           depname,
+           salary,
+-          count(empno) OVER () c
++          count(empno) OVER (RANGE BETWEEN CURRENT ROW AND CURRENT ROW) c
+    FROM empsalary) emp
+ WHERE c = 1;
+ 
++-- As above, but check we detect it's monotonically increasing
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          depname,
++          salary,
++          count(empno) OVER (RANGE BETWEEN CURRENT ROW AND CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++-- Ensure that ROWS mode without an ORDER BY doesn't think it's monotonically
++-- decreasing, i.e. don't push down the run condition.
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          depname,
++          salary,
++          count(empno) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c > 1;
++
+ -- Try another case with a WindowFunc with a byref return type
+ SELECT * FROM
+   (SELECT row_number() OVER (PARTITION BY salary) AS rn,
+@@ -1460,6 +1481,96 @@ SELECT * FROM
+    FROM empsalary) emp
+ WHERE c = 1;
+ 
++--
++-- Ensure we get the correct behavior for run condition pushdown when the
++-- frame option has an EXCLUDE clause
++--
++
++-- Ensure pushdown occurs for ROWS BETWEEN UNBOUNDED PRECEDING with EXCLUDE
++-- CURRENT ROW with COUNT(*)
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++-- Ensure pushdown occurs for GROUPS BETWEEN UNBOUNDED PRECEDING with EXCLUDE
++-- CURRENT ROW with COUNT(*)
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++-- Ensure pushdown occurs for RANGE BETWEEN UNBOUNDED PRECEDING with EXCLUDE
++-- CURRENT ROW with COUNT(*)
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++-- Ensure we don't get pushdown when a FILTER clause is present
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) FILTER (WHERE salary > 4000) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++-- Ensure we don't get pushdown with COUNT(ANY)
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(salary) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE CURRENT ROW) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++-- Ensure we don't get pushdown with EXCLUDE GROUP
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE GROUP) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++-- Ensure we don't get pushdown with EXCLUDE TIES
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE TIES) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++-- Ensure we don't get pushdown with GROUPS mode and EXCLUDE GROUP
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary GROUPS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE GROUP) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++-- Ensure we don't get pushdown with GROUPS mode and EXCLUDE TIES
++EXPLAIN (COSTS OFF)
++SELECT * FROM
++  (SELECT empno,
++          salary,
++          count(*) OVER (ORDER BY salary GROUPS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING EXCLUDE TIES) c
++   FROM empsalary) emp
++WHERE c <= 3;
++
++
+ -- Test Sort node collapsing
+ EXPLAIN (COSTS OFF)
+ SELECT * FROM

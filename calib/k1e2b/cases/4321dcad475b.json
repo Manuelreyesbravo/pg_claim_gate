@@ -1,0 +1,649 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-4321dcad475b",
+ "source": {
+  "kind": "git",
+  "commit": "4321dcad475bc7cbb4efe18c0b0652a0506e8348",
+  "date": "2026-04-17T14:08:37-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "pg_plan_advice: Fix another unique-semijoin bug.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "LOAD 'pg_plan_advice';\n",
+   "SET max_parallel_workers_per_gather = 0;\n",
+   "\nCREATE TABLE sj_wide (\n\tid integer primary key,\n\tval1 integer,\n\tpadding text storage plain\n) WITH (autovacuum_enabled = false);\n",
+   "INSERT INTO sj_wide\n\tSELECT g, g%10+1, repeat(' ', 300) FROM generate_series(1, 1000) g;\n",
+   "CREATE INDEX ON sj_wide (val1);\n",
+   "VACUUM ANALYZE sj_wide;\n",
+   "\nCREATE TABLE sj_narrow (\n\tid integer primary key,\n\tval1 integer\n) WITH (autovacuum_enabled = false);\n",
+   "INSERT INTO sj_narrow\n\tSELECT g, g%10+1 FROM generate_series(1, 1000) g;\n",
+   "CREATE INDEX ON sj_narrow (val1);\n",
+   "VACUUM ANALYZE sj_narrow;\n",
+   "\n-- We expect this to make the VALUES list unique and use index lookups to\n-- find the rows in sj_wide, so as to avoid a full scan of sj_wide.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_wide\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "\n-- If we ask for a unique semijoin, we should get the same plan as with\n-- no advice. If we ask for a non-unique semijoin, we should see a Semi\n-- Join operation in the plan tree.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(\"*VALUES*\")';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_wide\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(\"*VALUES*\")';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_wide\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "COMMIT;\n",
+   "\n-- Because this table is narrower than the previous one, a sequential scan\n-- is less expensive, and we choose a straightforward Semi Join plan by\n-- default. (Note that this is also very sensitive to the length of the IN\n-- list, which affects how many index lookups the alternative plan will need.)\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_narrow\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "\n-- Here, we expect advising a unique semijoin to swith to the same plan that\n-- we got with sj_wide, and advising a non-unique semijoin should not change\n-- the plan.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(\"*VALUES*\")';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_narrow\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(\"*VALUES*\")';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_narrow\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "COMMIT;\n",
+   "\n-- In the above example, we made the outer side of the join unique, but here,\n-- we should make the inner side unique.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "\n-- We should be able to force a plan with or without the make-unique strategy,\n-- with either side as the driving table.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(sj_narrow)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(sj_narrow)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(sj_narrow) join_order(sj_narrow)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(sj_narrow) join_order(sj_narrow)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "COMMIT;\n",
+   "\n-- However, mentioning the wrong side of the join should result in an advice\n-- failure.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(g)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(g)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "COMMIT;\n",
+   "\n-- Test conflicting advice.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(sj_narrow) semijoin_non_unique(sj_narrow)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "COMMIT;\n",
+   "\n-- Try applying SEMIJOIN_UNIQUE() to a non-semijoin.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(g)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g, sj_narrow s WHERE g = s.val1;\n",
+   "COMMIT;\n",
+   "\n-- Test the case where the subquery containing a semijoin is removed from\n-- the query entirely; this test is just to make sure that advice generation\n-- does not fail.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM\n\t(SELECT * FROM sj_narrow WHERE id IN (SELECT val1 FROM sj_wide)\n\t LIMIT 1) x,\n\tLATERAL (SELECT 1 WHERE false) y;\n",
+   "\n-- Test the case where the planner makes one side of a semijoin unique, and\n-- that side contains an outer join; this test is just to make sure that\n-- advice generation does not fail.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT 1 FROM generate_series(1, 1000) g WHERE EXISTS\n\t(SELECT 1 FROM\n\t\t(SELECT 1 FROM (SELECT 1) LEFT JOIN sj_narrow ON true) s,\n\t\tsj_narrow t2 WHERE g = t2.id);\n"
+  ],
+  "extensions": [
+   "pg_plan_advice",
+   "tsm_system_time"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "LOAD 'pg_plan_advice';\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "SET max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE sj_wide (\n\tid integer primary key,\n\tval1 integer,\n\tpadding text storage plain\n) WITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "INSERT INTO sj_wide\n\tSELECT g, g%10+1, repeat(' ', 300) FROM generate_series(1, 1000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE INDEX ON sj_wide (val1);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "VACUUM ANALYZE sj_wide;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE TABLE sj_narrow (\n\tid integer primary key,\n\tval1 integer\n) WITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "INSERT INTO sj_narrow\n\tSELECT g, g%10+1 FROM generate_series(1, 1000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE INDEX ON sj_narrow (val1);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "VACUUM ANALYZE sj_narrow;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- We expect this to make the VALUES list unique and use index lookups to\n-- find the rows in sj_wide, so as to avoid a full scan of sj_wide.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_wide\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Nested Loop\n   ->  HashAggregate\n         Group Key: \"*VALUES*\".column1, \"*VALUES*\".column2\n         ->  Values Scan on \"*VALUES*\"\n   ->  Index Scan using sj_wide_pkey on sj_wide\n         Index Cond: (id = \"*VALUES*\".column1)\n         Filter: (val1 = \"*VALUES*\".column2)\n Generated Plan Advice:\n   JOIN_ORDER(\"*VALUES*\" sj_wide)\n   NESTED_LOOP_PLAIN(sj_wide)\n   INDEX_SCAN(sj_wide public.sj_wide_pkey)\n   SEMIJOIN_UNIQUE(\"*VALUES*\")\n   NO_GATHER(sj_wide \"*VALUES*\")\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- If we ask for a unique semijoin, we should get the same plan as with\n-- no advice. If we ask for a non-unique semijoin, we should see a Semi\n-- Join operation in the plan tree.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(\"*VALUES*\")';\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_wide\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Nested Loop\n   ->  HashAggregate\n         Group Key: \"*VALUES*\".column1, \"*VALUES*\".column2\n         ->  Values Scan on \"*VALUES*\"\n   ->  Index Scan using sj_wide_pkey on sj_wide\n         Index Cond: (id = \"*VALUES*\".column1)\n         Filter: (val1 = \"*VALUES*\".column2)\n Supplied Plan Advice:\n   SEMIJOIN_UNIQUE(\"*VALUES*\") /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(\"*VALUES*\" sj_wide)\n   NESTED_LOOP_PLAIN(sj_wide)\n   INDEX_SCAN(sj_wide public.sj_wide_pkey)\n   SEMIJOIN_UNIQUE(\"*VALUES*\")\n   NO_GATHER(sj_wide \"*VALUES*\")\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(\"*VALUES*\")';\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_wide\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n                                        QUERY PLAN                                        \n------------------------------------------------------------------------------------------\n Hash Semi Join\n   Hash Cond: ((sj_wide.id = \"*VALUES*\".column1) AND (sj_wide.val1 = \"*VALUES*\".column2))\n   ->  Seq Scan on sj_wide\n   ->  Hash\n         ->  Values Scan on \"*VALUES*\"\n Supplied Plan Advice:\n   SEMIJOIN_NON_UNIQUE(\"*VALUES*\") /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(sj_wide \"*VALUES*\")\n   HASH_JOIN(\"*VALUES*\")\n   SEQ_SCAN(sj_wide)\n   SEMIJOIN_NON_UNIQUE(\"*VALUES*\")\n   NO_GATHER(sj_wide \"*VALUES*\")\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- Because this table is narrower than the previous one, a sequential scan\n-- is less expensive, and we choose a straightforward Semi Join plan by\n-- default. (Note that this is also very sensitive to the length of the IN\n-- list, which affects how many index lookups the alternative plan will need.)\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_narrow\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n                                          QUERY PLAN                                          \n----------------------------------------------------------------------------------------------\n Hash Semi Join\n   Hash Cond: ((sj_narrow.id = \"*VALUES*\".column1) AND (sj_narrow.val1 = \"*VALUES*\".column2))\n   ->  Seq Scan on sj_narrow\n   ->  Hash\n         ->  Values Scan on \"*VALUES*\"\n Generated Plan Advice:\n   JOIN_ORDER(sj_narrow \"*VALUES*\")\n   HASH_JOIN(\"*VALUES*\")\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_NON_UNIQUE(\"*VALUES*\")\n   NO_GATHER(sj_narrow \"*VALUES*\")\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- Here, we expect advising a unique semijoin to swith to the same plan that\n-- we got with sj_wide, and advising a non-unique semijoin should not change\n-- the plan.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(\"*VALUES*\")';\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_narrow\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n                                          QUERY PLAN                                          \n----------------------------------------------------------------------------------------------\n Hash Join\n   Hash Cond: ((sj_narrow.id = \"*VALUES*\".column1) AND (sj_narrow.val1 = \"*VALUES*\".column2))\n   ->  Seq Scan on sj_narrow\n   ->  Hash\n         ->  HashAggregate\n               Group Key: \"*VALUES*\".column1, \"*VALUES*\".column2\n               ->  Values Scan on \"*VALUES*\"\n Supplied Plan Advice:\n   SEMIJOIN_UNIQUE(\"*VALUES*\") /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(sj_narrow \"*VALUES*\")\n   HASH_JOIN(\"*VALUES*\")\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_UNIQUE(\"*VALUES*\")\n   NO_GATHER(sj_narrow \"*VALUES*\")\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(\"*VALUES*\")';\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_narrow\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n                                          QUERY PLAN                                          \n----------------------------------------------------------------------------------------------\n Hash Semi Join\n   Hash Cond: ((sj_narrow.id = \"*VALUES*\".column1) AND (sj_narrow.val1 = \"*VALUES*\".column2))\n   ->  Seq Scan on sj_narrow\n   ->  Hash\n         ->  Values Scan on \"*VALUES*\"\n Supplied Plan Advice:\n   SEMIJOIN_NON_UNIQUE(\"*VALUES*\") /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(sj_narrow \"*VALUES*\")\n   HASH_JOIN(\"*VALUES*\")\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_NON_UNIQUE(\"*VALUES*\")\n   NO_GATHER(sj_narrow \"*VALUES*\")\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- In the above example, we made the outer side of the join unique, but here,\n-- we should make the inner side unique.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (g.g = sj_narrow.val1)\n   ->  Function Scan on generate_series g\n   ->  Hash\n         ->  HashAggregate\n               Group Key: sj_narrow.val1\n               ->  Seq Scan on sj_narrow\n Generated Plan Advice:\n   JOIN_ORDER(g sj_narrow)\n   HASH_JOIN(sj_narrow)\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_UNIQUE(sj_narrow)\n   NO_GATHER(g sj_narrow)\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- We should be able to force a plan with or without the make-unique strategy,\n-- with either side as the driving table.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(sj_narrow)';\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n                 QUERY PLAN                 \n--------------------------------------------\n Hash Join\n   Hash Cond: (g.g = sj_narrow.val1)\n   ->  Function Scan on generate_series g\n   ->  Hash\n         ->  HashAggregate\n               Group Key: sj_narrow.val1\n               ->  Seq Scan on sj_narrow\n Supplied Plan Advice:\n   SEMIJOIN_UNIQUE(sj_narrow) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(g sj_narrow)\n   HASH_JOIN(sj_narrow)\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_UNIQUE(sj_narrow)\n   NO_GATHER(g sj_narrow)\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(sj_narrow)';\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n                   QUERY PLAN                   \n------------------------------------------------\n Hash Semi Join\n   Hash Cond: (g.g = sj_narrow.val1)\n   ->  Function Scan on generate_series g\n   ->  Hash\n         ->  Seq Scan on sj_narrow\n Supplied Plan Advice:\n   SEMIJOIN_NON_UNIQUE(sj_narrow) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(g sj_narrow)\n   HASH_JOIN(sj_narrow)\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_NON_UNIQUE(sj_narrow)\n   NO_GATHER(g sj_narrow)\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(sj_narrow) join_order(sj_narrow)';\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n                   QUERY PLAN                   \n------------------------------------------------\n Hash Join\n   Hash Cond: (sj_narrow.val1 = g.g)\n   ->  HashAggregate\n         Group Key: sj_narrow.val1\n         ->  Seq Scan on sj_narrow\n   ->  Hash\n         ->  Function Scan on generate_series g\n Supplied Plan Advice:\n   SEMIJOIN_UNIQUE(sj_narrow) /* matched */\n   JOIN_ORDER(sj_narrow) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(sj_narrow g)\n   HASH_JOIN(g)\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_UNIQUE(sj_narrow)\n   NO_GATHER(g sj_narrow)\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(sj_narrow) join_order(sj_narrow)';\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n                   QUERY PLAN                   \n------------------------------------------------\n Hash Right Semi Join\n   Hash Cond: (sj_narrow.val1 = g.g)\n   ->  Seq Scan on sj_narrow\n   ->  Hash\n         ->  Function Scan on generate_series g\n Supplied Plan Advice:\n   SEMIJOIN_NON_UNIQUE(sj_narrow) /* matched */\n   JOIN_ORDER(sj_narrow) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(sj_narrow g)\n   HASH_JOIN(g)\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_NON_UNIQUE(sj_narrow)\n   NO_GATHER(g sj_narrow)\n(14 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- However, mentioning the wrong side of the join should result in an advice\n-- failure.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(g)';\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n                 QUERY PLAN                 \n--------------------------------------------\n Nested Loop\n   Disabled: true\n   Join Filter: (g.g = sj_narrow.val1)\n   ->  HashAggregate\n         Group Key: sj_narrow.val1\n         ->  Seq Scan on sj_narrow\n   ->  Function Scan on generate_series g\n Supplied Plan Advice:\n   SEMIJOIN_UNIQUE(g) /* matched, failed */\n Generated Plan Advice:\n   JOIN_ORDER(sj_narrow g)\n   NESTED_LOOP_PLAIN(g)\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_UNIQUE(sj_narrow)\n   NO_GATHER(g sj_narrow)\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(g)';\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n                   QUERY PLAN                   \n------------------------------------------------\n Nested Loop\n   Disabled: true\n   Join Filter: (g.g = sj_narrow.val1)\n   ->  HashAggregate\n         Group Key: sj_narrow.val1\n         ->  Seq Scan on sj_narrow\n   ->  Function Scan on generate_series g\n Supplied Plan Advice:\n   SEMIJOIN_NON_UNIQUE(g) /* matched, failed */\n Generated Plan Advice:\n   JOIN_ORDER(sj_narrow g)\n   NESTED_LOOP_PLAIN(g)\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_UNIQUE(sj_narrow)\n   NO_GATHER(g sj_narrow)\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- Test conflicting advice.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(sj_narrow) semijoin_non_unique(sj_narrow)';\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n                             QUERY PLAN                              \n---------------------------------------------------------------------\n Hash Join\n   Hash Cond: (g.g = sj_narrow.val1)\n   ->  Function Scan on generate_series g\n   ->  Hash\n         ->  HashAggregate\n               Group Key: sj_narrow.val1\n               ->  Seq Scan on sj_narrow\n Supplied Plan Advice:\n   SEMIJOIN_UNIQUE(sj_narrow) /* matched, conflicting */\n   SEMIJOIN_NON_UNIQUE(sj_narrow) /* matched, conflicting, failed */\n Generated Plan Advice:\n   JOIN_ORDER(g sj_narrow)\n   HASH_JOIN(sj_narrow)\n   SEQ_SCAN(sj_narrow)\n   SEMIJOIN_UNIQUE(sj_narrow)\n   NO_GATHER(g sj_narrow)\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- Try applying SEMIJOIN_UNIQUE() to a non-semijoin.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(g)';\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g, sj_narrow s WHERE g = s.val1;\n                        QUERY PLAN                        \n----------------------------------------------------------\n Merge Join\n   Merge Cond: (s.val1 = g.g)\n   ->  Index Scan using sj_narrow_val1_idx on sj_narrow s\n   ->  Sort\n         Sort Key: g.g\n         ->  Function Scan on generate_series g\n Supplied Plan Advice:\n   SEMIJOIN_UNIQUE(g) /* matched, inapplicable, failed */\n Generated Plan Advice:\n   JOIN_ORDER(s g)\n   MERGE_JOIN_PLAIN(g)\n   INDEX_SCAN(s public.sj_narrow_val1_idx)\n   NO_GATHER(g s)\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- Test the case where the subquery containing a semijoin is removed from\n-- the query entirely; this test is just to make sure that advice generation\n-- does not fail.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM\n\t(SELECT * FROM sj_narrow WHERE id IN (SELECT val1 FROM sj_wide)\n\t LIMIT 1) x,\n\tLATERAL (SELECT 1 WHERE false) y;\n        QUERY PLAN        \n--------------------------\n Result\n   Replaces: Scan on x\n   One-Time Filter: false\n Generated Plan Advice:\n   NO_GATHER(x)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- Test the case where the planner makes one side of a semijoin unique, and\n-- that side contains an outer join; this test is just to make sure that\n-- advice generation does not fail.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT 1 FROM generate_series(1, 1000) g WHERE EXISTS\n\t(SELECT 1 FROM\n\t\t(SELECT 1 FROM (SELECT 1) LEFT JOIN sj_narrow ON true) s,\n\t\tsj_narrow t2 WHERE g = t2.id);\n                               QUERY PLAN                               \n------------------------------------------------------------------------\n Hash Join\n   Hash Cond: (t2.id = g.g)\n   ->  Unique\n         ->  Nested Loop\n               ->  Index Only Scan using sj_narrow_pkey on sj_narrow t2\n               ->  Materialize\n                     ->  Nested Loop Left Join\n                           ->  Result\n                           ->  Seq Scan on sj_narrow\n   ->  Hash\n         ->  Function Scan on generate_series g\n Generated Plan Advice:\n   JOIN_ORDER(t2 (\"*RESULT*\" sj_narrow) g)\n   NESTED_LOOP_PLAIN(sj_narrow)\n   NESTED_LOOP_MATERIALIZE((sj_narrow \"*RESULT*\"))\n   HASH_JOIN(g)\n   SEQ_SCAN(sj_narrow)\n   INDEX_ONLY_SCAN(t2 public.sj_narrow_pkey)\n   SEMIJOIN_UNIQUE((t2 sj_narrow \"*RESULT*\"))\n   NO_GATHER(g t2 sj_narrow \"*RESULT*\")\n(20 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "4321dcad475bc7cbb4efe18c0b0652a0506e8348",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "LOAD 'pg_plan_advice';\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "SET max_parallel_workers_per_gather = 0;\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE TABLE sj_wide (\n\tid integer primary key,\n\tval1 integer,\n\tpadding text storage plain\n) WITH (autovacuum_enabled = false);\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "INSERT INTO sj_wide\n\tSELECT g, g%10+1, repeat(' ', 300) FROM generate_series(1, 1000) g;\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE INDEX ON sj_wide (val1);\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "VACUUM ANALYZE sj_wide;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nCREATE TABLE sj_narrow (\n\tid integer primary key,\n\tval1 integer\n) WITH (autovacuum_enabled = false);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO sj_narrow\n\tSELECT g, g%10+1 FROM generate_series(1, 1000) g;\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE INDEX ON sj_narrow (val1);\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "VACUUM ANALYZE sj_narrow;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- We expect this to make the VALUES list unique and use index lookups to\n-- find the rows in sj_wide, so as to avoid a full scan of sj_wide.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_wide\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- If we ask for a unique semijoin, we should get the same plan as with\n-- no advice. If we ask for a non-unique semijoin, we should see a Semi\n-- Join operation in the plan tree.\nBEGIN;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(\"*VALUES*\")';\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_wide\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(\"*VALUES*\")';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_wide\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "COMMIT;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- Because this table is narrower than the previous one, a sequential scan\n-- is less expensive, and we choose a straightforward Semi Join plan by\n-- default. (Note that this is also very sensitive to the length of the IN\n-- list, which affects how many index lookups the alternative plan will need.)\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_narrow\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- Here, we expect advising a unique semijoin to swith to the same plan that\n-- we got with sj_wide, and advising a non-unique semijoin should not change\n-- the plan.\nBEGIN;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(\"*VALUES*\")';\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_narrow\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(\"*VALUES*\")';\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM sj_narrow\n\tWHERE (id, val1) IN (VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5));\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "COMMIT;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n-- In the above example, we made the outer side of the join unique, but here,\n-- we should make the inner side unique.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- We should be able to force a plan with or without the make-unique strategy,\n-- with either side as the driving table.\nBEGIN;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(sj_narrow)';\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(sj_narrow)';\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(sj_narrow) join_order(sj_narrow)';\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(sj_narrow) join_order(sj_narrow)';\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "COMMIT;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- However, mentioning the wrong side of the join should result in an advice\n-- failure.\nBEGIN;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(g)';\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_non_unique(g)';\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "COMMIT;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- Test conflicting advice.\nBEGIN;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(sj_narrow) semijoin_non_unique(sj_narrow)';\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g\n    WHERE g in (select val1 from sj_narrow);\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "COMMIT;\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- Try applying SEMIJOIN_UNIQUE() to a non-semijoin.\nBEGIN;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SET LOCAL pg_plan_advice.advice = 'semijoin_unique(g)';\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM generate_series(1,1000) g, sj_narrow s WHERE g = s.val1;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "COMMIT;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- Test the case where the subquery containing a semijoin is removed from\n-- the query entirely; this test is just to make sure that advice generation\n-- does not fail.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM\n\t(SELECT * FROM sj_narrow WHERE id IN (SELECT val1 FROM sj_wide)\n\t LIMIT 1) x,\n\tLATERAL (SELECT 1 WHERE false) y;\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- Test the case where the planner makes one side of a semijoin unique, and\n-- that side contains an outer join; this test is just to make sure that\n-- advice generation does not fail.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT 1 FROM generate_series(1, 1000) g WHERE EXISTS\n\t(SELECT 1 FROM\n\t\t(SELECT 1 FROM (SELECT 1) LEFT JOIN sj_narrow ON true) s,\n\t\tsj_narrow t2 WHERE g = t2.id);\n",
+   "offset": 128
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pg_plan_advice/expected/semijoin.out\", \"first_judged_line\": 128, \"judged_steps\": [50], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"load\", \"set\"], \"setup_files\": [], \"steps_lines\": [1, 136], \"test_file\": \"contrib/pg_plan_advice/sql/semijoin.sql\", \"unechoed_steps\": []}"
+}

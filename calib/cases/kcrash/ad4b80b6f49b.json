@@ -1,0 +1,2263 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kcrash-ad4b80b6f49b",
+ "source": {
+  "kind": "git",
+  "commit": "ad4b80b6f49bcac519175fcb632aa94cdb7f6948",
+  "date": "2026-09-02T13:36:29+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "crash: Remove quals made redundant by reducing outer joins to antijoins",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- JOIN\n-- Test JOIN clauses\n--\n\nCREATE TABLE J1_TBL (\n  i integer,\n  j integer,\n  t text\n);\n",
+   "\nCREATE TABLE J2_TBL (\n  i integer,\n  k integer\n);\n",
+   "\n\nINSERT INTO J1_TBL VALUES (1, 4, 'one');\n",
+   "INSERT INTO J1_TBL VALUES (2, 3, 'two');\n",
+   "INSERT INTO J1_TBL VALUES (3, 2, 'three');\n",
+   "INSERT INTO J1_TBL VALUES (4, 1, 'four');\n",
+   "INSERT INTO J1_TBL VALUES (5, 0, 'five');\n",
+   "INSERT INTO J1_TBL VALUES (6, 6, 'six');\n",
+   "INSERT INTO J1_TBL VALUES (7, 7, 'seven');\n",
+   "INSERT INTO J1_TBL VALUES (8, 8, 'eight');\n",
+   "INSERT INTO J1_TBL VALUES (0, NULL, 'zero');\n",
+   "INSERT INTO J1_TBL VALUES (NULL, NULL, 'null');\n",
+   "INSERT INTO J1_TBL VALUES (NULL, 0, 'zero');\n",
+   "\nINSERT INTO J2_TBL VALUES (1, -1);\n",
+   "INSERT INTO J2_TBL VALUES (2, 2);\n",
+   "INSERT INTO J2_TBL VALUES (3, -3);\n",
+   "INSERT INTO J2_TBL VALUES (2, 4);\n",
+   "INSERT INTO J2_TBL VALUES (5, -5);\n",
+   "INSERT INTO J2_TBL VALUES (5, -5);\n",
+   "INSERT INTO J2_TBL VALUES (0, NULL);\n",
+   "INSERT INTO J2_TBL VALUES (NULL, NULL);\n",
+   "INSERT INTO J2_TBL VALUES (NULL, 0);\n",
+   "\n-- useful in some tests below\ncreate temp table onerow();\n",
+   "insert into onerow default values;\n",
+   "analyze onerow;\n",
+   "\n\n--\n-- CORRELATION NAMES\n-- Make sure that table/column aliases are supported\n-- before diving into more complex join syntax.\n--\n\nSELECT *\n  FROM J1_TBL AS tx;\n",
+   "\nSELECT *\n  FROM J1_TBL tx;\n",
+   "\nSELECT *\n  FROM J1_TBL AS t1 (a, b, c);\n",
+   "\nSELECT *\n  FROM J1_TBL t1 (a, b, c);\n",
+   "\nSELECT *\n  FROM J1_TBL t1 (a, b, c), J2_TBL t2 (d, e);\n",
+   "\nSELECT t1.a, t2.e\n  FROM J1_TBL t1 (a, b, c), J2_TBL t2 (d, e)\n  WHERE t1.a = t2.d;\n",
+   "\n\n--\n-- CROSS JOIN\n-- Qualifications are not allowed on cross joins,\n-- which degenerate into a standard unqualified inner join.\n--\n\nSELECT *\n  FROM J1_TBL CROSS JOIN J2_TBL;\n",
+   "\n-- ambiguous column\nSELECT i, k, t\n  FROM J1_TBL CROSS JOIN J2_TBL;\n",
+   "\n-- resolve previous ambiguity by specifying the table name\nSELECT t1.i, k, t\n  FROM J1_TBL t1 CROSS JOIN J2_TBL t2;\n",
+   "\nSELECT ii, tt, kk\n  FROM (J1_TBL CROSS JOIN J2_TBL)\n    AS tx (ii, jj, tt, ii2, kk);\n",
+   "\nSELECT tx.ii, tx.jj, tx.kk\n  FROM (J1_TBL t1 (a, b, c) CROSS JOIN J2_TBL t2 (d, e))\n    AS tx (ii, jj, tt, ii2, kk);\n",
+   "\nSELECT *\n  FROM J1_TBL CROSS JOIN J2_TBL a CROSS JOIN J2_TBL b;\n",
+   "\n\n--\n--\n-- Inner joins (equi-joins)\n--\n--\n\n--\n-- Inner joins (equi-joins) with USING clause\n-- The USING syntax changes the shape of the resulting table\n-- by including a column in the USING clause only once in the result.\n--\n\n-- Inner equi-join on specified column\nSELECT *\n  FROM J1_TBL INNER JOIN J2_TBL USING (i);\n",
+   "\n-- Same as above, slightly different syntax\nSELECT *\n  FROM J1_TBL JOIN J2_TBL USING (i);\n",
+   "\nSELECT *\n  FROM J1_TBL t1 (a, b, c) JOIN J2_TBL t2 (a, d) USING (a)\n  ORDER BY a, d;\n",
+   "\nSELECT *\n  FROM J1_TBL t1 (a, b, c) JOIN J2_TBL t2 (a, b) USING (b)\n  ORDER BY b, t1.a;\n",
+   "\n-- test join using aliases\nSELECT * FROM J1_TBL JOIN J2_TBL USING (i) WHERE J1_TBL.t = 'one';  -- ok\n",
+   "SELECT * FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';  -- ok\n",
+   "SELECT * FROM (J1_TBL JOIN J2_TBL USING (i)) AS x WHERE J1_TBL.t = 'one';  -- error\n",
+   "SELECT * FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE x.i = 1;  -- ok\n",
+   "SELECT * FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE x.t = 'one';  -- error\n",
+   "SELECT * FROM (J1_TBL JOIN J2_TBL USING (i) AS x) AS xx WHERE x.i = 1;  -- error (XXX could use better hint)\n",
+   "SELECT * FROM J1_TBL a1 JOIN J2_TBL a2 USING (i) AS a1;  -- error\n",
+   "SELECT x.* FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';\n",
+   "SELECT ROW(x.*) FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';\n",
+   "SELECT row_to_json(x.*) FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';\n",
+   "\n--\n-- NATURAL JOIN\n-- Inner equi-join on all columns with the same name\n--\n\nSELECT *\n  FROM J1_TBL NATURAL JOIN J2_TBL;\n",
+   "\nSELECT *\n  FROM J1_TBL t1 (a, b, c) NATURAL JOIN J2_TBL t2 (a, d);\n",
+   "\nSELECT *\n  FROM J1_TBL t1 (a, b, c) NATURAL JOIN J2_TBL t2 (d, a);\n",
+   "\n-- mismatch number of columns\n-- currently, Postgres will fill in with underlying names\nSELECT *\n  FROM J1_TBL t1 (a, b) NATURAL JOIN J2_TBL t2 (a);\n",
+   "\n\n--\n-- Inner joins (equi-joins)\n--\n\nSELECT *\n  FROM J1_TBL JOIN J2_TBL ON (J1_TBL.i = J2_TBL.i);\n",
+   "\nSELECT *\n  FROM J1_TBL JOIN J2_TBL ON (J1_TBL.i = J2_TBL.k);\n",
+   "\n\n--\n-- Non-equi-joins\n--\n\nSELECT *\n  FROM J1_TBL JOIN J2_TBL ON (J1_TBL.i <= J2_TBL.k);\n",
+   "\n\n--\n-- Outer joins\n-- Note that OUTER is a noise word\n--\n\nSELECT *\n  FROM J1_TBL LEFT OUTER JOIN J2_TBL USING (i)\n  ORDER BY i, k, t;\n",
+   "\nSELECT *\n  FROM J1_TBL LEFT JOIN J2_TBL USING (i)\n  ORDER BY i, k, t;\n",
+   "\nSELECT *\n  FROM J1_TBL RIGHT OUTER JOIN J2_TBL USING (i);\n",
+   "\nSELECT *\n  FROM J1_TBL RIGHT JOIN J2_TBL USING (i);\n",
+   "\nSELECT *\n  FROM J1_TBL FULL OUTER JOIN J2_TBL USING (i)\n  ORDER BY i, k, t;\n",
+   "\nSELECT *\n  FROM J1_TBL FULL JOIN J2_TBL USING (i)\n  ORDER BY i, k, t;\n",
+   "\nSELECT *\n  FROM J1_TBL LEFT JOIN J2_TBL USING (i) WHERE (k = 1);\n",
+   "\nSELECT *\n  FROM J1_TBL LEFT JOIN J2_TBL USING (i) WHERE (i = 1);\n",
+   "\n--\n-- semijoin selectivity for <>\n--\nexplain (costs off)\nselect * from tenk1 a, tenk1 b\nwhere exists(select * from tenk1 c\n             where b.twothousand = c.twothousand and b.fivethous <> c.fivethous)\n      and a.tenthous = b.tenthous and a.tenthous < 5000;\n",
+   "\n\n--\n-- More complicated constructs\n--\n\n--\n-- Multiway full join\n--\n\nCREATE TABLE t1 (name TEXT, n INTEGER);\n",
+   "CREATE TABLE t2 (name TEXT, n INTEGER);\n",
+   "CREATE TABLE t3 (name TEXT, n INTEGER);\n",
+   "\nINSERT INTO t1 VALUES ( 'bb', 11 );\n",
+   "INSERT INTO t2 VALUES ( 'bb', 12 );\n",
+   "INSERT INTO t2 VALUES ( 'cc', 22 );\n",
+   "INSERT INTO t2 VALUES ( 'ee', 42 );\n",
+   "INSERT INTO t3 VALUES ( 'bb', 13 );\n",
+   "INSERT INTO t3 VALUES ( 'cc', 23 );\n",
+   "INSERT INTO t3 VALUES ( 'dd', 33 );\n",
+   "\nSELECT * FROM t1 FULL JOIN t2 USING (name) FULL JOIN t3 USING (name);\n",
+   "\n--\n-- Test interactions of join syntax and subqueries\n--\n\n-- Basic cases (we expect planner to pull up the subquery here)\nSELECT * FROM\n(SELECT * FROM t2) as s2\nINNER JOIN\n(SELECT * FROM t3) s3\nUSING (name);\n",
+   "\nSELECT * FROM\n(SELECT * FROM t2) as s2\nLEFT JOIN\n(SELECT * FROM t3) s3\nUSING (name);\n",
+   "\nSELECT * FROM\n(SELECT * FROM t2) as s2\nFULL JOIN\n(SELECT * FROM t3) s3\nUSING (name);\n",
+   "\n-- Cases with non-nullable expressions in subquery results;\n-- make sure these go to null as expected\nSELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL INNER JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "\nSELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL LEFT JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "\nSELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL FULL JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "\nSELECT * FROM\n(SELECT name, n as s1_n, 1 as s1_1 FROM t1) as s1\nNATURAL INNER JOIN\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL INNER JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "\nSELECT * FROM\n(SELECT name, n as s1_n, 1 as s1_1 FROM t1) as s1\nNATURAL FULL JOIN\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL FULL JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "\nSELECT * FROM\n(SELECT name, n as s1_n FROM t1) as s1\nNATURAL FULL JOIN\n  (SELECT * FROM\n    (SELECT name, n as s2_n FROM t2) as s2\n    NATURAL FULL JOIN\n    (SELECT name, n as s3_n FROM t3) as s3\n  ) ss2;\n",
+   "\nSELECT * FROM\n(SELECT name, n as s1_n FROM t1) as s1\nNATURAL FULL JOIN\n  (SELECT * FROM\n    (SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\n    NATURAL FULL JOIN\n    (SELECT name, n as s3_n FROM t3) as s3\n  ) ss2;\n",
+   "\n-- Constants as join keys can also be problematic\nSELECT * FROM\n  (SELECT name, n as s1_n FROM t1) as s1\nFULL JOIN\n  (SELECT name, 2 as s2_n FROM t2) as s2\nON (s1_n = s2_n);\n",
+   "\n\n-- Test for propagation of nullability constraints into sub-joins\n\ncreate temp table x (x1 int, x2 int);\n",
+   "insert into x values (1,11);\n",
+   "insert into x values (2,22);\n",
+   "insert into x values (3,null);\n",
+   "insert into x values (4,44);\n",
+   "insert into x values (5,null);\n",
+   "\ncreate temp table y (y1 int, y2 int);\n",
+   "insert into y values (1,111);\n",
+   "insert into y values (2,222);\n",
+   "insert into y values (3,333);\n",
+   "insert into y values (4,null);\n",
+   "\nselect * from x;\n",
+   "select * from y;\n",
+   "\nselect * from x left join y on (x1 = y1 and x2 is not null);\n",
+   "select * from x left join y on (x1 = y1 and y2 is not null);\n",
+   "\nselect * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1);\n",
+   "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1 and x2 is not null);\n",
+   "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1 and y2 is not null);\n",
+   "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1 and xx2 is not null);\n",
+   "-- these should NOT give the same answers as above\nselect * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1) where (x2 is not null);\n",
+   "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1) where (y2 is not null);\n",
+   "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1) where (xx2 is not null);\n",
+   "\n--\n-- regression test: check for bug with propagation of implied equality\n-- to outside an IN\n--\nselect count(*) from tenk1 a where unique1 in\n  (select unique1 from tenk1 b join tenk1 c using (unique1)\n   where b.unique2 = 42);\n",
+   "\n--\n-- regression test: check for failure to generate a plan with multiple\n-- degenerate IN clauses\n--\nselect count(*) from tenk1 x where\n  x.unique1 in (select a.f1 from int4_tbl a,float8_tbl b where a.f1=b.f1) and\n  x.unique1 = 0 and\n  x.unique1 in (select aa.f1 from int4_tbl aa,float8_tbl bb where aa.f1=bb.f1);\n",
+   "\n-- try that with GEQO too\nbegin;\n",
+   "set geqo = on;\n",
+   "set geqo_threshold = 2;\n",
+   "select count(*) from tenk1 x where\n  x.unique1 in (select a.f1 from int4_tbl a,float8_tbl b where a.f1=b.f1) and\n  x.unique1 = 0 and\n  x.unique1 in (select aa.f1 from int4_tbl aa,float8_tbl bb where aa.f1=bb.f1);\n",
+   "rollback;\n",
+   "\n--\n-- regression test: be sure we cope with proven-dummy append rels\n--\nexplain (costs off)\nselect aa, bb, unique1, unique1\n  from tenk1 right join b_star on aa = unique1\n  where bb < bb and bb is null;\n",
+   "\nselect aa, bb, unique1, unique1\n  from tenk1 right join b_star on aa = unique1\n  where bb < bb and bb is null;\n",
+   "\n--\n-- regression test: check handling of empty-FROM subquery underneath outer join\n--\nexplain (costs off)\nselect * from int8_tbl i1 left join (int8_tbl i2 join\n  (select 123 as x) ss on i2.q1 = x) on i1.q2 = i2.q2\norder by 1, 2;\n",
+   "\nselect * from int8_tbl i1 left join (int8_tbl i2 join\n  (select 123 as x) ss on i2.q1 = x) on i1.q2 = i2.q2\norder by 1, 2;\n",
+   "\n--\n-- regression test: check a case where join_clause_is_movable_into()\n-- used to give an imprecise result, causing an assertion failure\n--\nselect count(*)\nfrom\n  (select t3.tenthous as x1, coalesce(t1.stringu1, t2.stringu1) as x2\n   from tenk1 t1\n   left join tenk1 t2 on t1.unique1 = t2.unique1\n   join tenk1 t3 on t1.unique2 = t3.unique2) ss,\n  tenk1 t4,\n  tenk1 t5\nwhere t4.thousand = t5.unique1 and ss.x1 = t4.tenthous and ss.x2 = t5.stringu1;\n",
+   "\n--\n-- regression test: check a case where we formerly missed including an EC\n-- enforcement clause because it was expected to be handled at scan level\n--\nexplain (costs off)\nselect a.f1, b.f1, t.thousand, t.tenthous from\n  tenk1 t,\n  (select sum(f1)+1 as f1 from int4_tbl i4a) a,\n  (select sum(f1) as f1 from int4_tbl i4b) b\nwhere b.f1 = t.thousand and a.f1 = b.f1 and (a.f1+b.f1+999) = t.tenthous;\n",
+   "\nselect a.f1, b.f1, t.thousand, t.tenthous from\n  tenk1 t,\n  (select sum(f1)+1 as f1 from int4_tbl i4a) a,\n  (select sum(f1) as f1 from int4_tbl i4b) b\nwhere b.f1 = t.thousand and a.f1 = b.f1 and (a.f1+b.f1+999) = t.tenthous;\n",
+   "\n--\n-- Test hash joins with multiple hash keys and subplans.\n--\n\n-- First ensure we get a hash join with multiple hash keys.\nexplain (costs off)\nselect t1.unique1,t2.unique1 from tenk1 t1\ninner join tenk1 t2 on t1.two = t2.two\n  and t1.unique1 = (select min(unique1) from tenk1\n                    where t2.unique1=unique1)\nwhere t1.unique1 < 10 and t2.unique1 < 10\norder by t1.unique1;\n",
+   "\n-- Ensure we get the expected result\nselect t1.unique1,t2.unique1 from tenk1 t1\ninner join tenk1 t2 on t1.two = t2.two\n  and t1.unique1 = (select min(unique1) from tenk1\n                    where t2.unique1=unique1)\nwhere t1.unique1 < 10 and t2.unique1 < 10\norder by t1.unique1;\n",
+   "\n--\n-- checks for correct handling of quals in multiway outer joins\n--\nexplain (costs off)\nselect t1.f1\nfrom int4_tbl t1, int4_tbl t2\n  left join int4_tbl t3 on t3.f1 > 0\n  left join int4_tbl t4 on t3.f1 > 1\nwhere t4.f1 is null;\n",
+   "\nselect t1.f1\nfrom int4_tbl t1, int4_tbl t2\n  left join int4_tbl t3 on t3.f1 > 0\n  left join int4_tbl t4 on t3.f1 > 1\nwhere t4.f1 is null;\n",
+   "\nexplain (costs off)\nselect *\nfrom int4_tbl t1 left join int4_tbl t2 on true\n  left join int4_tbl t3 on t2.f1 > 0\n  left join int4_tbl t4 on t3.f1 > 0;\n",
+   "\nexplain (costs off)\nselect * from onek t1\n  left join onek t2 on t1.unique1 = t2.unique1\n  left join onek t3 on t2.unique1 != t3.unique1\n  left join onek t4 on t3.unique1 = t4.unique1;\n",
+   "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join (select now() from int4_tbl t2\n             left join int4_tbl t3 on t2.f1 = t3.f1\n             left join int4_tbl t4 on t3.f1 = t4.f1) s on true\n  inner join int4_tbl t5 on true;\n",
+   "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join int4_tbl t2 on true\n  left join int4_tbl t3 on true\n  left join int4_tbl t4 on t2.f1 = t3.f1;\n",
+   "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join int4_tbl t2 on true\n  left join int4_tbl t3 on t2.f1 = t3.f1\n  left join int4_tbl t4 on t3.f1 != t4.f1;\n",
+   "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join (int4_tbl t2 left join int4_tbl t3 on t2.f1 > 0) on t2.f1 > 1\n  left join int4_tbl t4 on t2.f1 > 2 and t3.f1 > 3\nwhere t1.f1 = coalesce(t2.f1, 1);\n",
+   "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join ((select t2.f1 from int4_tbl t2\n                left join int4_tbl t3 on t2.f1 > 0\n                where t3.f1 is null) s\n             left join tenk1 t4 on s.f1 > 1)\n    on s.f1 = t1.f1;\n",
+   "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join ((select t2.f1 from int4_tbl t2\n                left join int4_tbl t3 on t2.f1 > 0\n                where t2.f1 <> coalesce(t3.f1, -1)) s\n             left join tenk1 t4 on s.f1 > 1)\n    on s.f1 = t1.f1;\n",
+   "\nexplain (costs off)\nselect * from onek t1\n    left join onek t2 on t1.unique1 = t2.unique1\n    left join onek t3 on t2.unique1 = t3.unique1\n    left join onek t4 on t3.unique1 = t4.unique1 and t2.unique2 = t4.unique2;\n",
+   "\nexplain (costs off)\nselect * from int8_tbl t1 left join\n    (int8_tbl t2 left join int8_tbl t3 full join int8_tbl t4 on false on false)\n    left join int8_tbl t5 on t2.q1 = t5.q1\non t2.q2 = 123;\n",
+   "\nexplain (costs off)\nselect * from int8_tbl t1\n    left join int8_tbl t2 on true\n    left join lateral\n      (select * from int8_tbl t3 where t3.q1 = t2.q1 offset 0) s\n      on t2.q1 = 1;\n",
+   "\nexplain (costs off)\nselect * from int8_tbl t1\n    left join int8_tbl t2 on true\n    left join lateral\n      (select * from generate_series(t2.q1, 100)) s\n      on t2.q1 = 1;\n",
+   "\nexplain (costs off)\nselect * from int8_tbl t1\n    left join int8_tbl t2 on true\n    left join lateral\n      (select t2.q1 from int8_tbl t3) s\n      on t2.q1 = 1;\n",
+   "\nexplain (costs off)\nselect * from onek t1\n    left join onek t2 on true\n    left join lateral\n      (select * from onek t3 where t3.two = t2.two offset 0) s\n      on t2.unique1 = 1;\n",
+   "\n--\n-- check a case where we formerly got confused by conflicting sort orders\n-- in redundant merge join path keys\n--\nexplain (costs off)\nselect * from\n  j1_tbl full join\n  (select * from j2_tbl order by j2_tbl.i desc, j2_tbl.k asc) j2_tbl\n  on j1_tbl.i = j2_tbl.i and j1_tbl.i = j2_tbl.k;\n",
+   "\nselect * from\n  j1_tbl full join\n  (select * from j2_tbl order by j2_tbl.i desc, j2_tbl.k asc) j2_tbl\n  on j1_tbl.i = j2_tbl.i and j1_tbl.i = j2_tbl.k;\n",
+   "\n--\n-- a different check for handling of redundant sort keys in merge joins\n--\nexplain (costs off)\nselect count(*) from\n  (select * from tenk1 x order by x.thousand, x.twothousand, x.fivethous) x\n  left join\n  (select * from tenk1 y order by y.unique2) y\n  on x.thousand = y.unique2 and x.twothousand = y.hundred and x.fivethous = y.unique2;\n",
+   "\nselect count(*) from\n  (select * from tenk1 x order by x.thousand, x.twothousand, x.fivethous) x\n  left join\n  (select * from tenk1 y order by y.unique2) y\n  on x.thousand = y.unique2 and x.twothousand = y.hundred and x.fivethous = y.unique2;\n",
+   "\nset enable_hashjoin = 0;\n",
+   "set enable_nestloop = 0;\n",
+   "set enable_hashagg = 0;\n",
+   "\n--\n-- Check that we use the pathkeys from a prefix of the group by / order by\n-- clause for the join pathkeys when that prefix covers all join quals.  We\n-- expect this to lead to an incremental sort for the group by / order by.\n--\nexplain (costs off)\nselect x.thousand, x.twothousand, count(*)\nfrom tenk1 x inner join tenk1 y on x.thousand = y.thousand\ngroup by x.thousand, x.twothousand\norder by x.thousand desc, x.twothousand;\n",
+   "\nreset enable_hashagg;\n",
+   "reset enable_nestloop;\n",
+   "reset enable_hashjoin;\n",
+   "\n--\n-- Clean up\n--\n\nDROP TABLE t1;\n",
+   "DROP TABLE t2;\n",
+   "DROP TABLE t3;\n",
+   "\nDROP TABLE J1_TBL;\n",
+   "DROP TABLE J2_TBL;\n",
+   "\n-- Both DELETE and UPDATE allow the specification of additional tables\n-- to \"join\" against to determine which rows should be modified.\n\nCREATE TEMP TABLE t1 (a int, b int);\n",
+   "CREATE TEMP TABLE t2 (a int, b int);\n",
+   "CREATE TEMP TABLE t3 (x int, y int);\n",
+   "\nINSERT INTO t1 VALUES (5, 10);\n",
+   "INSERT INTO t1 VALUES (15, 20);\n",
+   "INSERT INTO t1 VALUES (100, 100);\n",
+   "INSERT INTO t1 VALUES (200, 1000);\n",
+   "INSERT INTO t2 VALUES (200, 2000);\n",
+   "INSERT INTO t3 VALUES (5, 20);\n",
+   "INSERT INTO t3 VALUES (6, 7);\n",
+   "INSERT INTO t3 VALUES (7, 8);\n",
+   "INSERT INTO t3 VALUES (500, 100);\n",
+   "\nDELETE FROM t3 USING t1 table1 WHERE t3.x = table1.a;\n",
+   "SELECT * FROM t3;\n",
+   "DELETE FROM t3 USING t1 JOIN t2 USING (a) WHERE t3.x > t1.a;\n",
+   "SELECT * FROM t3;\n",
+   "DELETE FROM t3 USING t3 t3_other WHERE t3.x = t3_other.x AND t3.y = t3_other.y;\n",
+   "SELECT * FROM t3;\n",
+   "\n-- Test join against inheritance tree\n\ncreate temp table t2a () inherits (t2);\n",
+   "\ninsert into t2a values (200, 2001);\n",
+   "\nselect * from t1 left join t2 on (t1.a = t2.a);\n",
+   "\n-- Test matching of column name with wrong alias\n\nselect t1.x from t1 join t3 on (t1.a = t3.x);\n",
+   "\n-- Test matching of locking clause with wrong alias\n\nselect t1.*, t2.*, unnamed_join.* from\n  t1 join t2 on (t1.a = t2.a), t3 as unnamed_join\n  for update of unnamed_join;\n",
+   "\nselect foo.*, unnamed_join.* from\n  t1 join t2 using (a) as foo, t3 as unnamed_join\n  for update of unnamed_join;\n",
+   "\nselect foo.*, unnamed_join.* from\n  t1 join t2 using (a) as foo, t3 as unnamed_join\n  for update of foo;\n",
+   "\nselect bar.*, unnamed_join.* from\n  (t1 join t2 using (a) as foo) as bar, t3 as unnamed_join\n  for update of foo;\n",
+   "\nselect bar.*, unnamed_join.* from\n  (t1 join t2 using (a) as foo) as bar, t3 as unnamed_join\n  for update of bar;\n",
+   "\n--\n-- regression test for 8.1 merge right join bug\n--\n\nCREATE TEMP TABLE tt1 ( tt1_id int4, joincol int4 );\n",
+   "INSERT INTO tt1 VALUES (1, 11);\n",
+   "INSERT INTO tt1 VALUES (2, NULL);\n",
+   "\nCREATE TEMP TABLE tt2 ( tt2_id int4, joincol int4 );\n",
+   "INSERT INTO tt2 VALUES (21, 11);\n",
+   "INSERT INTO tt2 VALUES (22, 11);\n",
+   "\nset enable_hashjoin to off;\n",
+   "set enable_nestloop to off;\n",
+   "\n-- these should give the same results\n\nselect tt1.*, tt2.* from tt1 left join tt2 on tt1.joincol = tt2.joincol;\n",
+   "\nselect tt1.*, tt2.* from tt2 right join tt1 on tt1.joincol = tt2.joincol;\n",
+   "\nreset enable_hashjoin;\n",
+   "reset enable_nestloop;\n",
+   "\n--\n-- regression test for bug #18522 (merge-right-anti-join in inner_unique cases)\n--\n\ncreate temp table tbl_ra(a int unique, b int);\n",
+   "insert into tbl_ra select i, i%100 from generate_series(1,1000)i;\n",
+   "create index on tbl_ra (b);\n",
+   "analyze tbl_ra;\n",
+   "\nset enable_hashjoin to off;\n",
+   "set enable_nestloop to off;\n",
+   "\n-- ensure we get a merge right anti join\nexplain (costs off)\nselect * from tbl_ra t1\nwhere not exists (select 1 from tbl_ra t2 where t2.b = t1.a) and t1.b < 2;\n",
+   "\n-- and check we get the expected results\nselect * from tbl_ra t1\nwhere not exists (select 1 from tbl_ra t2 where t2.b = t1.a) and t1.b < 2;\n",
+   "\nreset enable_hashjoin;\n",
+   "reset enable_nestloop;\n",
+   "\n--\n-- regression test for bug with hash-right-semi join\n--\n\ncreate temp table tbl_rs(a int, b int);\n",
+   "insert into tbl_rs select i, i from generate_series(1,10)i;\n",
+   "analyze tbl_rs;\n",
+   "\n-- ensure we get a hash right semi join\nexplain (costs off)\nselect * from tbl_rs t1 join\n  lateral (select * from tbl_rs t2 where t2.a in\n            (select t1.a+t3.a from tbl_rs t3) and t2.a < 5)\n  on true;\n",
+   "\n-- and check we get the expected results\nselect * from tbl_rs t1 join\n  lateral (select * from tbl_rs t2 where t2.a in\n            (select t1.a+t3.a from tbl_rs t3) and t2.a < 5)\n  on true;\n",
+   "\n--\n-- regression test for bug with parallel-hash-right-semi join\n--\n\nbegin;\n",
+   "\n-- encourage use of parallel plans\nset local parallel_setup_cost=0;\n",
+   "set local parallel_tuple_cost=0;\n",
+   "set local min_parallel_table_scan_size=0;\n",
+   "set local max_parallel_workers_per_gather=4;\n",
+   "\n-- ensure we don't get parallel hash right semi join\nexplain (costs off)\nselect * from tenk1 t1\nwhere exists (select 1 from tenk1 t2 where fivethous = t1.fivethous)\nand t1.fivethous < 5;\n",
+   "\nrollback;\n",
+   "\n--\n-- Check that for hash right semi and right anti joins we charge cpu_tuple_cost\n-- and qual costs on the rows from the inner side, except that a right anti\n-- join charges the non-hashed joinquals on the candidate pairs passing the\n-- hash clauses.\n--\n\nbegin;\n",
+   "\ncreate temp table hj_small(id int primary key);\n",
+   "create temp table hj_large(v int);\n",
+   "insert into hj_small select i from generate_series(1,200)i;\n",
+   "insert into hj_large select (i % 500) + 11 from generate_series(1,1000)i;\n",
+   "analyze hj_small, hj_large;\n",
+   "\n-- ensure we hash the small side and scan the large one, not the reverse\nexplain (costs off)\nselect count(*) from hj_small s where exists\n  (select 1 from hj_large r where r.v = s.id);\n",
+   "\n-- and check we get the expected results\nselect count(*) from hj_small s where exists\n  (select 1 from hj_large r where r.v = s.id);\n",
+   "\n-- likewise for a right anti join\nexplain (costs off)\nselect count(*) from hj_small s where not exists\n  (select 1 from hj_large r where r.v = s.id);\n",
+   "\nselect count(*) from hj_small s where not exists\n  (select 1 from hj_large r where r.v = s.id);\n",
+   "\n-- also check the case with a non-hashed joinqual\nexplain (costs off)\nselect count(*) from hj_small s where not exists\n  (select 1 from hj_large r where r.v = s.id and r.v > s.id - 1);\n",
+   "\nselect count(*) from hj_small s where not exists\n  (select 1 from hj_large r where r.v = s.id and r.v > s.id - 1);\n",
+   "\nrollback;\n",
+   "\n--\n-- regression test for bug #13908 (hash join with skew tuples & nbatch increase)\n--\n\nset work_mem to '64kB';\n",
+   "set enable_mergejoin to off;\n",
+   "set enable_memoize to off;\n",
+   "\nexplain (costs off)\nselect count(*) from tenk1 a, tenk1 b\n  where a.hundred = b.thousand and (b.fivethous % 10) < 10;\n",
+   "select count(*) from tenk1 a, tenk1 b\n  where a.hundred = b.thousand and (b.fivethous % 10) < 10;\n",
+   "\nreset work_mem;\n",
+   "reset enable_mergejoin;\n",
+   "reset enable_memoize;\n",
+   "\n--\n-- regression test for 8.2 bug with improper re-ordering of left joins\n--\n\ncreate temp table tt3(f1 int, f2 text);\n",
+   "insert into tt3 select x, repeat('xyzzy', 100) from generate_series(1,10000) x;\n",
+   "analyze tt3;\n",
+   "\ncreate temp table tt4(f1 int);\n",
+   "insert into tt4 values (0),(1),(9999);\n",
+   "analyze tt4;\n",
+   "\nset enable_nestloop to off;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT a.f1\nFROM tt4 a\nLEFT JOIN (\n        SELECT b.f1\n        FROM tt3 b LEFT JOIN tt3 c ON (b.f1 = c.f1)\n        WHERE COALESCE(c.f1, 0) = 0\n) AS d ON (a.f1 = d.f1)\nWHERE COALESCE(d.f1, 0) = 0\nORDER BY 1;\n",
+   "\nSELECT a.f1\nFROM tt4 a\nLEFT JOIN (\n        SELECT b.f1\n        FROM tt3 b LEFT JOIN tt3 c ON (b.f1 = c.f1)\n        WHERE COALESCE(c.f1, 0) = 0\n) AS d ON (a.f1 = d.f1)\nWHERE COALESCE(d.f1, 0) = 0\nORDER BY 1;\n",
+   "\nreset enable_nestloop;\n",
+   "\n--\n-- test that estimate_hash_bucket_stats estimates correctly with skewed data\n-- (we should choose to hash the filtered table)\n--\n\ncreate temp table skewedtable (val int not null, filt int not null);\n",
+   "insert into skewedtable\nselect\n    case when g <= 100 then 0 else (g % 100) + 1 end,\n    g % 10\nfrom generate_series(1, 1000) g;\n",
+   "analyze skewedtable;\n",
+   "\nexplain (costs off)\nselect * from skewedtable t1 join skewedtable t2 on t1.val = t2.val\nwhere t1.filt = 5;\n",
+   "\ndrop table skewedtable;\n",
+   "\n--\n-- basic semijoin and antijoin recognition tests\n--\n\nexplain (costs off)\nselect a.* from tenk1 a\nwhere unique1 in (select unique2 from tenk1 b);\n",
+   "\n-- sadly, this is not an antijoin\nexplain (costs off)\nselect a.* from tenk1 a\nwhere unique1 not in (select unique2 from tenk1 b);\n",
+   "\nexplain (costs off)\nselect a.* from tenk1 a\nwhere exists (select 1 from tenk1 b where a.unique1 = b.unique2);\n",
+   "\nexplain (costs off)\nselect a.* from tenk1 a\nwhere not exists (select 1 from tenk1 b where a.unique1 = b.unique2);\n",
+   "\nexplain (costs off)\nselect a.* from tenk1 a left join tenk1 b on a.unique1 = b.unique2\nwhere b.unique2 is null;\n",
+   "\n-- check that we avoid de-duplicating columns redundantly\nset enable_memoize to off;\n",
+   "explain (costs off)\nselect 1 from tenk1\nwhere (hundred, thousand) in (select twothousand, twothousand from onek);\n",
+   "reset enable_memoize;\n",
+   "\n--\n-- more antijoin recognition tests using various non-null proofs (NOT NULL\n-- constraints, strict join clauses within the RHS subtree)\n--\n\nbegin;\n",
+   "\ncreate temp table tbl_anti(a int not null, b int, c int);\n",
+   "\n-- this is an antijoin, as t2.a is non-null for any matching row\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_anti t2 on t1.unique1 = t2.b\nwhere t2.a is null;\n",
+   "\n-- this is an antijoin, as t2.a is non-null for any matching row\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t2.a is null;\n",
+   "\n-- this is not an antijoin, as t3.a can be nulled by t2/t3 join\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.a is null;\n",
+   "\n-- this is an antijoin: the strict join clause t2.c = t3.c guarantees t3.c is\n-- non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 inner join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.c is null;\n",
+   "\n-- this is an antijoin: the strict join clause t2.c = t3.c guarantees t2.c is\n-- non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 inner join tbl_anti t3 on t2.c = t3.c\n   left join tbl_anti t4 on t3.c = t4.c) on t1.unique1 = t2.b\nwhere t2.c is null;\n",
+   "\n-- this is an antijoin: the strict join clause t2.c = t3.c guarantees t3.c is\n-- non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (select t2.b, t3.c from tbl_anti t2, tbl_anti t3\n   where t2.c = t3.c) ss on t1.unique1 = ss.b\nwhere ss.c is null;\n",
+   "\n-- this is an antijoin: the strict join clause t2.c = t3.c guarantees t2.c is\n-- non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (select t2.c from tbl_anti t2\n   where exists (select 1 from tbl_anti t3 where t2.c = t3.c)) ss on true\nwhere ss.c is null;\n",
+   "\n-- this is not an antijoin: the join clause t2.c = t3.c cannot guarantee t3.c\n-- is non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.c is null;\n",
+   "\n-- likewise with right join\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 right join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.c is null;\n",
+   "\n-- likewise with full join\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 full join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.c is null;\n",
+   "\n-- this is not an antijoin, even though the inner-join clause in the lateral\n-- subquery proves t1.b non-null\nexplain (costs off)\nselect * from tbl_anti t1\n  left join lateral (select t2.b from tbl_anti t2, tbl_anti t3\n                     where t2.c = t3.c and t3.b = t1.b) ss on true\nwhere t1.b is null;\n",
+   "\n-- a full join can also reduce to an antijoin: the forced-null Var is defined\n-- not null\nexplain (costs off)\nselect * from tbl_anti t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t2.a is null;\n",
+   "\n-- the symmetric case, with the forced-null Var on the left side\nexplain (costs off)\nselect * from tbl_anti t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t1.a is null;\n",
+   "\n-- this is an antijoin: the forced-null Var is proven not null by the strict\n-- clause within its subtree\nexplain (costs off)\nselect * from tbl_anti t1 full join\n  (tbl_anti t2 join tbl_anti t3 on t2.c = t3.c) on t1.b = t2.b\nwhere t3.c is null;\n",
+   "\n-- the symmetric case, with the forced-null Var on the left side\nexplain (costs off)\nselect * from (tbl_anti t1 join tbl_anti t4 on t1.c = t4.c)\n  full join tbl_anti t2 on t1.b = t2.b\nwhere t1.c is null;\n",
+   "\n-- this is not an antijoin: the join clause cannot prove t2.b non-null in the\n-- full join's right-only rows\nexplain (costs off)\nselect * from tbl_anti t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t2.b is null;\n",
+   "\n-- the symmetric case: the join clause cannot prove t1.b non-null in the full\n-- join's left-only rows\nexplain (costs off)\nselect * from tbl_anti t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t1.b is null;\n",
+   "\n-- this is an antijoin: t2 is not nullable within the full join's right input,\n-- so its NOT NULL column still proves it\nexplain (costs off)\nselect * from tbl_anti t1 full join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.b = t2.b\nwhere t2.a is null;\n",
+   "\n-- this is not an antijoin: t3 can be nulled by the t2/t3 join, so its NOT NULL\n-- constraint proves nothing here\nexplain (costs off)\nselect * from tbl_anti t1 full join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.b = t2.b\nwhere t3.a is null;\n",
+   "\n-- once the full join is reduced to an antijoin, its own quals can be passed\n-- down to its inputs, which a full join never allows; here that reduces the\n-- t2/t3 join to an inner join\nexplain (costs off)\nselect * from tbl_anti t1 full join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.b = t2.b and t3.c > 0\nwhere t2.a is null;\n",
+   "\n-- A USING join column becomes a merged (COALESCE) output, so reducing the\n-- full join also has to fix up its nulling rels.\ncreate temp table ma (x int not null, y int);\n",
+   "create temp table mb (x int not null, y int);\n",
+   "insert into ma values (1, 10), (2, 20);\n",
+   "insert into mb values (3, 10), (4, 40);\n",
+   "\nexplain (verbose, costs off)\nselect y, ma.x as ax, mb.x as bx\nfrom ma full join mb using (y) where mb.x is null order by y;\n",
+   "select y, ma.x as ax, mb.x as bx\nfrom ma full join mb using (y) where mb.x is null order by y;\n",
+   "\nexplain (verbose, costs off)\nselect y, ma.x as ax, mb.x as bx\nfrom ma full join mb using (y) where ma.x is null order by y;\n",
+   "select y, ma.x as ax, mb.x as bx\nfrom ma full join mb using (y) where ma.x is null order by y;\n",
+   "\n-- A whole-row Var IS NULL is true only when every column is NULL, so it\n-- works as an antijoin test whenever any column is provably non-null in\n-- matching rows.\ncreate temp table tbl_wr (b int, c int);\n",
+   "\n-- this is an antijoin: t2.a is defined NOT NULL\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_anti t2 on true\nwhere t2 is null;\n",
+   "\n-- this is an antijoin: the strict join clause proves t2.b non-null\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_wr t2 on t1.unique1 = t2.b\nwhere t2 is null;\n",
+   "\n-- this is an antijoin: the strict join clause within the RHS subtree proves\n-- t2.c non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_wr t2 join tbl_anti t3 on t2.c = t3.c) on true\nwhere t2 is null;\n",
+   "\n-- this is not an antijoin: nothing proves any column of t2 non-null\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_wr t2 on true\nwhere t2 is null;\n",
+   "\n-- nor is this: the strict record comparison proves only that the whole-row\n-- datum is non-null, but record_eq treats NULL fields as equal, so a\n-- matching row can still have all columns NULL and pass the row-format test\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_wr t2 join tbl_wr t3 on t2 = t3) on true\nwhere t2 is null;\n",
+   "\n-- nor is this: the join clause is strict only for t2's ctid, which is not\n-- part of the row value, so a matching row can still have all columns NULL\nexplain (costs off)\nselect * from tbl_wr t1 left join tbl_wr t2 on t2.ctid = t1.ctid\nwhere t2 is null;\n",
+   "\n-- this is not an antijoin: t3 can be nulled by the lower outer join, so its\n-- NOT NULL constraint proves nothing here\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3 is null;\n",
+   "\n-- whole-row tests work for full joins too: t2.a's NOT NULL constraint\n-- reduces this one ...\nexplain (costs off)\nselect * from tbl_wr t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t2 is null;\n",
+   "\n-- ... but nothing proves a column of t1 non-null, since the join clause\n-- cannot serve as the proof here\nexplain (costs off)\nselect * from tbl_wr t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t1 is null;\n",
+   "\n-- The IS NOT NULL counterpart: a row-format IS NOT NULL test is false both\n-- for a null-extended row and when any column is NULL, so it reduces join\n-- strength like any strict qual.\n\n-- reduced to an inner join\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_wr t2 on t1.unique1 = t2.b\nwhere t2 is not null;\n",
+   "\n-- reduced to a left join\nexplain (costs off)\nselect * from tbl_wr t1 full join tbl_wr t2 on t1.b = t2.b\nwhere t1 is not null;\n",
+   "\n-- composite-type columns: reduced to an inner join\ncreate temp table tbl_comp (a int, w tbl_wr);\n",
+   "explain (costs off)\nselect * from tenk1 t1 left join tbl_comp t2 on t1.unique1 = t2.a\nwhere t2.w is not null;\n",
+   "\n-- composite-type columns: reduced to an antijoin\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_comp t2 on t2.w is not null\nwhere t2 is null;\n",
+   "\n-- For a zero-field row, IS NULL and IS NOT NULL are both true, so the join\n-- clause here proves only that t2's datum is non-null, which must not refute\n-- the whole-row IS NULL above: matched rows pass both tests.\ncreate temp table tbl_zero ();\n",
+   "insert into tbl_zero default values;\n",
+   "\n-- should not be reduced\nexplain (costs off)\nselect * from (values (1), (2)) v(x) left join tbl_zero t2 on t2 is not null\nwhere t2 is null;\n",
+   "-- should return 2 rows\nselect * from (values (1), (2)) v(x) left join tbl_zero t2 on t2 is not null\nwhere t2 is null;\n",
+   "\n-- Test that quals made redundant by reducing an outer join to an antijoin are\n-- removed from the jointree\n-- (fallout from the fix for bug #19560)\ncreate temp table tbl_anti_pk (a int primary key, b int);\n",
+   "\n-- t3.a IS NULL is redundant, and the t2/t3 join can be removed\nexplain (costs off)\nselect 1 from tbl_anti_pk t1 left join\n  (tbl_anti_pk t2 left join tbl_anti_pk t3 on t3.a = t2.a) on t2.a = t1.a\nwhere t2.a is null and t3.a is null;\n",
+   "\n-- the redundant qual can also be a degenerate ON clause of an upper join\nexplain (costs off)\nselect 1 from tbl_anti_pk t1 left join\n  (tbl_anti_pk t2 left join\n   (tbl_anti_pk t3 left join tbl_anti_pk t5 on t5.a = t3.a) on t3.a = t2.a)\n  on t3.a is null and t5.a is null;\n",
+   "\n-- the same happens when the antijoin is reduced from a full join\nexplain (costs off)\nselect 1 from tbl_anti_pk t1 full join\n  (tbl_anti_pk t2 left join tbl_anti_pk t3 on t3.a = t2.a) on true\nwhere t2.a is null and t3.a is null;\n",
+   "\n-- but a qual on the surviving side of the reduced full join is not redundant\nexplain (costs off)\nselect 1 from tbl_anti_pk t1 full join\n  (tbl_anti_pk t2 left join tbl_anti_pk t3 on t3.a = t2.a) on true\nwhere t2.a is null and t1.b is null;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "crash"
+ },
+ "claimed": {
+  "fixed_by": "ad4b80b6f49bcac519175fcb632aa94cdb7f6948",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- JOIN\n-- Test JOIN clauses\n--\n\nCREATE TABLE J1_TBL (\n  i integer,\n  j integer,\n  t text\n);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE TABLE J2_TBL (\n  i integer,\n  k integer\n);\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n\nINSERT INTO J1_TBL VALUES (1, 4, 'one');\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "INSERT INTO J1_TBL VALUES (2, 3, 'two');\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "INSERT INTO J1_TBL VALUES (3, 2, 'three');\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "INSERT INTO J1_TBL VALUES (4, 1, 'four');\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "INSERT INTO J1_TBL VALUES (5, 0, 'five');\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO J1_TBL VALUES (6, 6, 'six');\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "INSERT INTO J1_TBL VALUES (7, 7, 'seven');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "INSERT INTO J1_TBL VALUES (8, 8, 'eight');\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "INSERT INTO J1_TBL VALUES (0, NULL, 'zero');\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "INSERT INTO J1_TBL VALUES (NULL, NULL, 'null');\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "INSERT INTO J1_TBL VALUES (NULL, 0, 'zero');\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nINSERT INTO J2_TBL VALUES (1, -1);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "INSERT INTO J2_TBL VALUES (2, 2);\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "INSERT INTO J2_TBL VALUES (3, -3);\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "INSERT INTO J2_TBL VALUES (2, 4);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "INSERT INTO J2_TBL VALUES (5, -5);\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "INSERT INTO J2_TBL VALUES (5, -5);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "INSERT INTO J2_TBL VALUES (0, NULL);\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "INSERT INTO J2_TBL VALUES (NULL, NULL);\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "INSERT INTO J2_TBL VALUES (NULL, 0);\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- useful in some tests below\ncreate temp table onerow();\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "insert into onerow default values;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "analyze onerow;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n\n--\n-- CORRELATION NAMES\n-- Make sure that table/column aliases are supported\n-- before diving into more complex join syntax.\n--\n\nSELECT *\n  FROM J1_TBL AS tx;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nSELECT *\n  FROM J1_TBL tx;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nSELECT *\n  FROM J1_TBL AS t1 (a, b, c);\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT *\n  FROM J1_TBL t1 (a, b, c);\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT *\n  FROM J1_TBL t1 (a, b, c), J2_TBL t2 (d, e);\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nSELECT t1.a, t2.e\n  FROM J1_TBL t1 (a, b, c), J2_TBL t2 (d, e)\n  WHERE t1.a = t2.d;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n\n--\n-- CROSS JOIN\n-- Qualifications are not allowed on cross joins,\n-- which degenerate into a standard unqualified inner join.\n--\n\nSELECT *\n  FROM J1_TBL CROSS JOIN J2_TBL;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- ambiguous column\nSELECT i, k, t\n  FROM J1_TBL CROSS JOIN J2_TBL;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- resolve previous ambiguity by specifying the table name\nSELECT t1.i, k, t\n  FROM J1_TBL t1 CROSS JOIN J2_TBL t2;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nSELECT ii, tt, kk\n  FROM (J1_TBL CROSS JOIN J2_TBL)\n    AS tx (ii, jj, tt, ii2, kk);\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nSELECT tx.ii, tx.jj, tx.kk\n  FROM (J1_TBL t1 (a, b, c) CROSS JOIN J2_TBL t2 (d, e))\n    AS tx (ii, jj, tt, ii2, kk);\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nSELECT *\n  FROM J1_TBL CROSS JOIN J2_TBL a CROSS JOIN J2_TBL b;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n\n--\n--\n-- Inner joins (equi-joins)\n--\n--\n\n--\n-- Inner joins (equi-joins) with USING clause\n-- The USING syntax changes the shape of the resulting table\n-- by including a column in the USING clause only once in the result.\n--\n\n-- Inner equi-join on specified column\nSELECT *\n  FROM J1_TBL INNER JOIN J2_TBL USING (i);\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- Same as above, slightly different syntax\nSELECT *\n  FROM J1_TBL JOIN J2_TBL USING (i);\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nSELECT *\n  FROM J1_TBL t1 (a, b, c) JOIN J2_TBL t2 (a, d) USING (a)\n  ORDER BY a, d;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nSELECT *\n  FROM J1_TBL t1 (a, b, c) JOIN J2_TBL t2 (a, b) USING (b)\n  ORDER BY b, t1.a;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- test join using aliases\nSELECT * FROM J1_TBL JOIN J2_TBL USING (i) WHERE J1_TBL.t = 'one';  -- ok\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT * FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';  -- ok\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT * FROM (J1_TBL JOIN J2_TBL USING (i)) AS x WHERE J1_TBL.t = 'one';  -- error\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT * FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE x.i = 1;  -- ok\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT * FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE x.t = 'one';  -- error\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SELECT * FROM (J1_TBL JOIN J2_TBL USING (i) AS x) AS xx WHERE x.i = 1;  -- error (XXX could use better hint)\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT * FROM J1_TBL a1 JOIN J2_TBL a2 USING (i) AS a1;  -- error\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT x.* FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT ROW(x.*) FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT row_to_json(x.*) FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\n--\n-- NATURAL JOIN\n-- Inner equi-join on all columns with the same name\n--\n\nSELECT *\n  FROM J1_TBL NATURAL JOIN J2_TBL;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nSELECT *\n  FROM J1_TBL t1 (a, b, c) NATURAL JOIN J2_TBL t2 (a, d);\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nSELECT *\n  FROM J1_TBL t1 (a, b, c) NATURAL JOIN J2_TBL t2 (d, a);\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- mismatch number of columns\n-- currently, Postgres will fill in with underlying names\nSELECT *\n  FROM J1_TBL t1 (a, b) NATURAL JOIN J2_TBL t2 (a);\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n\n--\n-- Inner joins (equi-joins)\n--\n\nSELECT *\n  FROM J1_TBL JOIN J2_TBL ON (J1_TBL.i = J2_TBL.i);\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nSELECT *\n  FROM J1_TBL JOIN J2_TBL ON (J1_TBL.i = J2_TBL.k);\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\n\n--\n-- Non-equi-joins\n--\n\nSELECT *\n  FROM J1_TBL JOIN J2_TBL ON (J1_TBL.i <= J2_TBL.k);\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\n\n--\n-- Outer joins\n-- Note that OUTER is a noise word\n--\n\nSELECT *\n  FROM J1_TBL LEFT OUTER JOIN J2_TBL USING (i)\n  ORDER BY i, k, t;\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\nSELECT *\n  FROM J1_TBL LEFT JOIN J2_TBL USING (i)\n  ORDER BY i, k, t;\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nSELECT *\n  FROM J1_TBL RIGHT OUTER JOIN J2_TBL USING (i);\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nSELECT *\n  FROM J1_TBL RIGHT JOIN J2_TBL USING (i);\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nSELECT *\n  FROM J1_TBL FULL OUTER JOIN J2_TBL USING (i)\n  ORDER BY i, k, t;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nSELECT *\n  FROM J1_TBL FULL JOIN J2_TBL USING (i)\n  ORDER BY i, k, t;\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nSELECT *\n  FROM J1_TBL LEFT JOIN J2_TBL USING (i) WHERE (k = 1);\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\nSELECT *\n  FROM J1_TBL LEFT JOIN J2_TBL USING (i) WHERE (i = 1);\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\n--\n-- semijoin selectivity for <>\n--\nexplain (costs off)\nselect * from tenk1 a, tenk1 b\nwhere exists(select * from tenk1 c\n             where b.twothousand = c.twothousand and b.fivethous <> c.fivethous)\n      and a.tenthous = b.tenthous and a.tenthous < 5000;\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\n\n--\n-- More complicated constructs\n--\n\n--\n-- Multiway full join\n--\n\nCREATE TABLE t1 (name TEXT, n INTEGER);\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "CREATE TABLE t2 (name TEXT, n INTEGER);\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "CREATE TABLE t3 (name TEXT, n INTEGER);\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nINSERT INTO t1 VALUES ( 'bb', 11 );\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "INSERT INTO t2 VALUES ( 'bb', 12 );\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "INSERT INTO t2 VALUES ( 'cc', 22 );\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "INSERT INTO t2 VALUES ( 'ee', 42 );\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "INSERT INTO t3 VALUES ( 'bb', 13 );\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "INSERT INTO t3 VALUES ( 'cc', 23 );\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "INSERT INTO t3 VALUES ( 'dd', 33 );\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nSELECT * FROM t1 FULL JOIN t2 USING (name) FULL JOIN t3 USING (name);\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n--\n-- Test interactions of join syntax and subqueries\n--\n\n-- Basic cases (we expect planner to pull up the subquery here)\nSELECT * FROM\n(SELECT * FROM t2) as s2\nINNER JOIN\n(SELECT * FROM t3) s3\nUSING (name);\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nSELECT * FROM\n(SELECT * FROM t2) as s2\nLEFT JOIN\n(SELECT * FROM t3) s3\nUSING (name);\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\nSELECT * FROM\n(SELECT * FROM t2) as s2\nFULL JOIN\n(SELECT * FROM t3) s3\nUSING (name);\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\n-- Cases with non-nullable expressions in subquery results;\n-- make sure these go to null as expected\nSELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL INNER JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nSELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL LEFT JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\nSELECT * FROM\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL FULL JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\nSELECT * FROM\n(SELECT name, n as s1_n, 1 as s1_1 FROM t1) as s1\nNATURAL INNER JOIN\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL INNER JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\nSELECT * FROM\n(SELECT name, n as s1_n, 1 as s1_1 FROM t1) as s1\nNATURAL FULL JOIN\n(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\nNATURAL FULL JOIN\n(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\nSELECT * FROM\n(SELECT name, n as s1_n FROM t1) as s1\nNATURAL FULL JOIN\n  (SELECT * FROM\n    (SELECT name, n as s2_n FROM t2) as s2\n    NATURAL FULL JOIN\n    (SELECT name, n as s3_n FROM t3) as s3\n  ) ss2;\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\nSELECT * FROM\n(SELECT name, n as s1_n FROM t1) as s1\nNATURAL FULL JOIN\n  (SELECT * FROM\n    (SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2\n    NATURAL FULL JOIN\n    (SELECT name, n as s3_n FROM t3) as s3\n  ) ss2;\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\n-- Constants as join keys can also be problematic\nSELECT * FROM\n  (SELECT name, n as s1_n FROM t1) as s1\nFULL JOIN\n  (SELECT name, 2 as s2_n FROM t2) as s2\nON (s1_n = s2_n);\n",
+   "offset": 316
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\n\n-- Test for propagation of nullability constraints into sub-joins\n\ncreate temp table x (x1 int, x2 int);\n",
+   "offset": 323
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "insert into x values (1,11);\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "insert into x values (2,22);\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "insert into x values (3,null);\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "insert into x values (4,44);\n",
+   "offset": 331
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "insert into x values (5,null);\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\ncreate temp table y (y1 int, y2 int);\n",
+   "offset": 333
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "insert into y values (1,111);\n",
+   "offset": 335
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "insert into y values (2,222);\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "insert into y values (3,333);\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "insert into y values (4,null);\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nselect * from x;\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "select * from y;\n",
+   "offset": 341
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\nselect * from x left join y on (x1 = y1 and x2 is not null);\n",
+   "offset": 342
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "select * from x left join y on (x1 = y1 and y2 is not null);\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\nselect * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1);\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1 and x2 is not null);\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1 and y2 is not null);\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1 and xx2 is not null);\n",
+   "offset": 352
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "-- these should NOT give the same answers as above\nselect * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1) where (x2 is not null);\n",
+   "offset": 354
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1) where (y2 is not null);\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "select * from (x left join y on (x1 = y1)) left join x xx(xx1,xx2)\non (x1 = xx1) where (xx2 is not null);\n",
+   "offset": 359
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\n--\n-- regression test: check for bug with propagation of implied equality\n-- to outside an IN\n--\nselect count(*) from tenk1 a where unique1 in\n  (select unique1 from tenk1 b join tenk1 c using (unique1)\n   where b.unique2 = 42);\n",
+   "offset": 361
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "\n--\n-- regression test: check for failure to generate a plan with multiple\n-- degenerate IN clauses\n--\nselect count(*) from tenk1 x where\n  x.unique1 in (select a.f1 from int4_tbl a,float8_tbl b where a.f1=b.f1) and\n  x.unique1 = 0 and\n  x.unique1 in (select aa.f1 from int4_tbl aa,float8_tbl bb where aa.f1=bb.f1);\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\n-- try that with GEQO too\nbegin;\n",
+   "offset": 378
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "set geqo = on;\n",
+   "offset": 381
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "set geqo_threshold = 2;\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "select count(*) from tenk1 x where\n  x.unique1 in (select a.f1 from int4_tbl a,float8_tbl b where a.f1=b.f1) and\n  x.unique1 = 0 and\n  x.unique1 in (select aa.f1 from int4_tbl aa,float8_tbl bb where aa.f1=bb.f1);\n",
+   "offset": 383
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "rollback;\n",
+   "offset": 387
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\n--\n-- regression test: be sure we cope with proven-dummy append rels\n--\nexplain (costs off)\nselect aa, bb, unique1, unique1\n  from tenk1 right join b_star on aa = unique1\n  where bb < bb and bb is null;\n",
+   "offset": 388
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\nselect aa, bb, unique1, unique1\n  from tenk1 right join b_star on aa = unique1\n  where bb < bb and bb is null;\n",
+   "offset": 396
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\n--\n-- regression test: check handling of empty-FROM subquery underneath outer join\n--\nexplain (costs off)\nselect * from int8_tbl i1 left join (int8_tbl i2 join\n  (select 123 as x) ss on i2.q1 = x) on i1.q2 = i2.q2\norder by 1, 2;\n",
+   "offset": 400
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "\nselect * from int8_tbl i1 left join (int8_tbl i2 join\n  (select 123 as x) ss on i2.q1 = x) on i1.q2 = i2.q2\norder by 1, 2;\n",
+   "offset": 408
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "\n--\n-- regression test: check a case where join_clause_is_movable_into()\n-- used to give an imprecise result, causing an assertion failure\n--\nselect count(*)\nfrom\n  (select t3.tenthous as x1, coalesce(t1.stringu1, t2.stringu1) as x2\n   from tenk1 t1\n   left join tenk1 t2 on t1.unique1 = t2.unique1\n   join tenk1 t3 on t1.unique2 = t3.unique2) ss,\n  tenk1 t4,\n  tenk1 t5\nwhere t4.thousand = t5.unique1 and ss.x1 = t4.tenthous and ss.x2 = t5.stringu1;\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\n--\n-- regression test: check a case where we formerly missed including an EC\n-- enforcement clause because it was expected to be handled at scan level\n--\nexplain (costs off)\nselect a.f1, b.f1, t.thousand, t.tenthous from\n  tenk1 t,\n  (select sum(f1)+1 as f1 from int4_tbl i4a) a,\n  (select sum(f1) as f1 from int4_tbl i4b) b\nwhere b.f1 = t.thousand and a.f1 = b.f1 and (a.f1+b.f1+999) = t.tenthous;\n",
+   "offset": 426
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\nselect a.f1, b.f1, t.thousand, t.tenthous from\n  tenk1 t,\n  (select sum(f1)+1 as f1 from int4_tbl i4a) a,\n  (select sum(f1) as f1 from int4_tbl i4b) b\nwhere b.f1 = t.thousand and a.f1 = b.f1 and (a.f1+b.f1+999) = t.tenthous;\n",
+   "offset": 437
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "\n--\n-- Test hash joins with multiple hash keys and subplans.\n--\n\n-- First ensure we get a hash join with multiple hash keys.\nexplain (costs off)\nselect t1.unique1,t2.unique1 from tenk1 t1\ninner join tenk1 t2 on t1.two = t2.two\n  and t1.unique1 = (select min(unique1) from tenk1\n                    where t2.unique1=unique1)\nwhere t1.unique1 < 10 and t2.unique1 < 10\norder by t1.unique1;\n",
+   "offset": 443
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\n-- Ensure we get the expected result\nselect t1.unique1,t2.unique1 from tenk1 t1\ninner join tenk1 t2 on t1.two = t2.two\n  and t1.unique1 = (select min(unique1) from tenk1\n                    where t2.unique1=unique1)\nwhere t1.unique1 < 10 and t2.unique1 < 10\norder by t1.unique1;\n",
+   "offset": 456
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\n--\n-- checks for correct handling of quals in multiway outer joins\n--\nexplain (costs off)\nselect t1.f1\nfrom int4_tbl t1, int4_tbl t2\n  left join int4_tbl t3 on t3.f1 > 0\n  left join int4_tbl t4 on t3.f1 > 1\nwhere t4.f1 is null;\n",
+   "offset": 464
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\nselect t1.f1\nfrom int4_tbl t1, int4_tbl t2\n  left join int4_tbl t3 on t3.f1 > 0\n  left join int4_tbl t4 on t3.f1 > 1\nwhere t4.f1 is null;\n",
+   "offset": 474
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "\nexplain (costs off)\nselect *\nfrom int4_tbl t1 left join int4_tbl t2 on true\n  left join int4_tbl t3 on t2.f1 > 0\n  left join int4_tbl t4 on t3.f1 > 0;\n",
+   "offset": 480
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\nexplain (costs off)\nselect * from onek t1\n  left join onek t2 on t1.unique1 = t2.unique1\n  left join onek t3 on t2.unique1 != t3.unique1\n  left join onek t4 on t3.unique1 = t4.unique1;\n",
+   "offset": 486
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join (select now() from int4_tbl t2\n             left join int4_tbl t3 on t2.f1 = t3.f1\n             left join int4_tbl t4 on t3.f1 = t4.f1) s on true\n  inner join int4_tbl t5 on true;\n",
+   "offset": 492
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join int4_tbl t2 on true\n  left join int4_tbl t3 on true\n  left join int4_tbl t4 on t2.f1 = t3.f1;\n",
+   "offset": 499
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join int4_tbl t2 on true\n  left join int4_tbl t3 on t2.f1 = t3.f1\n  left join int4_tbl t4 on t3.f1 != t4.f1;\n",
+   "offset": 505
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join (int4_tbl t2 left join int4_tbl t3 on t2.f1 > 0) on t2.f1 > 1\n  left join int4_tbl t4 on t2.f1 > 2 and t3.f1 > 3\nwhere t1.f1 = coalesce(t2.f1, 1);\n",
+   "offset": 511
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join ((select t2.f1 from int4_tbl t2\n                left join int4_tbl t3 on t2.f1 > 0\n                where t3.f1 is null) s\n             left join tenk1 t4 on s.f1 > 1)\n    on s.f1 = t1.f1;\n",
+   "offset": 517
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\nexplain (costs off)\nselect * from int4_tbl t1\n  left join ((select t2.f1 from int4_tbl t2\n                left join int4_tbl t3 on t2.f1 > 0\n                where t2.f1 <> coalesce(t3.f1, -1)) s\n             left join tenk1 t4 on s.f1 > 1)\n    on s.f1 = t1.f1;\n",
+   "offset": 525
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "\nexplain (costs off)\nselect * from onek t1\n    left join onek t2 on t1.unique1 = t2.unique1\n    left join onek t3 on t2.unique1 = t3.unique1\n    left join onek t4 on t3.unique1 = t4.unique1 and t2.unique2 = t4.unique2;\n",
+   "offset": 533
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\nexplain (costs off)\nselect * from int8_tbl t1 left join\n    (int8_tbl t2 left join int8_tbl t3 full join int8_tbl t4 on false on false)\n    left join int8_tbl t5 on t2.q1 = t5.q1\non t2.q2 = 123;\n",
+   "offset": 539
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "\nexplain (costs off)\nselect * from int8_tbl t1\n    left join int8_tbl t2 on true\n    left join lateral\n      (select * from int8_tbl t3 where t3.q1 = t2.q1 offset 0) s\n      on t2.q1 = 1;\n",
+   "offset": 545
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "\nexplain (costs off)\nselect * from int8_tbl t1\n    left join int8_tbl t2 on true\n    left join lateral\n      (select * from generate_series(t2.q1, 100)) s\n      on t2.q1 = 1;\n",
+   "offset": 552
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "\nexplain (costs off)\nselect * from int8_tbl t1\n    left join int8_tbl t2 on true\n    left join lateral\n      (select t2.q1 from int8_tbl t3) s\n      on t2.q1 = 1;\n",
+   "offset": 559
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\nexplain (costs off)\nselect * from onek t1\n    left join onek t2 on true\n    left join lateral\n      (select * from onek t3 where t3.two = t2.two offset 0) s\n      on t2.unique1 = 1;\n",
+   "offset": 566
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "\n--\n-- check a case where we formerly got confused by conflicting sort orders\n-- in redundant merge join path keys\n--\nexplain (costs off)\nselect * from\n  j1_tbl full join\n  (select * from j2_tbl order by j2_tbl.i desc, j2_tbl.k asc) j2_tbl\n  on j1_tbl.i = j2_tbl.i and j1_tbl.i = j2_tbl.k;\n",
+   "offset": 573
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\nselect * from\n  j1_tbl full join\n  (select * from j2_tbl order by j2_tbl.i desc, j2_tbl.k asc) j2_tbl\n  on j1_tbl.i = j2_tbl.i and j1_tbl.i = j2_tbl.k;\n",
+   "offset": 583
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "\n--\n-- a different check for handling of redundant sort keys in merge joins\n--\nexplain (costs off)\nselect count(*) from\n  (select * from tenk1 x order by x.thousand, x.twothousand, x.fivethous) x\n  left join\n  (select * from tenk1 y order by y.unique2) y\n  on x.thousand = y.unique2 and x.twothousand = y.hundred and x.fivethous = y.unique2;\n",
+   "offset": 588
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\nselect count(*) from\n  (select * from tenk1 x order by x.thousand, x.twothousand, x.fivethous) x\n  left join\n  (select * from tenk1 y order by y.unique2) y\n  on x.thousand = y.unique2 and x.twothousand = y.hundred and x.fivethous = y.unique2;\n",
+   "offset": 598
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "\nset enable_hashjoin = 0;\n",
+   "offset": 604
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "set enable_nestloop = 0;\n",
+   "offset": 606
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "set enable_hashagg = 0;\n",
+   "offset": 607
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "\n--\n-- Check that we use the pathkeys from a prefix of the group by / order by\n-- clause for the join pathkeys when that prefix covers all join quals.  We\n-- expect this to lead to an incremental sort for the group by / order by.\n--\nexplain (costs off)\nselect x.thousand, x.twothousand, count(*)\nfrom tenk1 x inner join tenk1 y on x.thousand = y.thousand\ngroup by x.thousand, x.twothousand\norder by x.thousand desc, x.twothousand;\n",
+   "offset": 608
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "\nreset enable_hashagg;\n",
+   "offset": 619
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "reset enable_nestloop;\n",
+   "offset": 621
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "reset enable_hashjoin;\n",
+   "offset": 622
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "\n--\n-- Clean up\n--\n\nDROP TABLE t1;\n",
+   "offset": 623
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "DROP TABLE t2;\n",
+   "offset": 629
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "DROP TABLE t3;\n",
+   "offset": 630
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "\nDROP TABLE J1_TBL;\n",
+   "offset": 631
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "DROP TABLE J2_TBL;\n",
+   "offset": 633
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "\n-- Both DELETE and UPDATE allow the specification of additional tables\n-- to \"join\" against to determine which rows should be modified.\n\nCREATE TEMP TABLE t1 (a int, b int);\n",
+   "offset": 634
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "CREATE TEMP TABLE t2 (a int, b int);\n",
+   "offset": 639
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "CREATE TEMP TABLE t3 (x int, y int);\n",
+   "offset": 640
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "\nINSERT INTO t1 VALUES (5, 10);\n",
+   "offset": 641
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "INSERT INTO t1 VALUES (15, 20);\n",
+   "offset": 643
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "INSERT INTO t1 VALUES (100, 100);\n",
+   "offset": 644
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "INSERT INTO t1 VALUES (200, 1000);\n",
+   "offset": 645
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "INSERT INTO t2 VALUES (200, 2000);\n",
+   "offset": 646
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "INSERT INTO t3 VALUES (5, 20);\n",
+   "offset": 647
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "INSERT INTO t3 VALUES (6, 7);\n",
+   "offset": 648
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "INSERT INTO t3 VALUES (7, 8);\n",
+   "offset": 649
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "INSERT INTO t3 VALUES (500, 100);\n",
+   "offset": 650
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "\nDELETE FROM t3 USING t1 table1 WHERE t3.x = table1.a;\n",
+   "offset": 651
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "SELECT * FROM t3;\n",
+   "offset": 653
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "DELETE FROM t3 USING t1 JOIN t2 USING (a) WHERE t3.x > t1.a;\n",
+   "offset": 654
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "SELECT * FROM t3;\n",
+   "offset": 655
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "DELETE FROM t3 USING t3 t3_other WHERE t3.x = t3_other.x AND t3.y = t3_other.y;\n",
+   "offset": 656
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "SELECT * FROM t3;\n",
+   "offset": 657
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "\n-- Test join against inheritance tree\n\ncreate temp table t2a () inherits (t2);\n",
+   "offset": 658
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "\ninsert into t2a values (200, 2001);\n",
+   "offset": 662
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "\nselect * from t1 left join t2 on (t1.a = t2.a);\n",
+   "offset": 664
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "\n-- Test matching of column name with wrong alias\n\nselect t1.x from t1 join t3 on (t1.a = t3.x);\n",
+   "offset": 666
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "\n-- Test matching of locking clause with wrong alias\n\nselect t1.*, t2.*, unnamed_join.* from\n  t1 join t2 on (t1.a = t2.a), t3 as unnamed_join\n  for update of unnamed_join;\n",
+   "offset": 670
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "\nselect foo.*, unnamed_join.* from\n  t1 join t2 using (a) as foo, t3 as unnamed_join\n  for update of unnamed_join;\n",
+   "offset": 676
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "\nselect foo.*, unnamed_join.* from\n  t1 join t2 using (a) as foo, t3 as unnamed_join\n  for update of foo;\n",
+   "offset": 680
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "\nselect bar.*, unnamed_join.* from\n  (t1 join t2 using (a) as foo) as bar, t3 as unnamed_join\n  for update of foo;\n",
+   "offset": 684
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "\nselect bar.*, unnamed_join.* from\n  (t1 join t2 using (a) as foo) as bar, t3 as unnamed_join\n  for update of bar;\n",
+   "offset": 688
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "\n--\n-- regression test for 8.1 merge right join bug\n--\n\nCREATE TEMP TABLE tt1 ( tt1_id int4, joincol int4 );\n",
+   "offset": 692
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "INSERT INTO tt1 VALUES (1, 11);\n",
+   "offset": 698
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "INSERT INTO tt1 VALUES (2, NULL);\n",
+   "offset": 699
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "\nCREATE TEMP TABLE tt2 ( tt2_id int4, joincol int4 );\n",
+   "offset": 700
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "INSERT INTO tt2 VALUES (21, 11);\n",
+   "offset": 702
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "INSERT INTO tt2 VALUES (22, 11);\n",
+   "offset": 703
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "\nset enable_hashjoin to off;\n",
+   "offset": 704
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "set enable_nestloop to off;\n",
+   "offset": 706
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "\n-- these should give the same results\n\nselect tt1.*, tt2.* from tt1 left join tt2 on tt1.joincol = tt2.joincol;\n",
+   "offset": 707
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "\nselect tt1.*, tt2.* from tt2 right join tt1 on tt1.joincol = tt2.joincol;\n",
+   "offset": 711
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "\nreset enable_hashjoin;\n",
+   "offset": 713
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "reset enable_nestloop;\n",
+   "offset": 715
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "\n--\n-- regression test for bug #18522 (merge-right-anti-join in inner_unique cases)\n--\n\ncreate temp table tbl_ra(a int unique, b int);\n",
+   "offset": 716
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "insert into tbl_ra select i, i%100 from generate_series(1,1000)i;\n",
+   "offset": 722
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "create index on tbl_ra (b);\n",
+   "offset": 723
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "analyze tbl_ra;\n",
+   "offset": 724
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "\nset enable_hashjoin to off;\n",
+   "offset": 725
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "set enable_nestloop to off;\n",
+   "offset": 727
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "\n-- ensure we get a merge right anti join\nexplain (costs off)\nselect * from tbl_ra t1\nwhere not exists (select 1 from tbl_ra t2 where t2.b = t1.a) and t1.b < 2;\n",
+   "offset": 728
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "\n-- and check we get the expected results\nselect * from tbl_ra t1\nwhere not exists (select 1 from tbl_ra t2 where t2.b = t1.a) and t1.b < 2;\n",
+   "offset": 733
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "\nreset enable_hashjoin;\n",
+   "offset": 737
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "reset enable_nestloop;\n",
+   "offset": 739
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "\n--\n-- regression test for bug with hash-right-semi join\n--\n\ncreate temp table tbl_rs(a int, b int);\n",
+   "offset": 740
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "insert into tbl_rs select i, i from generate_series(1,10)i;\n",
+   "offset": 746
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "analyze tbl_rs;\n",
+   "offset": 747
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "\n-- ensure we get a hash right semi join\nexplain (costs off)\nselect * from tbl_rs t1 join\n  lateral (select * from tbl_rs t2 where t2.a in\n            (select t1.a+t3.a from tbl_rs t3) and t2.a < 5)\n  on true;\n",
+   "offset": 748
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "\n-- and check we get the expected results\nselect * from tbl_rs t1 join\n  lateral (select * from tbl_rs t2 where t2.a in\n            (select t1.a+t3.a from tbl_rs t3) and t2.a < 5)\n  on true;\n",
+   "offset": 755
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "\n--\n-- regression test for bug with parallel-hash-right-semi join\n--\n\nbegin;\n",
+   "offset": 761
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "\n-- encourage use of parallel plans\nset local parallel_setup_cost=0;\n",
+   "offset": 767
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "set local parallel_tuple_cost=0;\n",
+   "offset": 770
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "set local min_parallel_table_scan_size=0;\n",
+   "offset": 771
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "set local max_parallel_workers_per_gather=4;\n",
+   "offset": 772
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "\n-- ensure we don't get parallel hash right semi join\nexplain (costs off)\nselect * from tenk1 t1\nwhere exists (select 1 from tenk1 t2 where fivethous = t1.fivethous)\nand t1.fivethous < 5;\n",
+   "offset": 773
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "\nrollback;\n",
+   "offset": 779
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "\n--\n-- Check that for hash right semi and right anti joins we charge cpu_tuple_cost\n-- and qual costs on the rows from the inner side, except that a right anti\n-- join charges the non-hashed joinquals on the candidate pairs passing the\n-- hash clauses.\n--\n\nbegin;\n",
+   "offset": 781
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "\ncreate temp table hj_small(id int primary key);\n",
+   "offset": 790
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "create temp table hj_large(v int);\n",
+   "offset": 792
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "insert into hj_small select i from generate_series(1,200)i;\n",
+   "offset": 793
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "insert into hj_large select (i % 500) + 11 from generate_series(1,1000)i;\n",
+   "offset": 794
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "analyze hj_small, hj_large;\n",
+   "offset": 795
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "\n-- ensure we hash the small side and scan the large one, not the reverse\nexplain (costs off)\nselect count(*) from hj_small s where exists\n  (select 1 from hj_large r where r.v = s.id);\n",
+   "offset": 796
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "\n-- and check we get the expected results\nselect count(*) from hj_small s where exists\n  (select 1 from hj_large r where r.v = s.id);\n",
+   "offset": 801
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "\n-- likewise for a right anti join\nexplain (costs off)\nselect count(*) from hj_small s where not exists\n  (select 1 from hj_large r where r.v = s.id);\n",
+   "offset": 805
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "\nselect count(*) from hj_small s where not exists\n  (select 1 from hj_large r where r.v = s.id);\n",
+   "offset": 810
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "\n-- also check the case with a non-hashed joinqual\nexplain (costs off)\nselect count(*) from hj_small s where not exists\n  (select 1 from hj_large r where r.v = s.id and r.v > s.id - 1);\n",
+   "offset": 813
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "\nselect count(*) from hj_small s where not exists\n  (select 1 from hj_large r where r.v = s.id and r.v > s.id - 1);\n",
+   "offset": 818
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "\nrollback;\n",
+   "offset": 821
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "\n--\n-- regression test for bug #13908 (hash join with skew tuples & nbatch increase)\n--\n\nset work_mem to '64kB';\n",
+   "offset": 823
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "set enable_mergejoin to off;\n",
+   "offset": 829
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "set enable_memoize to off;\n",
+   "offset": 830
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "\nexplain (costs off)\nselect count(*) from tenk1 a, tenk1 b\n  where a.hundred = b.thousand and (b.fivethous % 10) < 10;\n",
+   "offset": 831
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "select count(*) from tenk1 a, tenk1 b\n  where a.hundred = b.thousand and (b.fivethous % 10) < 10;\n",
+   "offset": 835
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "\nreset work_mem;\n",
+   "offset": 837
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "reset enable_mergejoin;\n",
+   "offset": 839
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "reset enable_memoize;\n",
+   "offset": 840
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "\n--\n-- regression test for 8.2 bug with improper re-ordering of left joins\n--\n\ncreate temp table tt3(f1 int, f2 text);\n",
+   "offset": 841
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "insert into tt3 select x, repeat('xyzzy', 100) from generate_series(1,10000) x;\n",
+   "offset": 847
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "analyze tt3;\n",
+   "offset": 848
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "\ncreate temp table tt4(f1 int);\n",
+   "offset": 849
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "insert into tt4 values (0),(1),(9999);\n",
+   "offset": 851
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "analyze tt4;\n",
+   "offset": 852
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "\nset enable_nestloop to off;\n",
+   "offset": 853
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT a.f1\nFROM tt4 a\nLEFT JOIN (\n        SELECT b.f1\n        FROM tt3 b LEFT JOIN tt3 c ON (b.f1 = c.f1)\n        WHERE COALESCE(c.f1, 0) = 0\n) AS d ON (a.f1 = d.f1)\nWHERE COALESCE(d.f1, 0) = 0\nORDER BY 1;\n",
+   "offset": 855
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "\nSELECT a.f1\nFROM tt4 a\nLEFT JOIN (\n        SELECT b.f1\n        FROM tt3 b LEFT JOIN tt3 c ON (b.f1 = c.f1)\n        WHERE COALESCE(c.f1, 0) = 0\n) AS d ON (a.f1 = d.f1)\nWHERE COALESCE(d.f1, 0) = 0\nORDER BY 1;\n",
+   "offset": 866
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "\nreset enable_nestloop;\n",
+   "offset": 876
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "\n--\n-- test that estimate_hash_bucket_stats estimates correctly with skewed data\n-- (we should choose to hash the filtered table)\n--\n\ncreate temp table skewedtable (val int not null, filt int not null);\n",
+   "offset": 878
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "insert into skewedtable\nselect\n    case when g <= 100 then 0 else (g % 100) + 1 end,\n    g % 10\nfrom generate_series(1, 1000) g;\n",
+   "offset": 885
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "analyze skewedtable;\n",
+   "offset": 890
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "\nexplain (costs off)\nselect * from skewedtable t1 join skewedtable t2 on t1.val = t2.val\nwhere t1.filt = 5;\n",
+   "offset": 891
+  },
+  {
+   "part": "steps",
+   "index": 255,
+   "span": "\ndrop table skewedtable;\n",
+   "offset": 895
+  },
+  {
+   "part": "steps",
+   "index": 256,
+   "span": "\n--\n-- basic semijoin and antijoin recognition tests\n--\n\nexplain (costs off)\nselect a.* from tenk1 a\nwhere unique1 in (select unique2 from tenk1 b);\n",
+   "offset": 897
+  },
+  {
+   "part": "steps",
+   "index": 257,
+   "span": "\n-- sadly, this is not an antijoin\nexplain (costs off)\nselect a.* from tenk1 a\nwhere unique1 not in (select unique2 from tenk1 b);\n",
+   "offset": 905
+  },
+  {
+   "part": "steps",
+   "index": 258,
+   "span": "\nexplain (costs off)\nselect a.* from tenk1 a\nwhere exists (select 1 from tenk1 b where a.unique1 = b.unique2);\n",
+   "offset": 910
+  },
+  {
+   "part": "steps",
+   "index": 259,
+   "span": "\nexplain (costs off)\nselect a.* from tenk1 a\nwhere not exists (select 1 from tenk1 b where a.unique1 = b.unique2);\n",
+   "offset": 914
+  },
+  {
+   "part": "steps",
+   "index": 260,
+   "span": "\nexplain (costs off)\nselect a.* from tenk1 a left join tenk1 b on a.unique1 = b.unique2\nwhere b.unique2 is null;\n",
+   "offset": 918
+  },
+  {
+   "part": "steps",
+   "index": 261,
+   "span": "\n-- check that we avoid de-duplicating columns redundantly\nset enable_memoize to off;\n",
+   "offset": 922
+  },
+  {
+   "part": "steps",
+   "index": 262,
+   "span": "explain (costs off)\nselect 1 from tenk1\nwhere (hundred, thousand) in (select twothousand, twothousand from onek);\n",
+   "offset": 925
+  },
+  {
+   "part": "steps",
+   "index": 263,
+   "span": "reset enable_memoize;\n",
+   "offset": 928
+  },
+  {
+   "part": "steps",
+   "index": 264,
+   "span": "\n--\n-- more antijoin recognition tests using various non-null proofs (NOT NULL\n-- constraints, strict join clauses within the RHS subtree)\n--\n\nbegin;\n",
+   "offset": 929
+  },
+  {
+   "part": "steps",
+   "index": 265,
+   "span": "\ncreate temp table tbl_anti(a int not null, b int, c int);\n",
+   "offset": 936
+  },
+  {
+   "part": "steps",
+   "index": 266,
+   "span": "\n-- this is an antijoin, as t2.a is non-null for any matching row\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_anti t2 on t1.unique1 = t2.b\nwhere t2.a is null;\n",
+   "offset": 938
+  },
+  {
+   "part": "steps",
+   "index": 267,
+   "span": "\n-- this is an antijoin, as t2.a is non-null for any matching row\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t2.a is null;\n",
+   "offset": 943
+  },
+  {
+   "part": "steps",
+   "index": 268,
+   "span": "\n-- this is not an antijoin, as t3.a can be nulled by t2/t3 join\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.a is null;\n",
+   "offset": 949
+  },
+  {
+   "part": "steps",
+   "index": 269,
+   "span": "\n-- this is an antijoin: the strict join clause t2.c = t3.c guarantees t3.c is\n-- non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 inner join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.c is null;\n",
+   "offset": 955
+  },
+  {
+   "part": "steps",
+   "index": 270,
+   "span": "\n-- this is an antijoin: the strict join clause t2.c = t3.c guarantees t2.c is\n-- non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 inner join tbl_anti t3 on t2.c = t3.c\n   left join tbl_anti t4 on t3.c = t4.c) on t1.unique1 = t2.b\nwhere t2.c is null;\n",
+   "offset": 962
+  },
+  {
+   "part": "steps",
+   "index": 271,
+   "span": "\n-- this is an antijoin: the strict join clause t2.c = t3.c guarantees t3.c is\n-- non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (select t2.b, t3.c from tbl_anti t2, tbl_anti t3\n   where t2.c = t3.c) ss on t1.unique1 = ss.b\nwhere ss.c is null;\n",
+   "offset": 970
+  },
+  {
+   "part": "steps",
+   "index": 272,
+   "span": "\n-- this is an antijoin: the strict join clause t2.c = t3.c guarantees t2.c is\n-- non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (select t2.c from tbl_anti t2\n   where exists (select 1 from tbl_anti t3 where t2.c = t3.c)) ss on true\nwhere ss.c is null;\n",
+   "offset": 978
+  },
+  {
+   "part": "steps",
+   "index": 273,
+   "span": "\n-- this is not an antijoin: the join clause t2.c = t3.c cannot guarantee t3.c\n-- is non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.c is null;\n",
+   "offset": 986
+  },
+  {
+   "part": "steps",
+   "index": 274,
+   "span": "\n-- likewise with right join\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 right join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.c is null;\n",
+   "offset": 993
+  },
+  {
+   "part": "steps",
+   "index": 275,
+   "span": "\n-- likewise with full join\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 full join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3.c is null;\n",
+   "offset": 999
+  },
+  {
+   "part": "steps",
+   "index": 276,
+   "span": "\n-- this is not an antijoin, even though the inner-join clause in the lateral\n-- subquery proves t1.b non-null\nexplain (costs off)\nselect * from tbl_anti t1\n  left join lateral (select t2.b from tbl_anti t2, tbl_anti t3\n                     where t2.c = t3.c and t3.b = t1.b) ss on true\nwhere t1.b is null;\n",
+   "offset": 1005
+  },
+  {
+   "part": "steps",
+   "index": 277,
+   "span": "\n-- a full join can also reduce to an antijoin: the forced-null Var is defined\n-- not null\nexplain (costs off)\nselect * from tbl_anti t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t2.a is null;\n",
+   "offset": 1013
+  },
+  {
+   "part": "steps",
+   "index": 278,
+   "span": "\n-- the symmetric case, with the forced-null Var on the left side\nexplain (costs off)\nselect * from tbl_anti t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t1.a is null;\n",
+   "offset": 1019
+  },
+  {
+   "part": "steps",
+   "index": 279,
+   "span": "\n-- this is an antijoin: the forced-null Var is proven not null by the strict\n-- clause within its subtree\nexplain (costs off)\nselect * from tbl_anti t1 full join\n  (tbl_anti t2 join tbl_anti t3 on t2.c = t3.c) on t1.b = t2.b\nwhere t3.c is null;\n",
+   "offset": 1024
+  },
+  {
+   "part": "steps",
+   "index": 280,
+   "span": "\n-- the symmetric case, with the forced-null Var on the left side\nexplain (costs off)\nselect * from (tbl_anti t1 join tbl_anti t4 on t1.c = t4.c)\n  full join tbl_anti t2 on t1.b = t2.b\nwhere t1.c is null;\n",
+   "offset": 1031
+  },
+  {
+   "part": "steps",
+   "index": 281,
+   "span": "\n-- this is not an antijoin: the join clause cannot prove t2.b non-null in the\n-- full join's right-only rows\nexplain (costs off)\nselect * from tbl_anti t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t2.b is null;\n",
+   "offset": 1037
+  },
+  {
+   "part": "steps",
+   "index": 282,
+   "span": "\n-- the symmetric case: the join clause cannot prove t1.b non-null in the full\n-- join's left-only rows\nexplain (costs off)\nselect * from tbl_anti t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t1.b is null;\n",
+   "offset": 1043
+  },
+  {
+   "part": "steps",
+   "index": 283,
+   "span": "\n-- this is an antijoin: t2 is not nullable within the full join's right input,\n-- so its NOT NULL column still proves it\nexplain (costs off)\nselect * from tbl_anti t1 full join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.b = t2.b\nwhere t2.a is null;\n",
+   "offset": 1049
+  },
+  {
+   "part": "steps",
+   "index": 284,
+   "span": "\n-- this is not an antijoin: t3 can be nulled by the t2/t3 join, so its NOT NULL\n-- constraint proves nothing here\nexplain (costs off)\nselect * from tbl_anti t1 full join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.b = t2.b\nwhere t3.a is null;\n",
+   "offset": 1056
+  },
+  {
+   "part": "steps",
+   "index": 285,
+   "span": "\n-- once the full join is reduced to an antijoin, its own quals can be passed\n-- down to its inputs, which a full join never allows; here that reduces the\n-- t2/t3 join to an inner join\nexplain (costs off)\nselect * from tbl_anti t1 full join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.b = t2.b and t3.c > 0\nwhere t2.a is null;\n",
+   "offset": 1063
+  },
+  {
+   "part": "steps",
+   "index": 286,
+   "span": "\n-- A USING join column becomes a merged (COALESCE) output, so reducing the\n-- full join also has to fix up its nulling rels.\ncreate temp table ma (x int not null, y int);\n",
+   "offset": 1071
+  },
+  {
+   "part": "steps",
+   "index": 287,
+   "span": "create temp table mb (x int not null, y int);\n",
+   "offset": 1075
+  },
+  {
+   "part": "steps",
+   "index": 288,
+   "span": "insert into ma values (1, 10), (2, 20);\n",
+   "offset": 1076
+  },
+  {
+   "part": "steps",
+   "index": 289,
+   "span": "insert into mb values (3, 10), (4, 40);\n",
+   "offset": 1077
+  },
+  {
+   "part": "steps",
+   "index": 290,
+   "span": "\nexplain (verbose, costs off)\nselect y, ma.x as ax, mb.x as bx\nfrom ma full join mb using (y) where mb.x is null order by y;\n",
+   "offset": 1078
+  },
+  {
+   "part": "steps",
+   "index": 291,
+   "span": "select y, ma.x as ax, mb.x as bx\nfrom ma full join mb using (y) where mb.x is null order by y;\n",
+   "offset": 1082
+  },
+  {
+   "part": "steps",
+   "index": 292,
+   "span": "\nexplain (verbose, costs off)\nselect y, ma.x as ax, mb.x as bx\nfrom ma full join mb using (y) where ma.x is null order by y;\n",
+   "offset": 1084
+  },
+  {
+   "part": "steps",
+   "index": 293,
+   "span": "select y, ma.x as ax, mb.x as bx\nfrom ma full join mb using (y) where ma.x is null order by y;\n",
+   "offset": 1088
+  },
+  {
+   "part": "steps",
+   "index": 294,
+   "span": "\n-- A whole-row Var IS NULL is true only when every column is NULL, so it\n-- works as an antijoin test whenever any column is provably non-null in\n-- matching rows.\ncreate temp table tbl_wr (b int, c int);\n",
+   "offset": 1090
+  },
+  {
+   "part": "steps",
+   "index": 295,
+   "span": "\n-- this is an antijoin: t2.a is defined NOT NULL\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_anti t2 on true\nwhere t2 is null;\n",
+   "offset": 1095
+  },
+  {
+   "part": "steps",
+   "index": 296,
+   "span": "\n-- this is an antijoin: the strict join clause proves t2.b non-null\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_wr t2 on t1.unique1 = t2.b\nwhere t2 is null;\n",
+   "offset": 1100
+  },
+  {
+   "part": "steps",
+   "index": 297,
+   "span": "\n-- this is an antijoin: the strict join clause within the RHS subtree proves\n-- t2.c non-null\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_wr t2 join tbl_anti t3 on t2.c = t3.c) on true\nwhere t2 is null;\n",
+   "offset": 1105
+  },
+  {
+   "part": "steps",
+   "index": 298,
+   "span": "\n-- this is not an antijoin: nothing proves any column of t2 non-null\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_wr t2 on true\nwhere t2 is null;\n",
+   "offset": 1112
+  },
+  {
+   "part": "steps",
+   "index": 299,
+   "span": "\n-- nor is this: the strict record comparison proves only that the whole-row\n-- datum is non-null, but record_eq treats NULL fields as equal, so a\n-- matching row can still have all columns NULL and pass the row-format test\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_wr t2 join tbl_wr t3 on t2 = t3) on true\nwhere t2 is null;\n",
+   "offset": 1117
+  },
+  {
+   "part": "steps",
+   "index": 300,
+   "span": "\n-- nor is this: the join clause is strict only for t2's ctid, which is not\n-- part of the row value, so a matching row can still have all columns NULL\nexplain (costs off)\nselect * from tbl_wr t1 left join tbl_wr t2 on t2.ctid = t1.ctid\nwhere t2 is null;\n",
+   "offset": 1125
+  },
+  {
+   "part": "steps",
+   "index": 301,
+   "span": "\n-- this is not an antijoin: t3 can be nulled by the lower outer join, so its\n-- NOT NULL constraint proves nothing here\nexplain (costs off)\nselect * from tenk1 t1 left join\n  (tbl_anti t2 left join tbl_anti t3 on t2.c = t3.c) on t1.unique1 = t2.b\nwhere t3 is null;\n",
+   "offset": 1131
+  },
+  {
+   "part": "steps",
+   "index": 302,
+   "span": "\n-- whole-row tests work for full joins too: t2.a's NOT NULL constraint\n-- reduces this one ...\nexplain (costs off)\nselect * from tbl_wr t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t2 is null;\n",
+   "offset": 1138
+  },
+  {
+   "part": "steps",
+   "index": 303,
+   "span": "\n-- ... but nothing proves a column of t1 non-null, since the join clause\n-- cannot serve as the proof here\nexplain (costs off)\nselect * from tbl_wr t1 full join tbl_anti t2 on t1.b = t2.b\nwhere t1 is null;\n",
+   "offset": 1144
+  },
+  {
+   "part": "steps",
+   "index": 304,
+   "span": "\n-- The IS NOT NULL counterpart: a row-format IS NOT NULL test is false both\n-- for a null-extended row and when any column is NULL, so it reduces join\n-- strength like any strict qual.\n\n-- reduced to an inner join\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_wr t2 on t1.unique1 = t2.b\nwhere t2 is not null;\n",
+   "offset": 1150
+  },
+  {
+   "part": "steps",
+   "index": 305,
+   "span": "\n-- reduced to a left join\nexplain (costs off)\nselect * from tbl_wr t1 full join tbl_wr t2 on t1.b = t2.b\nwhere t1 is not null;\n",
+   "offset": 1159
+  },
+  {
+   "part": "steps",
+   "index": 306,
+   "span": "\n-- composite-type columns: reduced to an inner join\ncreate temp table tbl_comp (a int, w tbl_wr);\n",
+   "offset": 1164
+  },
+  {
+   "part": "steps",
+   "index": 307,
+   "span": "explain (costs off)\nselect * from tenk1 t1 left join tbl_comp t2 on t1.unique1 = t2.a\nwhere t2.w is not null;\n",
+   "offset": 1167
+  },
+  {
+   "part": "steps",
+   "index": 308,
+   "span": "\n-- composite-type columns: reduced to an antijoin\nexplain (costs off)\nselect * from tenk1 t1 left join tbl_comp t2 on t2.w is not null\nwhere t2 is null;\n",
+   "offset": 1170
+  },
+  {
+   "part": "steps",
+   "index": 309,
+   "span": "\n-- For a zero-field row, IS NULL and IS NOT NULL are both true, so the join\n-- clause here proves only that t2's datum is non-null, which must not refute\n-- the whole-row IS NULL above: matched rows pass both tests.\ncreate temp table tbl_zero ();\n",
+   "offset": 1175
+  },
+  {
+   "part": "steps",
+   "index": 310,
+   "span": "insert into tbl_zero default values;\n",
+   "offset": 1180
+  },
+  {
+   "part": "steps",
+   "index": 311,
+   "span": "\n-- should not be reduced\nexplain (costs off)\nselect * from (values (1), (2)) v(x) left join tbl_zero t2 on t2 is not null\nwhere t2 is null;\n",
+   "offset": 1181
+  },
+  {
+   "part": "steps",
+   "index": 312,
+   "span": "-- should return 2 rows\nselect * from (values (1), (2)) v(x) left join tbl_zero t2 on t2 is not null\nwhere t2 is null;\n",
+   "offset": 1186
+  },
+  {
+   "part": "steps",
+   "index": 313,
+   "span": "\n-- Test that quals made redundant by reducing an outer join to an antijoin are\n-- removed from the jointree\n-- (fallout from the fix for bug #19560)\ncreate temp table tbl_anti_pk (a int primary key, b int);\n",
+   "offset": 1189
+  },
+  {
+   "part": "steps",
+   "index": 314,
+   "span": "\n-- t3.a IS NULL is redundant, and the t2/t3 join can be removed\nexplain (costs off)\nselect 1 from tbl_anti_pk t1 left join\n  (tbl_anti_pk t2 left join tbl_anti_pk t3 on t3.a = t2.a) on t2.a = t1.a\nwhere t2.a is null and t3.a is null;\n",
+   "offset": 1194
+  },
+  {
+   "part": "steps",
+   "index": 315,
+   "span": "\n-- the redundant qual can also be a degenerate ON clause of an upper join\nexplain (costs off)\nselect 1 from tbl_anti_pk t1 left join\n  (tbl_anti_pk t2 left join\n   (tbl_anti_pk t3 left join tbl_anti_pk t5 on t5.a = t3.a) on t3.a = t2.a)\n  on t3.a is null and t5.a is null;\n",
+   "offset": 1200
+  },
+  {
+   "part": "steps",
+   "index": 316,
+   "span": "\n-- the same happens when the antijoin is reduced from a full join\nexplain (costs off)\nselect 1 from tbl_anti_pk t1 full join\n  (tbl_anti_pk t2 left join tbl_anti_pk t3 on t3.a = t2.a) on true\nwhere t2.a is null and t3.a is null;\n",
+   "offset": 1207
+  },
+  {
+   "part": "steps",
+   "index": 317,
+   "span": "\n-- but a qual on the surviving side of the reduced full join is not redundant\nexplain (costs off)\nselect 1 from tbl_anti_pk t1 full join\n  (tbl_anti_pk t2 left join tbl_anti_pk t3 on t3.a = t2.a) on true\nwhere t2.a is null and t1.b is null;\n",
+   "offset": 1213
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/join.out\", \"first_judged_line\": 1189, \"judged_steps\": [313, 314, 315, 316, 317], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"open_transaction\", \"set\", \"temp_object\"], \"set\": \"kcrash\", \"steps_lines\": [1, 1218], \"test_file\": \"src/test/regress/sql/join.sql\", \"unechoed_steps\": []}"
+}

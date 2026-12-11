@@ -1,0 +1,2643 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kerror-0b12a5a7435a",
+ "source": {
+  "kind": "git",
+  "commit": "0b12a5a7435a3b50cccea85347d9e3cf8128d88a",
+  "date": "2026-11-01T10:47:31-05:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "error_absent 42P17: Reject enforcing a parent CHECK constraint over a NOT VALID child",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Test inheritance features\n--\nCREATE TABLE a (aa TEXT);\n",
+   "CREATE TABLE b (bb TEXT) INHERITS (a);\n",
+   "CREATE TABLE c (cc TEXT) INHERITS (a);\n",
+   "CREATE TABLE d (dd TEXT) INHERITS (b,c,a);\n",
+   "\nINSERT INTO a(aa) VALUES('aaa');\n",
+   "INSERT INTO a(aa) VALUES('aaaa');\n",
+   "INSERT INTO a(aa) VALUES('aaaaa');\n",
+   "INSERT INTO a(aa) VALUES('aaaaaa');\n",
+   "INSERT INTO a(aa) VALUES('aaaaaaa');\n",
+   "INSERT INTO a(aa) VALUES('aaaaaaaa');\n",
+   "\nINSERT INTO b(aa) VALUES('bbb');\n",
+   "INSERT INTO b(aa) VALUES('bbbb');\n",
+   "INSERT INTO b(aa) VALUES('bbbbb');\n",
+   "INSERT INTO b(aa) VALUES('bbbbbb');\n",
+   "INSERT INTO b(aa) VALUES('bbbbbbb');\n",
+   "INSERT INTO b(aa) VALUES('bbbbbbbb');\n",
+   "\nINSERT INTO c(aa) VALUES('ccc');\n",
+   "INSERT INTO c(aa) VALUES('cccc');\n",
+   "INSERT INTO c(aa) VALUES('ccccc');\n",
+   "INSERT INTO c(aa) VALUES('cccccc');\n",
+   "INSERT INTO c(aa) VALUES('ccccccc');\n",
+   "INSERT INTO c(aa) VALUES('cccccccc');\n",
+   "\nINSERT INTO d(aa) VALUES('ddd');\n",
+   "INSERT INTO d(aa) VALUES('dddd');\n",
+   "INSERT INTO d(aa) VALUES('ddddd');\n",
+   "INSERT INTO d(aa) VALUES('dddddd');\n",
+   "INSERT INTO d(aa) VALUES('ddddddd');\n",
+   "INSERT INTO d(aa) VALUES('dddddddd');\n",
+   "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "\nUPDATE a SET aa='zzzz' WHERE aa='aaaa';\n",
+   "UPDATE ONLY a SET aa='zzzzz' WHERE aa='aaaaa';\n",
+   "UPDATE b SET aa='zzz' WHERE aa='aaa';\n",
+   "UPDATE ONLY b SET aa='zzz' WHERE aa='aaa';\n",
+   "UPDATE a SET aa='zzzzzz' WHERE aa LIKE 'aaa%';\n",
+   "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "\nUPDATE b SET aa='new';\n",
+   "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "\nUPDATE a SET aa='new';\n",
+   "\nDELETE FROM ONLY c WHERE aa='new';\n",
+   "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "\nDELETE FROM a;\n",
+   "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "\n-- Confirm PRIMARY KEY adds NOT NULL constraint to child table\nCREATE TEMP TABLE z (b TEXT, PRIMARY KEY(aa, b)) inherits (a);\n",
+   "INSERT INTO z VALUES (NULL, 'text'); -- should fail\n",
+   "-- ... but not UNIQUE.\nCREATE TEMP TABLE z2 (b TEXT, UNIQUE(aa, b)) inherits (a);\n",
+   "INSERT INTO z2 VALUES (NULL, 'text'); -- should work\n",
+   "\n-- Check inherited UPDATE with first child excluded\ncreate table some_tab (f1 int, f2 int, f3 int, check (f1 < 10) no inherit);\n",
+   "create table some_tab_child () inherits(some_tab);\n",
+   "insert into some_tab_child select i, i+1, 0 from generate_series(1,1000) i;\n",
+   "create index on some_tab_child(f1, f2);\n",
+   "-- while at it, also check that statement-level triggers fire\ncreate function some_tab_stmt_trig_func() returns trigger as\n$$begin raise notice 'updating some_tab'; return NULL; end;$$\nlanguage plpgsql;\n",
+   "create trigger some_tab_stmt_trig\n  before update on some_tab execute function some_tab_stmt_trig_func();\n",
+   "\nexplain (costs off)\nupdate some_tab set f3 = 11 where f1 = 12 and f2 = 13;\n",
+   "update some_tab set f3 = 11 where f1 = 12 and f2 = 13;\n",
+   "\ndrop table some_tab cascade;\n",
+   "drop function some_tab_stmt_trig_func();\n",
+   "\n-- Check inherited UPDATE with all children excluded\ncreate table some_tab (a int, b int);\n",
+   "create table some_tab_child () inherits (some_tab);\n",
+   "insert into some_tab_child values(1,2);\n",
+   "\nexplain (verbose, costs off)\nupdate some_tab set a = a + 1 where false;\n",
+   "update some_tab set a = a + 1 where false;\n",
+   "explain (verbose, costs off)\nupdate some_tab set a = a + 1 where false returning b, a;\n",
+   "update some_tab set a = a + 1 where false returning b, a;\n",
+   "table some_tab;\n",
+   "\ndrop table some_tab cascade;\n",
+   "\n-- Check UPDATE with inherited target and an inherited source table\ncreate temp table foo(f1 int, f2 int);\n",
+   "create temp table foo2(f3 int) inherits (foo);\n",
+   "create temp table bar(f1 int, f2 int);\n",
+   "create temp table bar2(f3 int) inherits (bar);\n",
+   "\ninsert into foo values(1,1);\n",
+   "insert into foo values(3,3);\n",
+   "insert into foo2 values(2,2,2);\n",
+   "insert into foo2 values(3,3,3);\n",
+   "insert into bar values(1,1);\n",
+   "insert into bar values(2,2);\n",
+   "insert into bar values(3,3);\n",
+   "insert into bar values(4,4);\n",
+   "insert into bar2 values(1,1,1);\n",
+   "insert into bar2 values(2,2,2);\n",
+   "insert into bar2 values(3,3,3);\n",
+   "insert into bar2 values(4,4,4);\n",
+   "\nupdate bar set f2 = f2 + 100 where f1 in (select f1 from foo);\n",
+   "\nselect tableoid::regclass::text as relname, bar.* from bar order by 1,2;\n",
+   "\n-- Check UPDATE with inherited target and an appendrel subquery\nupdate bar set f2 = f2 + 100\nfrom\n  ( select f1 from foo union all select f1+3 from foo ) ss\nwhere bar.f1 = ss.f1;\n",
+   "\nselect tableoid::regclass::text as relname, bar.* from bar order by 1,2;\n",
+   "\n-- Check UPDATE with *partitioned* inherited target and an appendrel subquery\ncreate table some_tab (a int);\n",
+   "insert into some_tab values (0);\n",
+   "create table some_tab_child () inherits (some_tab);\n",
+   "insert into some_tab_child values (1);\n",
+   "create table parted_tab (a int, b char) partition by list (a);\n",
+   "create table parted_tab_part1 partition of parted_tab for values in (1);\n",
+   "create table parted_tab_part2 partition of parted_tab for values in (2);\n",
+   "create table parted_tab_part3 partition of parted_tab for values in (3);\n",
+   "insert into parted_tab values (1, 'a'), (2, 'a'), (3, 'a');\n",
+   "\nupdate parted_tab set b = 'b'\nfrom\n  (select a from some_tab union all select a+1 from some_tab) ss (a)\nwhere parted_tab.a = ss.a;\n",
+   "select tableoid::regclass::text as relname, parted_tab.* from parted_tab order by 1,2;\n",
+   "\ntruncate parted_tab;\n",
+   "insert into parted_tab values (1, 'a'), (2, 'a'), (3, 'a');\n",
+   "update parted_tab set b = 'b'\nfrom\n  (select 0 from parted_tab union all select 1 from parted_tab) ss (a)\nwhere parted_tab.a = ss.a;\n",
+   "select tableoid::regclass::text as relname, parted_tab.* from parted_tab order by 1,2;\n",
+   "\n-- modifies partition key, but no rows will actually be updated\nexplain update parted_tab set a = 2 where false;\n",
+   "\ndrop table parted_tab;\n",
+   "\n-- Check UPDATE with multi-level partitioned inherited target\ncreate table mlparted_tab (a int, b char, c text) partition by list (a);\n",
+   "create table mlparted_tab_part1 partition of mlparted_tab for values in (1);\n",
+   "create table mlparted_tab_part2 partition of mlparted_tab for values in (2) partition by list (b);\n",
+   "create table mlparted_tab_part3 partition of mlparted_tab for values in (3);\n",
+   "create table mlparted_tab_part2a partition of mlparted_tab_part2 for values in ('a');\n",
+   "create table mlparted_tab_part2b partition of mlparted_tab_part2 for values in ('b');\n",
+   "insert into mlparted_tab values (1, 'a'), (2, 'a'), (2, 'b'), (3, 'a');\n",
+   "\nupdate mlparted_tab mlp set c = 'xxx'\nfrom\n  (select a from some_tab union all select a+1 from some_tab) ss (a)\nwhere (mlp.a = ss.a and mlp.b = 'b') or mlp.a = 3;\n",
+   "select tableoid::regclass::text as relname, mlparted_tab.* from mlparted_tab order by 1,2;\n",
+   "\ndrop table mlparted_tab;\n",
+   "drop table some_tab cascade;\n",
+   "\n/* Test multiple inheritance of column defaults */\n\nCREATE TABLE firstparent (tomorrow date default now()::date + 1);\n",
+   "CREATE TABLE secondparent (tomorrow date default  now() :: date  +  1);\n",
+   "CREATE TABLE jointchild () INHERITS (firstparent, secondparent);  -- ok\n",
+   "CREATE TABLE thirdparent (tomorrow date default now()::date - 1);\n",
+   "CREATE TABLE otherchild () INHERITS (firstparent, thirdparent);  -- not ok\n",
+   "CREATE TABLE otherchild (tomorrow date default now())\n  INHERITS (firstparent, thirdparent);  -- ok, child resolves ambiguous default\n",
+   "\nDROP TABLE firstparent, secondparent, jointchild, thirdparent, otherchild;\n",
+   "\n-- Test changing the type of inherited columns\ninsert into d values('test','one','two','three');\n",
+   "alter table a alter column aa type integer using bit_length(aa);\n",
+   "select * from d;\n",
+   "\n-- The above verified that we can change the type of a multiply-inherited\n-- column; but we should reject that if any definition was inherited from\n-- an unrelated parent.\ncreate temp table parent1(f1 int, f2 int);\n",
+   "create temp table parent2(f1 int, f3 bigint);\n",
+   "create temp table childtab(f4 int) inherits(parent1, parent2);\n",
+   "alter table parent1 alter column f1 type bigint;  -- fail, conflict w/parent2\n",
+   "alter table parent1 alter column f2 type bigint;  -- ok\n",
+   "\n-- Test non-inheritable parent constraints\ncreate table p1(ff1 int);\n",
+   "alter table p1 add constraint p1chk check (ff1 > 0) no inherit;\n",
+   "alter table p1 add constraint p2chk check (ff1 > 10);\n",
+   "-- connoinherit should be true for NO INHERIT constraint\nselect pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pgc.connoinherit from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname = 'p1' order by 1,2;\n",
+   "\n-- Test that child does not inherit NO INHERIT constraints\ncreate table c1 () inherits (p1);\n",
+   "\\d p1\n",
+   "\\d c1\n",
+   "\n-- Test that child does not override inheritable constraints of the parent\ncreate table c2 (constraint p2chk check (ff1 > 10) no inherit) inherits (p1);\t--fails\n",
+   "\ndrop table p1 cascade;\n",
+   "\n-- Tests for casting between the rowtypes of parent and child\n-- tables. See the pgsql-hackers thread beginning Dec. 4/04\ncreate table base (i integer);\n",
+   "create table derived () inherits (base);\n",
+   "create table more_derived (like derived, b int) inherits (derived);\n",
+   "insert into derived (i) values (0);\n",
+   "select derived::base from derived;\n",
+   "select NULL::derived::base;\n",
+   "-- remove redundant conversions.\nexplain (verbose on, costs off) select row(i, b)::more_derived::derived::base from more_derived;\n",
+   "explain (verbose on, costs off) select (1, 2)::more_derived::derived::base;\n",
+   "drop table more_derived;\n",
+   "drop table derived;\n",
+   "drop table base;\n",
+   "\ncreate table p1(ff1 int);\n",
+   "create table p2(f1 text);\n",
+   "create function p2text(p2) returns text as 'select $1.f1' language sql;\n",
+   "create table c1(f3 int) inherits(p1,p2);\n",
+   "insert into c1 values(123456789, 'hi', 42);\n",
+   "select p2text(c1.*) from c1;\n",
+   "drop function p2text(p2);\n",
+   "drop table c1;\n",
+   "drop table p2;\n",
+   "drop table p1;\n",
+   "\nCREATE TABLE ac (aa TEXT);\n",
+   "alter table ac add constraint ac_check check (aa is not null);\n",
+   "CREATE TABLE bc (bb TEXT) INHERITS (ac);\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "\ninsert into ac (aa) values (NULL);\n",
+   "insert into bc (aa) values (NULL);\n",
+   "\nalter table bc drop constraint ac_check;  -- fail, disallowed\n",
+   "alter table ac drop constraint ac_check;\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "\n-- try the unnamed-constraint case\nalter table ac add check (aa is not null);\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "\ninsert into ac (aa) values (NULL);\n",
+   "insert into bc (aa) values (NULL);\n",
+   "\nalter table bc drop constraint ac_aa_check;  -- fail, disallowed\n",
+   "alter table ac drop constraint ac_aa_check;\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "\nalter table ac add constraint ac_check check (aa is not null);\n",
+   "alter table bc no inherit ac;\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "alter table bc drop constraint ac_check;\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "alter table ac drop constraint ac_check;\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "\ndrop table bc;\n",
+   "drop table ac;\n",
+   "\ncreate table ac (a int constraint check_a check (a <> 0));\n",
+   "create table bc (a int constraint check_a check (a <> 0), b int constraint check_b check (b <> 0)) inherits (ac);\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "\ndrop table bc;\n",
+   "drop table ac;\n",
+   "\ncreate table ac (a int constraint check_a check (a <> 0));\n",
+   "create table bc (b int constraint check_b check (b <> 0));\n",
+   "create table cc (c int constraint check_c check (c <> 0)) inherits (ac, bc);\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc', 'cc') order by 1,2;\n",
+   "\nalter table cc no inherit bc;\n",
+   "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc', 'cc') order by 1,2;\n",
+   "\ndrop table cc;\n",
+   "drop table bc;\n",
+   "drop table ac;\n",
+   "\ncreate table p1(f1 int);\n",
+   "create table p2(f2 int);\n",
+   "create table c1(f3 int) inherits(p1,p2);\n",
+   "insert into c1 values(1,-1,2);\n",
+   "alter table p2 add constraint cc check (f2>0);  -- fail\n",
+   "alter table p2 add check (f2>0);  -- check it without a name, too\n",
+   "delete from c1;\n",
+   "insert into c1 values(1,1,2);\n",
+   "alter table p2 add check (f2>0);\n",
+   "insert into c1 values(1,-1,2);  -- fail\n",
+   "create table c2(f3 int) inherits(p1,p2);\n",
+   "\\d c2\n",
+   "create table c3 (f4 int) inherits(c1,c2);\n",
+   "\\d c3\n",
+   "drop table p1 cascade;\n",
+   "drop table p2 cascade;\n",
+   "\ncreate table pp1 (f1 int);\n",
+   "create table cc1 (f2 text, f3 int) inherits (pp1);\n",
+   "alter table pp1 add column a1 int check (a1 > 0);\n",
+   "\\d cc1\n",
+   "create table cc2(f4 float) inherits(pp1,cc1);\n",
+   "\\d cc2\n",
+   "alter table pp1 add column a2 int check (a2 > 0);\n",
+   "\\d cc2\n",
+   "drop table pp1 cascade;\n",
+   "\n-- Test for renaming in simple multiple inheritance\nCREATE TABLE inht1 (a int, b int);\n",
+   "CREATE TABLE inhs1 (b int, c int);\n",
+   "CREATE TABLE inhts (d int) INHERITS (inht1, inhs1);\n",
+   "\nALTER TABLE inht1 RENAME a TO aa;\n",
+   "ALTER TABLE inht1 RENAME b TO bb;                -- to be failed\n",
+   "ALTER TABLE inhts RENAME aa TO aaa;      -- to be failed\n",
+   "ALTER TABLE inhts RENAME d TO dd;\n",
+   "\\d+ inhts\n",
+   "\nDROP TABLE inhts;\n",
+   "\n-- Test for adding a column to a parent table with complex inheritance\nCREATE TABLE inhta ();\n",
+   "CREATE TABLE inhtb () INHERITS (inhta);\n",
+   "CREATE TABLE inhtc () INHERITS (inhtb);\n",
+   "CREATE TABLE inhtd () INHERITS (inhta, inhtb, inhtc);\n",
+   "ALTER TABLE inhta ADD COLUMN i int, ADD COLUMN j bigint DEFAULT 1;\n",
+   "\\d+ inhta\n",
+   "\\d+ inhtd\n",
+   "DROP TABLE inhta, inhtb, inhtc, inhtd;\n",
+   "\n-- Test for renaming in diamond inheritance\nCREATE TABLE inht2 (x int) INHERITS (inht1);\n",
+   "CREATE TABLE inht3 (y int) INHERITS (inht1);\n",
+   "CREATE TABLE inht4 (z int) INHERITS (inht2, inht3);\n",
+   "\nALTER TABLE inht1 RENAME aa TO aaa;\n",
+   "\\d+ inht4\n",
+   "\nCREATE TABLE inhts (d int) INHERITS (inht2, inhs1);\n",
+   "ALTER TABLE inht1 RENAME aaa TO aaaa;\n",
+   "ALTER TABLE inht1 RENAME b TO bb;                -- to be failed\n",
+   "\\d+ inhts\n",
+   "\nWITH RECURSIVE r AS (\n  SELECT 'inht1'::regclass AS inhrelid\nUNION ALL\n  SELECT c.inhrelid FROM pg_inherits c, r WHERE r.inhrelid = c.inhparent\n)\nSELECT a.attrelid::regclass, a.attname, a.attinhcount, e.expected\n  FROM (SELECT inhrelid, count(*) AS expected FROM pg_inherits\n        WHERE inhparent IN (SELECT inhrelid FROM r) GROUP BY inhrelid) e\n  JOIN pg_attribute a ON e.inhrelid = a.attrelid WHERE NOT attislocal\n  ORDER BY a.attrelid::regclass::name, a.attnum;\n",
+   "\nDROP TABLE inht1, inhs1 CASCADE;\n",
+   "\n\n-- Test non-inheritable indices [UNIQUE, EXCLUDE] constraints\nCREATE TABLE test_constraints (id int, val1 varchar, val2 int, UNIQUE(val1, val2));\n",
+   "CREATE TABLE test_constraints_inh () INHERITS (test_constraints);\n",
+   "\\d+ test_constraints\n",
+   "ALTER TABLE ONLY test_constraints DROP CONSTRAINT test_constraints_val1_val2_key;\n",
+   "\\d+ test_constraints\n",
+   "\\d+ test_constraints_inh\n",
+   "DROP TABLE test_constraints_inh;\n",
+   "DROP TABLE test_constraints;\n",
+   "\nCREATE TABLE test_ex_constraints (\n    c circle,\n    EXCLUDE USING gist (c WITH &&)\n);\n",
+   "CREATE TABLE test_ex_constraints_inh () INHERITS (test_ex_constraints);\n",
+   "\\d+ test_ex_constraints\n",
+   "ALTER TABLE test_ex_constraints DROP CONSTRAINT test_ex_constraints_c_excl;\n",
+   "\\d+ test_ex_constraints\n",
+   "\\d+ test_ex_constraints_inh\n",
+   "DROP TABLE test_ex_constraints_inh;\n",
+   "DROP TABLE test_ex_constraints;\n",
+   "\n-- Test non-inheritable foreign key constraints\nCREATE TABLE test_primary_constraints(id int PRIMARY KEY);\n",
+   "CREATE TABLE test_foreign_constraints(id1 int REFERENCES test_primary_constraints(id));\n",
+   "CREATE TABLE test_foreign_constraints_inh () INHERITS (test_foreign_constraints);\n",
+   "\\d+ test_primary_constraints\n",
+   "\\d+ test_foreign_constraints\n",
+   "ALTER TABLE test_foreign_constraints DROP CONSTRAINT test_foreign_constraints_id1_fkey;\n",
+   "\\d+ test_foreign_constraints\n",
+   "\\d+ test_foreign_constraints_inh\n",
+   "DROP TABLE test_foreign_constraints_inh;\n",
+   "DROP TABLE test_foreign_constraints;\n",
+   "DROP TABLE test_primary_constraints;\n",
+   "\n-- Test foreign key behavior\ncreate table inh_fk_1 (a int primary key);\n",
+   "insert into inh_fk_1 values (1), (2), (3);\n",
+   "create table inh_fk_2 (x int primary key, y int references inh_fk_1 on delete cascade);\n",
+   "insert into inh_fk_2 values (11, 1), (22, 2), (33, 3);\n",
+   "create table inh_fk_2_child () inherits (inh_fk_2);\n",
+   "insert into inh_fk_2_child values (111, 1), (222, 2);\n",
+   "delete from inh_fk_1 where a = 1;\n",
+   "select * from inh_fk_1 order by 1;\n",
+   "select * from inh_fk_2 order by 1, 2;\n",
+   "drop table inh_fk_1, inh_fk_2, inh_fk_2_child;\n",
+   "\n-- Test that parent and child CHECK constraints can be created in either order\ncreate table p1(f1 int);\n",
+   "create table p1_c1() inherits(p1);\n",
+   "\nalter table p1 add constraint inh_check_constraint1 check (f1 > 0);\n",
+   "alter table p1_c1 add constraint inh_check_constraint1 check (f1 > 0);\n",
+   "\nalter table p1_c1 add constraint inh_check_constraint2 check (f1 < 10);\n",
+   "alter table p1 add constraint inh_check_constraint2 check (f1 < 10);\n",
+   "\nalter table p1 add constraint inh_check_constraint3 check (f1 > 0) not enforced;\n",
+   "alter table p1_c1 add constraint inh_check_constraint3 check (f1 > 0) not enforced;\n",
+   "\nalter table p1_c1 add constraint inh_check_constraint4 check (f1 < 10) not enforced;\n",
+   "alter table p1 add constraint inh_check_constraint4 check (f1 < 10) not enforced;\n",
+   "\n-- allowed to merge enforced constraint with parent's not enforced constraint\nalter table p1_c1 add constraint inh_check_constraint5 check (f1 < 10) enforced;\n",
+   "alter table p1 add constraint inh_check_constraint5 check (f1 < 10) not enforced;\n",
+   "\nalter table p1 add constraint inh_check_constraint6 check (f1 < 10) not enforced;\n",
+   "alter table p1_c1 add constraint inh_check_constraint6 check (f1 < 10) enforced;\n",
+   "\nalter table p1_c1 add constraint inh_check_constraint9 check (f1 < 10) not valid enforced;\n",
+   "alter table p1 add constraint inh_check_constraint9 check (f1 < 10) not enforced;\n",
+   "\n-- the not-valid state of the child constraint will be ignored here.\nalter table p1 add constraint inh_check_constraint10 check (f1 < 10) not enforced;\n",
+   "alter table p1_c1 add constraint inh_check_constraint10 check (f1 < 10) not valid enforced;\n",
+   "\ncreate table p1_c2(f1 int constraint inh_check_constraint4 check (f1 < 10)) inherits(p1);\n",
+   "\n-- but reverse is not allowed\nalter table p1_c1 add constraint inh_check_constraint7 check (f1 < 10) not enforced;\n",
+   "alter table p1 add constraint inh_check_constraint7 check (f1 < 10) enforced;\n",
+   "\nalter table p1 add constraint inh_check_constraint8 check (f1 < 10) enforced;\n",
+   "alter table p1_c1 add constraint inh_check_constraint8 check (f1 < 10) not enforced;\n",
+   "\ncreate table p1_fail(f1 int constraint inh_check_constraint2 check (f1 < 10) not enforced) inherits(p1);\n",
+   "\n-- constraints with different enforceability can be merged by marking them as ENFORCED\ncreate table p1_c3() inherits(p1, p1_c1);\n",
+   "\n-- but not allowed if the child constraint is explicitly asked to be NOT ENFORCED\ncreate table p1_fail(f1 int constraint inh_check_constraint6 check (f1 < 10) not enforced) inherits(p1, p1_c1);\n",
+   "\nselect conrelid::regclass::text as relname, conname, conislocal, coninhcount, conenforced, convalidated\nfrom pg_constraint where conname like 'inh\\_check\\_constraint%'\norder by 1, 2;\n",
+   "\n--\n-- CHECK constraints\n-- ALTER TABLE ALTER CONSTRAINT [NOT] ENFORCED\nalter table p1 drop constraint inh_check_constraint1;\n",
+   "alter table p1_c1 drop constraint inh_check_constraint1;\n",
+   "\nalter table only p1 alter constraint inh_check_constraint3 enforced; --error\n",
+   "alter table only p1 alter constraint inh_check_constraint3 not enforced; --error\n",
+   "\ninsert into p1_c1 values(-2);\n",
+   "insert into p1_c3 values(-3);\n",
+   "\nalter table p1 alter constraint inh_check_constraint3 enforced; --error\n",
+   "delete from only p1_c1 where f1 = -2;\n",
+   "alter table p1_c1 alter constraint inh_check_constraint3 enforced; --error\n",
+   "\ndelete from only p1_c3 where f1 = -3;\n",
+   "alter table p1 alter constraint inh_check_constraint3 enforced; --ok\n",
+   "alter table p1 alter constraint inh_check_constraint3 not enforced; --ok\n",
+   "select  conname, conenforced, convalidated, conrelid::regclass\nfrom    pg_constraint\nwhere   conname = 'inh_check_constraint3' and contype = 'c'\norder by conrelid::regclass::text collate \"C\";\n",
+   "drop table p1 cascade;\n",
+   "\n-- ALTER CONSTRAINT ... ENFORCED on a parent cannot mark the parent validated\n-- while a child's constraint is enforced but NOT VALID\ncreate table p1(f1 int constraint inh_check_constraint check (f1 > 0) not enforced);\n",
+   "create table p1_c1(f1 int);\n",
+   "alter table p1_c1 add constraint inh_check_constraint check (f1 > 0) not valid;\n",
+   "alter table p1_c1 inherit p1;\n",
+   "alter table p1 alter constraint inh_check_constraint enforced; --error\n",
+   "alter table p1_c1 validate constraint inh_check_constraint;\n",
+   "alter table p1 alter constraint inh_check_constraint enforced; --ok\n",
+   "select conrelid::regclass, conenforced, convalidated\nfrom pg_constraint where conname = 'inh_check_constraint'\norder by conrelid::regclass::text collate \"C\";\n",
+   "drop table p1 cascade;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "error_absent",
+  "step": 367,
+  "sqlstate": "42P17"
+ },
+ "claimed": {
+  "fixed_by": "0b12a5a7435a3b50cccea85347d9e3cf8128d88a",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Test inheritance features\n--\nCREATE TABLE a (aa TEXT);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "CREATE TABLE b (bb TEXT) INHERITS (a);\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE TABLE c (cc TEXT) INHERITS (a);\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "CREATE TABLE d (dd TEXT) INHERITS (b,c,a);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nINSERT INTO a(aa) VALUES('aaa');\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "INSERT INTO a(aa) VALUES('aaaa');\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "INSERT INTO a(aa) VALUES('aaaaa');\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO a(aa) VALUES('aaaaaa');\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "INSERT INTO a(aa) VALUES('aaaaaaa');\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "INSERT INTO a(aa) VALUES('aaaaaaaa');\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nINSERT INTO b(aa) VALUES('bbb');\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "INSERT INTO b(aa) VALUES('bbbb');\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "INSERT INTO b(aa) VALUES('bbbbb');\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "INSERT INTO b(aa) VALUES('bbbbbb');\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "INSERT INTO b(aa) VALUES('bbbbbbb');\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "INSERT INTO b(aa) VALUES('bbbbbbbb');\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nINSERT INTO c(aa) VALUES('ccc');\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "INSERT INTO c(aa) VALUES('cccc');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "INSERT INTO c(aa) VALUES('ccccc');\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "INSERT INTO c(aa) VALUES('cccccc');\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "INSERT INTO c(aa) VALUES('ccccccc');\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "INSERT INTO c(aa) VALUES('cccccccc');\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nINSERT INTO d(aa) VALUES('ddd');\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "INSERT INTO d(aa) VALUES('dddd');\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "INSERT INTO d(aa) VALUES('ddddd');\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "INSERT INTO d(aa) VALUES('dddddd');\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "INSERT INTO d(aa) VALUES('ddddddd');\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "INSERT INTO d(aa) VALUES('dddddddd');\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nUPDATE a SET aa='zzzz' WHERE aa='aaaa';\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "UPDATE ONLY a SET aa='zzzzz' WHERE aa='aaaaa';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "UPDATE b SET aa='zzz' WHERE aa='aaa';\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "UPDATE ONLY b SET aa='zzz' WHERE aa='aaa';\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "UPDATE a SET aa='zzzzzz' WHERE aa LIKE 'aaa%';\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nUPDATE b SET aa='new';\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nUPDATE a SET aa='new';\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\nDELETE FROM ONLY c WHERE aa='new';\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nDELETE FROM a;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nSELECT relname, a.* FROM a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "SELECT relname, b.* FROM b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT relname, c.* FROM c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT relname, d.* FROM d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "SELECT relname, a.* FROM ONLY a, pg_class where a.tableoid = pg_class.oid;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "SELECT relname, b.* FROM ONLY b, pg_class where b.tableoid = pg_class.oid;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SELECT relname, c.* FROM ONLY c, pg_class where c.tableoid = pg_class.oid;\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "SELECT relname, d.* FROM ONLY d, pg_class where d.tableoid = pg_class.oid;\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n-- Confirm PRIMARY KEY adds NOT NULL constraint to child table\nCREATE TEMP TABLE z (b TEXT, PRIMARY KEY(aa, b)) inherits (a);\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "INSERT INTO z VALUES (NULL, 'text'); -- should fail\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "-- ... but not UNIQUE.\nCREATE TEMP TABLE z2 (b TEXT, UNIQUE(aa, b)) inherits (a);\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "INSERT INTO z2 VALUES (NULL, 'text'); -- should work\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\n-- Check inherited UPDATE with first child excluded\ncreate table some_tab (f1 int, f2 int, f3 int, check (f1 < 10) no inherit);\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "create table some_tab_child () inherits(some_tab);\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "insert into some_tab_child select i, i+1, 0 from generate_series(1,1000) i;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "create index on some_tab_child(f1, f2);\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "-- while at it, also check that statement-level triggers fire\ncreate function some_tab_stmt_trig_func() returns trigger as\n$$begin raise notice 'updating some_tab'; return NULL; end;$$\nlanguage plpgsql;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "create trigger some_tab_stmt_trig\n  before update on some_tab execute function some_tab_stmt_trig_func();\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\nexplain (costs off)\nupdate some_tab set f3 = 11 where f1 = 12 and f2 = 13;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "update some_tab set f3 = 11 where f1 = 12 and f2 = 13;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\ndrop table some_tab cascade;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "drop function some_tab_stmt_trig_func();\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\n-- Check inherited UPDATE with all children excluded\ncreate table some_tab (a int, b int);\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "create table some_tab_child () inherits (some_tab);\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "insert into some_tab_child values(1,2);\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\nexplain (verbose, costs off)\nupdate some_tab set a = a + 1 where false;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "update some_tab set a = a + 1 where false;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "explain (verbose, costs off)\nupdate some_tab set a = a + 1 where false returning b, a;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "update some_tab set a = a + 1 where false returning b, a;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "table some_tab;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\ndrop table some_tab cascade;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\n-- Check UPDATE with inherited target and an inherited source table\ncreate temp table foo(f1 int, f2 int);\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "create temp table foo2(f3 int) inherits (foo);\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "create temp table bar(f1 int, f2 int);\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "create temp table bar2(f3 int) inherits (bar);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\ninsert into foo values(1,1);\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "insert into foo values(3,3);\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "insert into foo2 values(2,2,2);\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "insert into foo2 values(3,3,3);\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "insert into bar values(1,1);\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "insert into bar values(2,2);\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "insert into bar values(3,3);\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "insert into bar values(4,4);\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "insert into bar2 values(1,1,1);\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "insert into bar2 values(2,2,2);\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "insert into bar2 values(3,3,3);\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "insert into bar2 values(4,4,4);\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\nupdate bar set f2 = f2 + 100 where f1 in (select f1 from foo);\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "\nselect tableoid::regclass::text as relname, bar.* from bar order by 1,2;\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\n-- Check UPDATE with inherited target and an appendrel subquery\nupdate bar set f2 = f2 + 100\nfrom\n  ( select f1 from foo union all select f1+3 from foo ) ss\nwhere bar.f1 = ss.f1;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\nselect tableoid::regclass::text as relname, bar.* from bar order by 1,2;\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\n-- Check UPDATE with *partitioned* inherited target and an appendrel subquery\ncreate table some_tab (a int);\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "insert into some_tab values (0);\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "create table some_tab_child () inherits (some_tab);\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "insert into some_tab_child values (1);\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "create table parted_tab (a int, b char) partition by list (a);\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "create table parted_tab_part1 partition of parted_tab for values in (1);\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "create table parted_tab_part2 partition of parted_tab for values in (2);\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "create table parted_tab_part3 partition of parted_tab for values in (3);\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "insert into parted_tab values (1, 'a'), (2, 'a'), (3, 'a');\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "\nupdate parted_tab set b = 'b'\nfrom\n  (select a from some_tab union all select a+1 from some_tab) ss (a)\nwhere parted_tab.a = ss.a;\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "select tableoid::regclass::text as relname, parted_tab.* from parted_tab order by 1,2;\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "\ntruncate parted_tab;\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "insert into parted_tab values (1, 'a'), (2, 'a'), (3, 'a');\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "update parted_tab set b = 'b'\nfrom\n  (select 0 from parted_tab union all select 1 from parted_tab) ss (a)\nwhere parted_tab.a = ss.a;\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "select tableoid::regclass::text as relname, parted_tab.* from parted_tab order by 1,2;\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "\n-- modifies partition key, but no rows will actually be updated\nexplain update parted_tab set a = 2 where false;\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\ndrop table parted_tab;\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "\n-- Check UPDATE with multi-level partitioned inherited target\ncreate table mlparted_tab (a int, b char, c text) partition by list (a);\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "create table mlparted_tab_part1 partition of mlparted_tab for values in (1);\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "create table mlparted_tab_part2 partition of mlparted_tab for values in (2) partition by list (b);\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "create table mlparted_tab_part3 partition of mlparted_tab for values in (3);\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "create table mlparted_tab_part2a partition of mlparted_tab_part2 for values in ('a');\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "create table mlparted_tab_part2b partition of mlparted_tab_part2 for values in ('b');\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "insert into mlparted_tab values (1, 'a'), (2, 'a'), (2, 'b'), (3, 'a');\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\nupdate mlparted_tab mlp set c = 'xxx'\nfrom\n  (select a from some_tab union all select a+1 from some_tab) ss (a)\nwhere (mlp.a = ss.a and mlp.b = 'b') or mlp.a = 3;\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "select tableoid::regclass::text as relname, mlparted_tab.* from mlparted_tab order by 1,2;\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\ndrop table mlparted_tab;\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "drop table some_tab cascade;\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "\n/* Test multiple inheritance of column defaults */\n\nCREATE TABLE firstparent (tomorrow date default now()::date + 1);\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "CREATE TABLE secondparent (tomorrow date default  now() :: date  +  1);\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "CREATE TABLE jointchild () INHERITS (firstparent, secondparent);  -- ok\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "CREATE TABLE thirdparent (tomorrow date default now()::date - 1);\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "CREATE TABLE otherchild () INHERITS (firstparent, thirdparent);  -- not ok\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "CREATE TABLE otherchild (tomorrow date default now())\n  INHERITS (firstparent, thirdparent);  -- ok, child resolves ambiguous default\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "\nDROP TABLE firstparent, secondparent, jointchild, thirdparent, otherchild;\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "\n-- Test changing the type of inherited columns\ninsert into d values('test','one','two','three');\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "alter table a alter column aa type integer using bit_length(aa);\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "select * from d;\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "\n-- The above verified that we can change the type of a multiply-inherited\n-- column; but we should reject that if any definition was inherited from\n-- an unrelated parent.\ncreate temp table parent1(f1 int, f2 int);\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "create temp table parent2(f1 int, f3 bigint);\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "create temp table childtab(f4 int) inherits(parent1, parent2);\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "alter table parent1 alter column f1 type bigint;  -- fail, conflict w/parent2\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "alter table parent1 alter column f2 type bigint;  -- ok\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "\n-- Test non-inheritable parent constraints\ncreate table p1(ff1 int);\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "alter table p1 add constraint p1chk check (ff1 > 0) no inherit;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "alter table p1 add constraint p2chk check (ff1 > 10);\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "-- connoinherit should be true for NO INHERIT constraint\nselect pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pgc.connoinherit from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname = 'p1' order by 1,2;\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "\n-- Test that child does not inherit NO INHERIT constraints\ncreate table c1 () inherits (p1);\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "\\d p1\n",
+   "offset": 251
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "\\d c1\n",
+   "offset": 252
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "\n-- Test that child does not override inheritable constraints of the parent\ncreate table c2 (constraint p2chk check (ff1 > 10) no inherit) inherits (p1);\t--fails\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "\ndrop table p1 cascade;\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "\n-- Tests for casting between the rowtypes of parent and child\n-- tables. See the pgsql-hackers thread beginning Dec. 4/04\ncreate table base (i integer);\n",
+   "offset": 258
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "create table derived () inherits (base);\n",
+   "offset": 262
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "create table more_derived (like derived, b int) inherits (derived);\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "insert into derived (i) values (0);\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "select derived::base from derived;\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "select NULL::derived::base;\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "-- remove redundant conversions.\nexplain (verbose on, costs off) select row(i, b)::more_derived::derived::base from more_derived;\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "explain (verbose on, costs off) select (1, 2)::more_derived::derived::base;\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "drop table more_derived;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "drop table derived;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "drop table base;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "\ncreate table p1(ff1 int);\n",
+   "offset": 273
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "create table p2(f1 text);\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "create function p2text(p2) returns text as 'select $1.f1' language sql;\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "create table c1(f3 int) inherits(p1,p2);\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "insert into c1 values(123456789, 'hi', 42);\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "select p2text(c1.*) from c1;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "drop function p2text(p2);\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "drop table c1;\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "drop table p2;\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "drop table p1;\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "\nCREATE TABLE ac (aa TEXT);\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "alter table ac add constraint ac_check check (aa is not null);\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "CREATE TABLE bc (bb TEXT) INHERITS (ac);\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "\ninsert into ac (aa) values (NULL);\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "insert into bc (aa) values (NULL);\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "\nalter table bc drop constraint ac_check;  -- fail, disallowed\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "alter table ac drop constraint ac_check;\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "\n-- try the unnamed-constraint case\nalter table ac add check (aa is not null);\n",
+   "offset": 296
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "\ninsert into ac (aa) values (NULL);\n",
+   "offset": 300
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "insert into bc (aa) values (NULL);\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "\nalter table bc drop constraint ac_aa_check;  -- fail, disallowed\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "alter table ac drop constraint ac_aa_check;\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "offset": 306
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "\nalter table ac add constraint ac_check check (aa is not null);\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "alter table bc no inherit ac;\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "offset": 310
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "alter table bc drop constraint ac_check;\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "alter table ac drop constraint ac_check;\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "\ndrop table bc;\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "drop table ac;\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "\ncreate table ac (a int constraint check_a check (a <> 0));\n",
+   "offset": 318
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "create table bc (a int constraint check_a check (a <> 0), b int constraint check_b check (b <> 0)) inherits (ac);\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc') order by 1,2;\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "\ndrop table bc;\n",
+   "offset": 322
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "drop table ac;\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "\ncreate table ac (a int constraint check_a check (a <> 0));\n",
+   "offset": 325
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "create table bc (b int constraint check_b check (b <> 0));\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "create table cc (c int constraint check_c check (c <> 0)) inherits (ac, bc);\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc', 'cc') order by 1,2;\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "\nalter table cc no inherit bc;\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "select pc.relname, pgc.conname, pgc.contype, pgc.conislocal, pgc.coninhcount, pg_get_expr(pgc.conbin, pc.oid) as consrc from pg_class as pc inner join pg_constraint as pgc on (pgc.conrelid = pc.oid) where pc.relname in ('ac', 'bc', 'cc') order by 1,2;\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "\ndrop table cc;\n",
+   "offset": 333
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "drop table bc;\n",
+   "offset": 335
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "drop table ac;\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "\ncreate table p1(f1 int);\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "create table p2(f2 int);\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "create table c1(f3 int) inherits(p1,p2);\n",
+   "offset": 340
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "insert into c1 values(1,-1,2);\n",
+   "offset": 341
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "alter table p2 add constraint cc check (f2>0);  -- fail\n",
+   "offset": 342
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "alter table p2 add check (f2>0);  -- check it without a name, too\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "delete from c1;\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "insert into c1 values(1,1,2);\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "alter table p2 add check (f2>0);\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "insert into c1 values(1,-1,2);  -- fail\n",
+   "offset": 347
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "create table c2(f3 int) inherits(p1,p2);\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "\\d c2\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "create table c3 (f4 int) inherits(c1,c2);\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "\\d c3\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "drop table p1 cascade;\n",
+   "offset": 352
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "drop table p2 cascade;\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "\ncreate table pp1 (f1 int);\n",
+   "offset": 354
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "create table cc1 (f2 text, f3 int) inherits (pp1);\n",
+   "offset": 356
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "alter table pp1 add column a1 int check (a1 > 0);\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "\\d cc1\n",
+   "offset": 358
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "create table cc2(f4 float) inherits(pp1,cc1);\n",
+   "offset": 359
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "\\d cc2\n",
+   "offset": 360
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "alter table pp1 add column a2 int check (a2 > 0);\n",
+   "offset": 361
+  },
+  {
+   "part": "steps",
+   "index": 255,
+   "span": "\\d cc2\n",
+   "offset": 362
+  },
+  {
+   "part": "steps",
+   "index": 256,
+   "span": "drop table pp1 cascade;\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 257,
+   "span": "\n-- Test for renaming in simple multiple inheritance\nCREATE TABLE inht1 (a int, b int);\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 258,
+   "span": "CREATE TABLE inhs1 (b int, c int);\n",
+   "offset": 367
+  },
+  {
+   "part": "steps",
+   "index": 259,
+   "span": "CREATE TABLE inhts (d int) INHERITS (inht1, inhs1);\n",
+   "offset": 368
+  },
+  {
+   "part": "steps",
+   "index": 260,
+   "span": "\nALTER TABLE inht1 RENAME a TO aa;\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 261,
+   "span": "ALTER TABLE inht1 RENAME b TO bb;                -- to be failed\n",
+   "offset": 371
+  },
+  {
+   "part": "steps",
+   "index": 262,
+   "span": "ALTER TABLE inhts RENAME aa TO aaa;      -- to be failed\n",
+   "offset": 372
+  },
+  {
+   "part": "steps",
+   "index": 263,
+   "span": "ALTER TABLE inhts RENAME d TO dd;\n",
+   "offset": 373
+  },
+  {
+   "part": "steps",
+   "index": 264,
+   "span": "\\d+ inhts\n",
+   "offset": 374
+  },
+  {
+   "part": "steps",
+   "index": 265,
+   "span": "\nDROP TABLE inhts;\n",
+   "offset": 375
+  },
+  {
+   "part": "steps",
+   "index": 266,
+   "span": "\n-- Test for adding a column to a parent table with complex inheritance\nCREATE TABLE inhta ();\n",
+   "offset": 377
+  },
+  {
+   "part": "steps",
+   "index": 267,
+   "span": "CREATE TABLE inhtb () INHERITS (inhta);\n",
+   "offset": 380
+  },
+  {
+   "part": "steps",
+   "index": 268,
+   "span": "CREATE TABLE inhtc () INHERITS (inhtb);\n",
+   "offset": 381
+  },
+  {
+   "part": "steps",
+   "index": 269,
+   "span": "CREATE TABLE inhtd () INHERITS (inhta, inhtb, inhtc);\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 270,
+   "span": "ALTER TABLE inhta ADD COLUMN i int, ADD COLUMN j bigint DEFAULT 1;\n",
+   "offset": 383
+  },
+  {
+   "part": "steps",
+   "index": 271,
+   "span": "\\d+ inhta\n",
+   "offset": 384
+  },
+  {
+   "part": "steps",
+   "index": 272,
+   "span": "\\d+ inhtd\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 273,
+   "span": "DROP TABLE inhta, inhtb, inhtc, inhtd;\n",
+   "offset": 386
+  },
+  {
+   "part": "steps",
+   "index": 274,
+   "span": "\n-- Test for renaming in diamond inheritance\nCREATE TABLE inht2 (x int) INHERITS (inht1);\n",
+   "offset": 387
+  },
+  {
+   "part": "steps",
+   "index": 275,
+   "span": "CREATE TABLE inht3 (y int) INHERITS (inht1);\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 276,
+   "span": "CREATE TABLE inht4 (z int) INHERITS (inht2, inht3);\n",
+   "offset": 391
+  },
+  {
+   "part": "steps",
+   "index": 277,
+   "span": "\nALTER TABLE inht1 RENAME aa TO aaa;\n",
+   "offset": 392
+  },
+  {
+   "part": "steps",
+   "index": 278,
+   "span": "\\d+ inht4\n",
+   "offset": 394
+  },
+  {
+   "part": "steps",
+   "index": 279,
+   "span": "\nCREATE TABLE inhts (d int) INHERITS (inht2, inhs1);\n",
+   "offset": 395
+  },
+  {
+   "part": "steps",
+   "index": 280,
+   "span": "ALTER TABLE inht1 RENAME aaa TO aaaa;\n",
+   "offset": 397
+  },
+  {
+   "part": "steps",
+   "index": 281,
+   "span": "ALTER TABLE inht1 RENAME b TO bb;                -- to be failed\n",
+   "offset": 398
+  },
+  {
+   "part": "steps",
+   "index": 282,
+   "span": "\\d+ inhts\n",
+   "offset": 399
+  },
+  {
+   "part": "steps",
+   "index": 283,
+   "span": "\nWITH RECURSIVE r AS (\n  SELECT 'inht1'::regclass AS inhrelid\nUNION ALL\n  SELECT c.inhrelid FROM pg_inherits c, r WHERE r.inhrelid = c.inhparent\n)\nSELECT a.attrelid::regclass, a.attname, a.attinhcount, e.expected\n  FROM (SELECT inhrelid, count(*) AS expected FROM pg_inherits\n        WHERE inhparent IN (SELECT inhrelid FROM r) GROUP BY inhrelid) e\n  JOIN pg_attribute a ON e.inhrelid = a.attrelid WHERE NOT attislocal\n  ORDER BY a.attrelid::regclass::name, a.attnum;\n",
+   "offset": 400
+  },
+  {
+   "part": "steps",
+   "index": 284,
+   "span": "\nDROP TABLE inht1, inhs1 CASCADE;\n",
+   "offset": 411
+  },
+  {
+   "part": "steps",
+   "index": 285,
+   "span": "\n\n-- Test non-inheritable indices [UNIQUE, EXCLUDE] constraints\nCREATE TABLE test_constraints (id int, val1 varchar, val2 int, UNIQUE(val1, val2));\n",
+   "offset": 413
+  },
+  {
+   "part": "steps",
+   "index": 286,
+   "span": "CREATE TABLE test_constraints_inh () INHERITS (test_constraints);\n",
+   "offset": 417
+  },
+  {
+   "part": "steps",
+   "index": 287,
+   "span": "\\d+ test_constraints\n",
+   "offset": 418
+  },
+  {
+   "part": "steps",
+   "index": 288,
+   "span": "ALTER TABLE ONLY test_constraints DROP CONSTRAINT test_constraints_val1_val2_key;\n",
+   "offset": 419
+  },
+  {
+   "part": "steps",
+   "index": 289,
+   "span": "\\d+ test_constraints\n",
+   "offset": 420
+  },
+  {
+   "part": "steps",
+   "index": 290,
+   "span": "\\d+ test_constraints_inh\n",
+   "offset": 421
+  },
+  {
+   "part": "steps",
+   "index": 291,
+   "span": "DROP TABLE test_constraints_inh;\n",
+   "offset": 422
+  },
+  {
+   "part": "steps",
+   "index": 292,
+   "span": "DROP TABLE test_constraints;\n",
+   "offset": 423
+  },
+  {
+   "part": "steps",
+   "index": 293,
+   "span": "\nCREATE TABLE test_ex_constraints (\n    c circle,\n    EXCLUDE USING gist (c WITH &&)\n);\n",
+   "offset": 424
+  },
+  {
+   "part": "steps",
+   "index": 294,
+   "span": "CREATE TABLE test_ex_constraints_inh () INHERITS (test_ex_constraints);\n",
+   "offset": 429
+  },
+  {
+   "part": "steps",
+   "index": 295,
+   "span": "\\d+ test_ex_constraints\n",
+   "offset": 430
+  },
+  {
+   "part": "steps",
+   "index": 296,
+   "span": "ALTER TABLE test_ex_constraints DROP CONSTRAINT test_ex_constraints_c_excl;\n",
+   "offset": 431
+  },
+  {
+   "part": "steps",
+   "index": 297,
+   "span": "\\d+ test_ex_constraints\n",
+   "offset": 432
+  },
+  {
+   "part": "steps",
+   "index": 298,
+   "span": "\\d+ test_ex_constraints_inh\n",
+   "offset": 433
+  },
+  {
+   "part": "steps",
+   "index": 299,
+   "span": "DROP TABLE test_ex_constraints_inh;\n",
+   "offset": 434
+  },
+  {
+   "part": "steps",
+   "index": 300,
+   "span": "DROP TABLE test_ex_constraints;\n",
+   "offset": 435
+  },
+  {
+   "part": "steps",
+   "index": 301,
+   "span": "\n-- Test non-inheritable foreign key constraints\nCREATE TABLE test_primary_constraints(id int PRIMARY KEY);\n",
+   "offset": 436
+  },
+  {
+   "part": "steps",
+   "index": 302,
+   "span": "CREATE TABLE test_foreign_constraints(id1 int REFERENCES test_primary_constraints(id));\n",
+   "offset": 439
+  },
+  {
+   "part": "steps",
+   "index": 303,
+   "span": "CREATE TABLE test_foreign_constraints_inh () INHERITS (test_foreign_constraints);\n",
+   "offset": 440
+  },
+  {
+   "part": "steps",
+   "index": 304,
+   "span": "\\d+ test_primary_constraints\n",
+   "offset": 441
+  },
+  {
+   "part": "steps",
+   "index": 305,
+   "span": "\\d+ test_foreign_constraints\n",
+   "offset": 442
+  },
+  {
+   "part": "steps",
+   "index": 306,
+   "span": "ALTER TABLE test_foreign_constraints DROP CONSTRAINT test_foreign_constraints_id1_fkey;\n",
+   "offset": 443
+  },
+  {
+   "part": "steps",
+   "index": 307,
+   "span": "\\d+ test_foreign_constraints\n",
+   "offset": 444
+  },
+  {
+   "part": "steps",
+   "index": 308,
+   "span": "\\d+ test_foreign_constraints_inh\n",
+   "offset": 445
+  },
+  {
+   "part": "steps",
+   "index": 309,
+   "span": "DROP TABLE test_foreign_constraints_inh;\n",
+   "offset": 446
+  },
+  {
+   "part": "steps",
+   "index": 310,
+   "span": "DROP TABLE test_foreign_constraints;\n",
+   "offset": 447
+  },
+  {
+   "part": "steps",
+   "index": 311,
+   "span": "DROP TABLE test_primary_constraints;\n",
+   "offset": 448
+  },
+  {
+   "part": "steps",
+   "index": 312,
+   "span": "\n-- Test foreign key behavior\ncreate table inh_fk_1 (a int primary key);\n",
+   "offset": 449
+  },
+  {
+   "part": "steps",
+   "index": 313,
+   "span": "insert into inh_fk_1 values (1), (2), (3);\n",
+   "offset": 452
+  },
+  {
+   "part": "steps",
+   "index": 314,
+   "span": "create table inh_fk_2 (x int primary key, y int references inh_fk_1 on delete cascade);\n",
+   "offset": 453
+  },
+  {
+   "part": "steps",
+   "index": 315,
+   "span": "insert into inh_fk_2 values (11, 1), (22, 2), (33, 3);\n",
+   "offset": 454
+  },
+  {
+   "part": "steps",
+   "index": 316,
+   "span": "create table inh_fk_2_child () inherits (inh_fk_2);\n",
+   "offset": 455
+  },
+  {
+   "part": "steps",
+   "index": 317,
+   "span": "insert into inh_fk_2_child values (111, 1), (222, 2);\n",
+   "offset": 456
+  },
+  {
+   "part": "steps",
+   "index": 318,
+   "span": "delete from inh_fk_1 where a = 1;\n",
+   "offset": 457
+  },
+  {
+   "part": "steps",
+   "index": 319,
+   "span": "select * from inh_fk_1 order by 1;\n",
+   "offset": 458
+  },
+  {
+   "part": "steps",
+   "index": 320,
+   "span": "select * from inh_fk_2 order by 1, 2;\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 321,
+   "span": "drop table inh_fk_1, inh_fk_2, inh_fk_2_child;\n",
+   "offset": 460
+  },
+  {
+   "part": "steps",
+   "index": 322,
+   "span": "\n-- Test that parent and child CHECK constraints can be created in either order\ncreate table p1(f1 int);\n",
+   "offset": 461
+  },
+  {
+   "part": "steps",
+   "index": 323,
+   "span": "create table p1_c1() inherits(p1);\n",
+   "offset": 464
+  },
+  {
+   "part": "steps",
+   "index": 324,
+   "span": "\nalter table p1 add constraint inh_check_constraint1 check (f1 > 0);\n",
+   "offset": 465
+  },
+  {
+   "part": "steps",
+   "index": 325,
+   "span": "alter table p1_c1 add constraint inh_check_constraint1 check (f1 > 0);\n",
+   "offset": 467
+  },
+  {
+   "part": "steps",
+   "index": 326,
+   "span": "\nalter table p1_c1 add constraint inh_check_constraint2 check (f1 < 10);\n",
+   "offset": 468
+  },
+  {
+   "part": "steps",
+   "index": 327,
+   "span": "alter table p1 add constraint inh_check_constraint2 check (f1 < 10);\n",
+   "offset": 470
+  },
+  {
+   "part": "steps",
+   "index": 328,
+   "span": "\nalter table p1 add constraint inh_check_constraint3 check (f1 > 0) not enforced;\n",
+   "offset": 471
+  },
+  {
+   "part": "steps",
+   "index": 329,
+   "span": "alter table p1_c1 add constraint inh_check_constraint3 check (f1 > 0) not enforced;\n",
+   "offset": 473
+  },
+  {
+   "part": "steps",
+   "index": 330,
+   "span": "\nalter table p1_c1 add constraint inh_check_constraint4 check (f1 < 10) not enforced;\n",
+   "offset": 474
+  },
+  {
+   "part": "steps",
+   "index": 331,
+   "span": "alter table p1 add constraint inh_check_constraint4 check (f1 < 10) not enforced;\n",
+   "offset": 476
+  },
+  {
+   "part": "steps",
+   "index": 332,
+   "span": "\n-- allowed to merge enforced constraint with parent's not enforced constraint\nalter table p1_c1 add constraint inh_check_constraint5 check (f1 < 10) enforced;\n",
+   "offset": 477
+  },
+  {
+   "part": "steps",
+   "index": 333,
+   "span": "alter table p1 add constraint inh_check_constraint5 check (f1 < 10) not enforced;\n",
+   "offset": 480
+  },
+  {
+   "part": "steps",
+   "index": 334,
+   "span": "\nalter table p1 add constraint inh_check_constraint6 check (f1 < 10) not enforced;\n",
+   "offset": 481
+  },
+  {
+   "part": "steps",
+   "index": 335,
+   "span": "alter table p1_c1 add constraint inh_check_constraint6 check (f1 < 10) enforced;\n",
+   "offset": 483
+  },
+  {
+   "part": "steps",
+   "index": 336,
+   "span": "\nalter table p1_c1 add constraint inh_check_constraint9 check (f1 < 10) not valid enforced;\n",
+   "offset": 484
+  },
+  {
+   "part": "steps",
+   "index": 337,
+   "span": "alter table p1 add constraint inh_check_constraint9 check (f1 < 10) not enforced;\n",
+   "offset": 486
+  },
+  {
+   "part": "steps",
+   "index": 338,
+   "span": "\n-- the not-valid state of the child constraint will be ignored here.\nalter table p1 add constraint inh_check_constraint10 check (f1 < 10) not enforced;\n",
+   "offset": 487
+  },
+  {
+   "part": "steps",
+   "index": 339,
+   "span": "alter table p1_c1 add constraint inh_check_constraint10 check (f1 < 10) not valid enforced;\n",
+   "offset": 490
+  },
+  {
+   "part": "steps",
+   "index": 340,
+   "span": "\ncreate table p1_c2(f1 int constraint inh_check_constraint4 check (f1 < 10)) inherits(p1);\n",
+   "offset": 491
+  },
+  {
+   "part": "steps",
+   "index": 341,
+   "span": "\n-- but reverse is not allowed\nalter table p1_c1 add constraint inh_check_constraint7 check (f1 < 10) not enforced;\n",
+   "offset": 493
+  },
+  {
+   "part": "steps",
+   "index": 342,
+   "span": "alter table p1 add constraint inh_check_constraint7 check (f1 < 10) enforced;\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 343,
+   "span": "\nalter table p1 add constraint inh_check_constraint8 check (f1 < 10) enforced;\n",
+   "offset": 497
+  },
+  {
+   "part": "steps",
+   "index": 344,
+   "span": "alter table p1_c1 add constraint inh_check_constraint8 check (f1 < 10) not enforced;\n",
+   "offset": 499
+  },
+  {
+   "part": "steps",
+   "index": 345,
+   "span": "\ncreate table p1_fail(f1 int constraint inh_check_constraint2 check (f1 < 10) not enforced) inherits(p1);\n",
+   "offset": 500
+  },
+  {
+   "part": "steps",
+   "index": 346,
+   "span": "\n-- constraints with different enforceability can be merged by marking them as ENFORCED\ncreate table p1_c3() inherits(p1, p1_c1);\n",
+   "offset": 502
+  },
+  {
+   "part": "steps",
+   "index": 347,
+   "span": "\n-- but not allowed if the child constraint is explicitly asked to be NOT ENFORCED\ncreate table p1_fail(f1 int constraint inh_check_constraint6 check (f1 < 10) not enforced) inherits(p1, p1_c1);\n",
+   "offset": 505
+  },
+  {
+   "part": "steps",
+   "index": 348,
+   "span": "\nselect conrelid::regclass::text as relname, conname, conislocal, coninhcount, conenforced, convalidated\nfrom pg_constraint where conname like 'inh\\_check\\_constraint%'\norder by 1, 2;\n",
+   "offset": 508
+  },
+  {
+   "part": "steps",
+   "index": 349,
+   "span": "\n--\n-- CHECK constraints\n-- ALTER TABLE ALTER CONSTRAINT [NOT] ENFORCED\nalter table p1 drop constraint inh_check_constraint1;\n",
+   "offset": 512
+  },
+  {
+   "part": "steps",
+   "index": 350,
+   "span": "alter table p1_c1 drop constraint inh_check_constraint1;\n",
+   "offset": 517
+  },
+  {
+   "part": "steps",
+   "index": 351,
+   "span": "\nalter table only p1 alter constraint inh_check_constraint3 enforced; --error\n",
+   "offset": 518
+  },
+  {
+   "part": "steps",
+   "index": 352,
+   "span": "alter table only p1 alter constraint inh_check_constraint3 not enforced; --error\n",
+   "offset": 520
+  },
+  {
+   "part": "steps",
+   "index": 353,
+   "span": "\ninsert into p1_c1 values(-2);\n",
+   "offset": 521
+  },
+  {
+   "part": "steps",
+   "index": 354,
+   "span": "insert into p1_c3 values(-3);\n",
+   "offset": 523
+  },
+  {
+   "part": "steps",
+   "index": 355,
+   "span": "\nalter table p1 alter constraint inh_check_constraint3 enforced; --error\n",
+   "offset": 524
+  },
+  {
+   "part": "steps",
+   "index": 356,
+   "span": "delete from only p1_c1 where f1 = -2;\n",
+   "offset": 526
+  },
+  {
+   "part": "steps",
+   "index": 357,
+   "span": "alter table p1_c1 alter constraint inh_check_constraint3 enforced; --error\n",
+   "offset": 527
+  },
+  {
+   "part": "steps",
+   "index": 358,
+   "span": "\ndelete from only p1_c3 where f1 = -3;\n",
+   "offset": 528
+  },
+  {
+   "part": "steps",
+   "index": 359,
+   "span": "alter table p1 alter constraint inh_check_constraint3 enforced; --ok\n",
+   "offset": 530
+  },
+  {
+   "part": "steps",
+   "index": 360,
+   "span": "alter table p1 alter constraint inh_check_constraint3 not enforced; --ok\n",
+   "offset": 531
+  },
+  {
+   "part": "steps",
+   "index": 361,
+   "span": "select  conname, conenforced, convalidated, conrelid::regclass\nfrom    pg_constraint\nwhere   conname = 'inh_check_constraint3' and contype = 'c'\norder by conrelid::regclass::text collate \"C\";\n",
+   "offset": 532
+  },
+  {
+   "part": "steps",
+   "index": 362,
+   "span": "drop table p1 cascade;\n",
+   "offset": 536
+  },
+  {
+   "part": "steps",
+   "index": 363,
+   "span": "\n-- ALTER CONSTRAINT ... ENFORCED on a parent cannot mark the parent validated\n-- while a child's constraint is enforced but NOT VALID\ncreate table p1(f1 int constraint inh_check_constraint check (f1 > 0) not enforced);\n",
+   "offset": 537
+  },
+  {
+   "part": "steps",
+   "index": 364,
+   "span": "create table p1_c1(f1 int);\n",
+   "offset": 541
+  },
+  {
+   "part": "steps",
+   "index": 365,
+   "span": "alter table p1_c1 add constraint inh_check_constraint check (f1 > 0) not valid;\n",
+   "offset": 542
+  },
+  {
+   "part": "steps",
+   "index": 366,
+   "span": "alter table p1_c1 inherit p1;\n",
+   "offset": 543
+  },
+  {
+   "part": "steps",
+   "index": 367,
+   "span": "alter table p1 alter constraint inh_check_constraint enforced; --error\n",
+   "offset": 544
+  },
+  {
+   "part": "steps",
+   "index": 368,
+   "span": "alter table p1_c1 validate constraint inh_check_constraint;\n",
+   "offset": 545
+  },
+  {
+   "part": "steps",
+   "index": 369,
+   "span": "alter table p1 alter constraint inh_check_constraint enforced; --ok\n",
+   "offset": 546
+  },
+  {
+   "part": "steps",
+   "index": 370,
+   "span": "select conrelid::regclass, conenforced, convalidated\nfrom pg_constraint where conname = 'inh_check_constraint'\norder by conrelid::regclass::text collate \"C\";\n",
+   "offset": 547
+  },
+  {
+   "part": "steps",
+   "index": 371,
+   "span": "drop table p1 cascade;\n",
+   "offset": 550
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/inherit.out\", \"first_judged_line\": 537, \"judged_steps\": [363, 364, 365, 366, 367, 368, 369, 370, 371], \"other_test_files\": [\"src/test/regress/sql/constraints.sql\"], \"runner_guard\": \"ok\", \"session_flags\": [\"temp_object\"], \"set\": \"kerror\", \"steps_lines\": [1, 550], \"test_file\": \"src/test/regress/sql/inherit.sql\", \"unechoed_steps\": []}"
+}

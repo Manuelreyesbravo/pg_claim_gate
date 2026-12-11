@@ -1,0 +1,433 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-c1777f2d6d43",
+ "source": {
+  "kind": "git",
+  "commit": "c1777f2d6d43adf9bc65da3e44a3a5ad2cbfa86d",
+  "date": "2025-11-05T18:09:21+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix assertion failure in generate_orderedappend_paths()",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- PARTITION_AGGREGATE\n-- Test partitionwise aggregation on partitioned tables\n--\n-- Note: to ensure plan stability, it's a good idea to make the partitions of\n-- any one partitioned table in this test all have different numbers of rows.\n--\n\n-- Enable partitionwise aggregate, which by default is disabled.\nSET enable_partitionwise_aggregate TO true;\n",
+   "-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join TO true;\n",
+   "-- Disable parallel plans.\nSET max_parallel_workers_per_gather TO 0;\n",
+   "-- Disable incremental sort, which can influence selected plans due to fuzz factor.\nSET enable_incremental_sort TO off;\n",
+   "-- Disable eager aggregation, which can interfere with the generation of partitionwise aggregation.\nSET enable_eager_aggregate TO off;\n",
+   "\n--\n-- Tests for list partitioned tables.\n--\nCREATE TABLE pagg_tab (a int, b int, c text, d int) PARTITION BY LIST(c);\n",
+   "CREATE TABLE pagg_tab_p1 PARTITION OF pagg_tab FOR VALUES IN ('0000', '0001', '0002', '0003', '0004');\n",
+   "CREATE TABLE pagg_tab_p2 PARTITION OF pagg_tab FOR VALUES IN ('0005', '0006', '0007', '0008');\n",
+   "CREATE TABLE pagg_tab_p3 PARTITION OF pagg_tab FOR VALUES IN ('0009', '0010', '0011');\n",
+   "INSERT INTO pagg_tab SELECT i % 20, i % 30, to_char(i % 12, 'FM0000'), i % 30 FROM generate_series(0, 2999) i;\n",
+   "ANALYZE pagg_tab;\n",
+   "\n-- When GROUP BY clause matches; full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "SELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "\n-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "SELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "\n-- Check with multiple columns in GROUP BY\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY a, c;\n",
+   "-- Check with multiple columns in GROUP BY, order in GROUP BY is reversed\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY c, a;\n",
+   "-- Check with multiple columns in GROUP BY, order in target-list is reversed\nEXPLAIN (COSTS OFF)\nSELECT c, a, count(*) FROM pagg_tab GROUP BY a, c;\n",
+   "\n-- Test when input relation for grouping is dummy\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n",
+   "SELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n",
+   "EXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n",
+   "SELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n",
+   "\n-- Test GroupAggregate paths by disabling hash aggregates.\nSET enable_hashagg TO false;\n",
+   "\n-- When GROUP BY clause matches full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "SELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "\n-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "SELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "\n-- Test partitionwise grouping without any aggregates\nEXPLAIN (COSTS OFF)\nSELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n",
+   "SELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n",
+   "EXPLAIN (COSTS OFF)\nSELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n",
+   "SELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n",
+   "\n-- Test partitionwise aggregation with ordered append path built from fractional paths\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n",
+   "SELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "partition_aggregate"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- PARTITION_AGGREGATE\n-- Test partitionwise aggregation on partitioned tables\n--\n-- Note: to ensure plan stability, it's a good idea to make the partitions of\n-- any one partitioned table in this test all have different numbers of rows.\n--\n-- Enable partitionwise aggregate, which by default is disabled.\nSET enable_partitionwise_aggregate TO true;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join TO true;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- Disable parallel plans.\nSET max_parallel_workers_per_gather TO 0;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- Disable incremental sort, which can influence selected plans due to fuzz factor.\nSET enable_incremental_sort TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- Disable eager aggregation, which can interfere with the generation of partitionwise aggregation.\nSET enable_eager_aggregate TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "--\n-- Tests for list partitioned tables.\n--\nCREATE TABLE pagg_tab (a int, b int, c text, d int) PARTITION BY LIST(c);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE TABLE pagg_tab_p1 PARTITION OF pagg_tab FOR VALUES IN ('0000', '0001', '0002', '0003', '0004');\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE TABLE pagg_tab_p2 PARTITION OF pagg_tab FOR VALUES IN ('0005', '0006', '0007', '0008');\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE TABLE pagg_tab_p3 PARTITION OF pagg_tab FOR VALUES IN ('0009', '0010', '0011');\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "INSERT INTO pagg_tab SELECT i % 20, i % 30, to_char(i % 12, 'FM0000'), i % 30 FROM generate_series(0, 2999) i;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "ANALYZE pagg_tab;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- When GROUP BY clause matches; full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n                          QUERY PLAN                          \n--------------------------------------------------------------\n Sort\n   Sort Key: pagg_tab.c, (sum(pagg_tab.a)), (avg(pagg_tab.b))\n   ->  Append\n         ->  HashAggregate\n               Group Key: pagg_tab.c\n               Filter: (avg(pagg_tab.d) < '15'::numeric)\n               ->  Seq Scan on pagg_tab_p1 pagg_tab\n         ->  HashAggregate\n               Group Key: pagg_tab_1.c\n               Filter: (avg(pagg_tab_1.d) < '15'::numeric)\n               ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n         ->  HashAggregate\n               Group Key: pagg_tab_2.c\n               Filter: (avg(pagg_tab_2.d) < '15'::numeric)\n               ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n  c   | sum  |         avg         | count | min | max \n------+------+---------------------+-------+-----+-----\n 0000 | 2000 | 12.0000000000000000 |   250 |   0 |  24\n 0001 | 2250 | 13.0000000000000000 |   250 |   1 |  25\n 0002 | 2500 | 14.0000000000000000 |   250 |   2 |  26\n 0006 | 2500 | 12.0000000000000000 |   250 |   2 |  24\n 0007 | 2750 | 13.0000000000000000 |   250 |   3 |  25\n 0008 | 2000 | 14.0000000000000000 |   250 |   0 |  26\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n                          QUERY PLAN                          \n--------------------------------------------------------------\n Sort\n   Sort Key: pagg_tab.a, (sum(pagg_tab.b)), (avg(pagg_tab.b))\n   ->  Finalize HashAggregate\n         Group Key: pagg_tab.a\n         Filter: (avg(pagg_tab.d) < '15'::numeric)\n         ->  Append\n               ->  Partial HashAggregate\n                     Group Key: pagg_tab.a\n                     ->  Seq Scan on pagg_tab_p1 pagg_tab\n               ->  Partial HashAggregate\n                     Group Key: pagg_tab_1.a\n                     ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n               ->  Partial HashAggregate\n                     Group Key: pagg_tab_2.a\n                     ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n a  | sum  |         avg         | count | min | max \n----+------+---------------------+-------+-----+-----\n  0 | 1500 | 10.0000000000000000 |   150 |   0 |  20\n  1 | 1650 | 11.0000000000000000 |   150 |   1 |  21\n  2 | 1800 | 12.0000000000000000 |   150 |   2 |  22\n  3 | 1950 | 13.0000000000000000 |   150 |   3 |  23\n  4 | 2100 | 14.0000000000000000 |   150 |   4 |  24\n 10 | 1500 | 10.0000000000000000 |   150 |  10 |  20\n 11 | 1650 | 11.0000000000000000 |   150 |  11 |  21\n 12 | 1800 | 12.0000000000000000 |   150 |  12 |  22\n 13 | 1950 | 13.0000000000000000 |   150 |  13 |  23\n 14 | 2100 | 14.0000000000000000 |   150 |  14 |  24\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- Check with multiple columns in GROUP BY\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY a, c;\n                   QUERY PLAN                   \n------------------------------------------------\n Append\n   ->  HashAggregate\n         Group Key: pagg_tab.a, pagg_tab.c\n         ->  Seq Scan on pagg_tab_p1 pagg_tab\n   ->  HashAggregate\n         Group Key: pagg_tab_1.a, pagg_tab_1.c\n         ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n   ->  HashAggregate\n         Group Key: pagg_tab_2.a, pagg_tab_2.c\n         ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- Check with multiple columns in GROUP BY, order in GROUP BY is reversed\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY c, a;\n                   QUERY PLAN                   \n------------------------------------------------\n Append\n   ->  HashAggregate\n         Group Key: pagg_tab.c, pagg_tab.a\n         ->  Seq Scan on pagg_tab_p1 pagg_tab\n   ->  HashAggregate\n         Group Key: pagg_tab_1.c, pagg_tab_1.a\n         ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n   ->  HashAggregate\n         Group Key: pagg_tab_2.c, pagg_tab_2.a\n         ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- Check with multiple columns in GROUP BY, order in target-list is reversed\nEXPLAIN (COSTS OFF)\nSELECT c, a, count(*) FROM pagg_tab GROUP BY a, c;\n                   QUERY PLAN                   \n------------------------------------------------\n Append\n   ->  HashAggregate\n         Group Key: pagg_tab.a, pagg_tab.c\n         ->  Seq Scan on pagg_tab_p1 pagg_tab\n   ->  HashAggregate\n         Group Key: pagg_tab_1.a, pagg_tab_1.c\n         ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n   ->  HashAggregate\n         Group Key: pagg_tab_2.a, pagg_tab_2.c\n         ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- Test when input relation for grouping is dummy\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n             QUERY PLAN             \n------------------------------------\n HashAggregate\n   Group Key: c\n   ->  Result\n         Replaces: Scan on pagg_tab\n         One-Time Filter: false\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n c | sum \n---+-----\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n             QUERY PLAN             \n------------------------------------\n GroupAggregate\n   ->  Result\n         Replaces: Scan on pagg_tab\n         One-Time Filter: false\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n c | sum \n---+-----\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- Test GroupAggregate paths by disabling hash aggregates.\nSET enable_hashagg TO false;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- When GROUP BY clause matches full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n                          QUERY PLAN                          \n--------------------------------------------------------------\n Sort\n   Sort Key: pagg_tab.c, (sum(pagg_tab.a)), (avg(pagg_tab.b))\n   ->  Append\n         ->  GroupAggregate\n               Group Key: pagg_tab.c\n               Filter: (avg(pagg_tab.d) < '15'::numeric)\n               ->  Sort\n                     Sort Key: pagg_tab.c\n                     ->  Seq Scan on pagg_tab_p1 pagg_tab\n         ->  GroupAggregate\n               Group Key: pagg_tab_1.c\n               Filter: (avg(pagg_tab_1.d) < '15'::numeric)\n               ->  Sort\n                     Sort Key: pagg_tab_1.c\n                     ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n         ->  GroupAggregate\n               Group Key: pagg_tab_2.c\n               Filter: (avg(pagg_tab_2.d) < '15'::numeric)\n               ->  Sort\n                     Sort Key: pagg_tab_2.c\n                     ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n(21 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n  c   | sum  |         avg         | count \n------+------+---------------------+-------\n 0000 | 2000 | 12.0000000000000000 |   250\n 0001 | 2250 | 13.0000000000000000 |   250\n 0002 | 2500 | 14.0000000000000000 |   250\n 0006 | 2500 | 12.0000000000000000 |   250\n 0007 | 2750 | 13.0000000000000000 |   250\n 0008 | 2000 | 14.0000000000000000 |   250\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n                            QUERY PLAN                            \n------------------------------------------------------------------\n Sort\n   Sort Key: pagg_tab.a, (sum(pagg_tab.b)), (avg(pagg_tab.b))\n   ->  Finalize GroupAggregate\n         Group Key: pagg_tab.a\n         Filter: (avg(pagg_tab.d) < '15'::numeric)\n         ->  Merge Append\n               Sort Key: pagg_tab.a\n               ->  Partial GroupAggregate\n                     Group Key: pagg_tab.a\n                     ->  Sort\n                           Sort Key: pagg_tab.a\n                           ->  Seq Scan on pagg_tab_p1 pagg_tab\n               ->  Partial GroupAggregate\n                     Group Key: pagg_tab_1.a\n                     ->  Sort\n                           Sort Key: pagg_tab_1.a\n                           ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n               ->  Partial GroupAggregate\n                     Group Key: pagg_tab_2.a\n                     ->  Sort\n                           Sort Key: pagg_tab_2.a\n                           ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n(22 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n a  | sum  |         avg         | count \n----+------+---------------------+-------\n  0 | 1500 | 10.0000000000000000 |   150\n  1 | 1650 | 11.0000000000000000 |   150\n  2 | 1800 | 12.0000000000000000 |   150\n  3 | 1950 | 13.0000000000000000 |   150\n  4 | 2100 | 14.0000000000000000 |   150\n 10 | 1500 | 10.0000000000000000 |   150\n 11 | 1650 | 11.0000000000000000 |   150\n 12 | 1800 | 12.0000000000000000 |   150\n 13 | 1950 | 13.0000000000000000 |   150\n 14 | 2100 | 14.0000000000000000 |   150\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- Test partitionwise grouping without any aggregates\nEXPLAIN (COSTS OFF)\nSELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n                      QUERY PLAN                      \n------------------------------------------------------\n Merge Append\n   Sort Key: pagg_tab.c\n   ->  Group\n         Group Key: pagg_tab.c\n         ->  Sort\n               Sort Key: pagg_tab.c\n               ->  Seq Scan on pagg_tab_p1 pagg_tab\n   ->  Group\n         Group Key: pagg_tab_1.c\n         ->  Sort\n               Sort Key: pagg_tab_1.c\n               ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n   ->  Group\n         Group Key: pagg_tab_2.c\n         ->  Sort\n               Sort Key: pagg_tab_2.c\n               ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n  c   \n------\n 0000\n 0001\n 0002\n 0003\n 0004\n 0005\n 0006\n 0007\n 0008\n 0009\n 0010\n 0011\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n                         QUERY PLAN                         \n------------------------------------------------------------\n Group\n   Group Key: pagg_tab.a\n   ->  Merge Append\n         Sort Key: pagg_tab.a\n         ->  Group\n               Group Key: pagg_tab.a\n               ->  Sort\n                     Sort Key: pagg_tab.a\n                     ->  Seq Scan on pagg_tab_p1 pagg_tab\n                           Filter: (a < 3)\n         ->  Group\n               Group Key: pagg_tab_1.a\n               ->  Sort\n                     Sort Key: pagg_tab_1.a\n                     ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n                           Filter: (a < 3)\n         ->  Group\n               Group Key: pagg_tab_2.a\n               ->  Sort\n                     Sort Key: pagg_tab_2.a\n                     ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n                           Filter: (a < 3)\n(22 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n a \n---\n 0\n 1\n 2\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- Test partitionwise aggregation with ordered append path built from fractional paths\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n                         QUERY PLAN                         \n------------------------------------------------------------\n Limit\n   ->  Merge Append\n         Sort Key: pagg_tab.c\n         ->  GroupAggregate\n               Group Key: pagg_tab.c\n               ->  Sort\n                     Sort Key: pagg_tab.c\n                     ->  Seq Scan on pagg_tab_p1 pagg_tab\n         ->  GroupAggregate\n               Group Key: pagg_tab_1.c\n               ->  Sort\n                     Sort Key: pagg_tab_1.c\n                     ->  Seq Scan on pagg_tab_p2 pagg_tab_1\n         ->  GroupAggregate\n               Group Key: pagg_tab_2.c\n               ->  Sort\n                     Sort Key: pagg_tab_2.c\n                     ->  Seq Scan on pagg_tab_p3 pagg_tab_2\n(18 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 32,
+    "expected": "SELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n count \n-------\n   250\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "c1777f2d6d43adf9bc65da3e44a3a5ad2cbfa86d",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- PARTITION_AGGREGATE\n-- Test partitionwise aggregation on partitioned tables\n--\n-- Note: to ensure plan stability, it's a good idea to make the partitions of\n-- any one partitioned table in this test all have different numbers of rows.\n--\n\n-- Enable partitionwise aggregate, which by default is disabled.\nSET enable_partitionwise_aggregate TO true;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join TO true;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "-- Disable parallel plans.\nSET max_parallel_workers_per_gather TO 0;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "-- Disable incremental sort, which can influence selected plans due to fuzz factor.\nSET enable_incremental_sort TO off;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "-- Disable eager aggregation, which can interfere with the generation of partitionwise aggregation.\nSET enable_eager_aggregate TO off;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n--\n-- Tests for list partitioned tables.\n--\nCREATE TABLE pagg_tab (a int, b int, c text, d int) PARTITION BY LIST(c);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE TABLE pagg_tab_p1 PARTITION OF pagg_tab FOR VALUES IN ('0000', '0001', '0002', '0003', '0004');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "CREATE TABLE pagg_tab_p2 PARTITION OF pagg_tab FOR VALUES IN ('0005', '0006', '0007', '0008');\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE TABLE pagg_tab_p3 PARTITION OF pagg_tab FOR VALUES IN ('0009', '0010', '0011');\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "INSERT INTO pagg_tab SELECT i % 20, i % 30, to_char(i % 12, 'FM0000'), i % 30 FROM generate_series(0, 2999) i;\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "ANALYZE pagg_tab;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- When GROUP BY clause matches; full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- Check with multiple columns in GROUP BY\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY a, c;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "-- Check with multiple columns in GROUP BY, order in GROUP BY is reversed\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY c, a;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "-- Check with multiple columns in GROUP BY, order in target-list is reversed\nEXPLAIN (COSTS OFF)\nSELECT c, a, count(*) FROM pagg_tab GROUP BY a, c;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- Test when input relation for grouping is dummy\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- Test GroupAggregate paths by disabling hash aggregates.\nSET enable_hashagg TO false;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- When GROUP BY clause matches full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- Test partitionwise grouping without any aggregates\nEXPLAIN (COSTS OFF)\nSELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- Test partitionwise aggregation with ordered append path built from fractional paths\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n",
+   "offset": 82
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/partition_aggregate.out\", \"first_judged_line\": 78, \"judged_steps\": [31, 32], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 82], \"test_file\": \"src/test/regress/sql/partition_aggregate.sql\", \"unechoed_steps\": []}"
+}

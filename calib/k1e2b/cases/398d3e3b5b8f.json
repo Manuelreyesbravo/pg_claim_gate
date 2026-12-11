@@ -1,0 +1,517 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-398d3e3b5b8f",
+ "source": {
+  "kind": "git",
+  "commit": "398d3e3b5b8f4c81795e07655f28036839cc0550",
+  "date": "2024-12-11T10:35:57-08:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Unmark gen_random_uuid() function leakproof.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- OPR_SANITY\n-- Sanity checks for common errors in making operator/procedure system tables:\n-- pg_operator, pg_proc, pg_cast, pg_conversion, pg_aggregate, pg_am,\n-- pg_amop, pg_amproc, pg_opclass, pg_opfamily, pg_index.\n--\n-- Every test failure in this file should be closely inspected.\n-- The description of the failing test should be read carefully before\n-- adjusting the expected output.  In most cases, the queries should\n-- not find *any* matching entries.\n--\n-- NB: we assume the oidjoins test will have caught any dangling links,\n-- that is OID or REGPROC fields that are not zero and do not match some\n-- row in the linked-to table.  However, if we want to enforce that a link\n-- field can't be 0, we have to check it here.\n--\n-- NB: run this test earlier than the create_operator test, because\n-- that test creates some bogus operators...\n\n\n-- **************** pg_proc ****************\n\n-- Look for illegal values in pg_proc fields.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prolang = 0 OR p1.prorettype = 0 OR\n       p1.pronargs < 0 OR\n       p1.pronargdefaults < 0 OR\n       p1.pronargdefaults > p1.pronargs OR\n       array_lower(p1.proargtypes, 1) != 0 OR\n       array_upper(p1.proargtypes, 1) != p1.pronargs-1 OR\n       0::oid = ANY (p1.proargtypes) OR\n       procost <= 0 OR\n       CASE WHEN proretset THEN prorows <= 0 ELSE prorows != 0 END OR\n       prokind NOT IN ('f', 'a', 'w', 'p') OR\n       provolatile NOT IN ('i', 's', 'v') OR\n       proparallel NOT IN ('s', 'r', 'u');\n",
+   "\n-- prosrc should never be null; it can be empty only if prosqlbody isn't null\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE prosrc IS NULL;\n",
+   "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE (prosrc = '' OR prosrc = '-') AND prosqlbody IS NULL;\n",
+   "\n-- proretset should only be set for normal functions\nSELECT p1.oid, p1.proname\nFROM pg_proc AS p1\nWHERE proretset AND prokind != 'f';\n",
+   "\n-- currently, no built-in functions should be SECURITY DEFINER;\n-- this might change in future, but there will probably never be many.\nSELECT p1.oid, p1.proname\nFROM pg_proc AS p1\nWHERE prosecdef\nORDER BY 1;\n",
+   "\n-- pronargdefaults should be 0 iff proargdefaults is null\nSELECT p1.oid, p1.proname\nFROM pg_proc AS p1\nWHERE (pronargdefaults <> 0) != (proargdefaults IS NOT NULL);\n",
+   "\n-- probin should be non-empty for C functions, null everywhere else\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE prolang = 13 AND (probin IS NULL OR probin = '' OR probin = '-');\n",
+   "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE prolang != 13 AND probin IS NOT NULL;\n",
+   "\n-- Look for conflicting proc definitions (same names and input datatypes).\n-- (This test should be dead code now that we have the unique index\n-- pg_proc_proname_args_nsp_index, but I'll leave it in anyway.)\n\nSELECT p1.oid, p1.proname, p2.oid, p2.proname\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.proname = p2.proname AND\n    p1.pronargs = p2.pronargs AND\n    p1.proargtypes = p2.proargtypes;\n",
+   "\n-- Considering only built-in procs (prolang = 12), look for multiple uses\n-- of the same internal function (ie, matching prosrc fields).  It's OK to\n-- have several entries with different pronames for the same internal function,\n-- but conflicts in the number of arguments and other critical items should\n-- be complained of.  (We don't check data types here; see next query.)\n-- Note: ignore aggregate functions here, since they all point to the same\n-- dummy built-in function.\n\nSELECT p1.oid, p1.proname, p2.oid, p2.proname\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid < p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    (p1.prokind != 'a' OR p2.prokind != 'a') AND\n    (p1.prolang != p2.prolang OR\n     p1.prokind != p2.prokind OR\n     p1.prosecdef != p2.prosecdef OR\n     p1.proleakproof != p2.proleakproof OR\n     p1.proisstrict != p2.proisstrict OR\n     p1.proretset != p2.proretset OR\n     p1.provolatile != p2.provolatile OR\n     p1.pronargs != p2.pronargs);\n",
+   "\n-- Look for uses of different type OIDs in the argument/result type fields\n-- for different aliases of the same built-in function.\n-- This indicates that the types are being presumed to be binary-equivalent,\n-- or that the built-in function is prepared to deal with different types.\n-- That's not wrong, necessarily, but we make lists of all the types being\n-- so treated.  Note that the expected output of this part of the test will\n-- need to be modified whenever new pairs of types are made binary-equivalent,\n-- or when new polymorphic built-in functions are added!\n-- Note: ignore aggregate functions here, since they all point to the same\n-- dummy built-in function.  Likewise, ignore range and multirange constructor\n-- functions.\n\nSELECT DISTINCT p1.prorettype::regtype, p2.prorettype::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    p1.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p1.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    (p1.prorettype < p2.prorettype)\nORDER BY 1, 2;\n",
+   "\nSELECT DISTINCT p1.proargtypes[0]::regtype, p2.proargtypes[0]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    p1.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p1.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    (p1.proargtypes[0] < p2.proargtypes[0])\nORDER BY 1, 2;\n",
+   "\nSELECT DISTINCT p1.proargtypes[1]::regtype, p2.proargtypes[1]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    p1.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p1.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    (p1.proargtypes[1] < p2.proargtypes[1])\nORDER BY 1, 2;\n",
+   "\nSELECT DISTINCT p1.proargtypes[2]::regtype, p2.proargtypes[2]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[2] < p2.proargtypes[2])\nORDER BY 1, 2;\n",
+   "\nSELECT DISTINCT p1.proargtypes[3]::regtype, p2.proargtypes[3]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[3] < p2.proargtypes[3])\nORDER BY 1, 2;\n",
+   "\nSELECT DISTINCT p1.proargtypes[4]::regtype, p2.proargtypes[4]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[4] < p2.proargtypes[4])\nORDER BY 1, 2;\n",
+   "\nSELECT DISTINCT p1.proargtypes[5]::regtype, p2.proargtypes[5]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[5] < p2.proargtypes[5])\nORDER BY 1, 2;\n",
+   "\nSELECT DISTINCT p1.proargtypes[6]::regtype, p2.proargtypes[6]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[6] < p2.proargtypes[6])\nORDER BY 1, 2;\n",
+   "\nSELECT DISTINCT p1.proargtypes[7]::regtype, p2.proargtypes[7]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[7] < p2.proargtypes[7])\nORDER BY 1, 2;\n",
+   "\n-- Look for functions that return type \"internal\" and do not have any\n-- \"internal\" argument.  Such a function would be a security hole since\n-- it might be used to call an internal function from an SQL command.\n-- As of 7.3 this query should find only internal_in, which is safe because\n-- it always throws an error when called.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype = 'internal'::regtype AND NOT\n    'internal'::regtype = ANY (p1.proargtypes);\n",
+   "\n-- Look for functions that return a polymorphic type and do not have any\n-- polymorphic argument.  Calls of such functions would be unresolvable\n-- at parse time.  As of 9.6 this query should find only some input functions\n-- and GiST support functions associated with these pseudotypes.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype IN\n    ('anyelement'::regtype, 'anyarray'::regtype, 'anynonarray'::regtype,\n     'anyenum'::regtype)\n  AND NOT\n    ('anyelement'::regtype = ANY (p1.proargtypes) OR\n     'anyarray'::regtype = ANY (p1.proargtypes) OR\n     'anynonarray'::regtype = ANY (p1.proargtypes) OR\n     'anyenum'::regtype = ANY (p1.proargtypes) OR\n     'anyrange'::regtype = ANY (p1.proargtypes) OR\n     'anymultirange'::regtype = ANY (p1.proargtypes))\nORDER BY 2;\n",
+   "\n-- anyrange and anymultirange are tighter than the rest, can only resolve\n-- from each other\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype IN ('anyrange'::regtype, 'anymultirange'::regtype)\n  AND NOT\n    ('anyrange'::regtype = ANY (p1.proargtypes) OR\n      'anymultirange'::regtype = ANY (p1.proargtypes))\nORDER BY 2;\n",
+   "\n-- similarly for the anycompatible family\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype IN\n    ('anycompatible'::regtype, 'anycompatiblearray'::regtype,\n     'anycompatiblenonarray'::regtype)\n  AND NOT\n    ('anycompatible'::regtype = ANY (p1.proargtypes) OR\n     'anycompatiblearray'::regtype = ANY (p1.proargtypes) OR\n     'anycompatiblenonarray'::regtype = ANY (p1.proargtypes) OR\n     'anycompatiblerange'::regtype = ANY (p1.proargtypes))\nORDER BY 2;\n",
+   "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype = 'anycompatiblerange'::regtype\n  AND NOT\n     'anycompatiblerange'::regtype = ANY (p1.proargtypes)\nORDER BY 2;\n",
+   "\n\n-- Look for functions that accept cstring and are neither datatype input\n-- functions nor encoding conversion functions.  It's almost never a good\n-- idea to use cstring input for a function meant to be called from SQL;\n-- text should be used instead, because cstring lacks suitable casts.\n-- As of 9.6 this query should find only cstring_out and cstring_send.\n-- However, we must manually exclude shell_in, which might or might not be\n-- rejected by the EXISTS clause depending on whether there are currently\n-- any shell types.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE 'cstring'::regtype = ANY (p1.proargtypes)\n    AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typinput = p1.oid)\n    AND NOT EXISTS(SELECT 1 FROM pg_conversion WHERE conproc = p1.oid)\n    AND p1.oid != 'shell_in(cstring)'::regprocedure\nORDER BY 1;\n",
+   "\n-- Likewise, look for functions that return cstring and aren't datatype output\n-- functions nor typmod output functions.\n-- As of 9.6 this query should find only cstring_in and cstring_recv.\n-- However, we must manually exclude shell_out.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE  p1.prorettype = 'cstring'::regtype\n    AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typoutput = p1.oid)\n    AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typmodout = p1.oid)\n    AND p1.oid != 'shell_out(void)'::regprocedure\nORDER BY 1;\n",
+   "\n-- Check for length inconsistencies between the various argument-info arrays.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND\n    array_length(proallargtypes,1) < array_length(proargtypes,1);\n",
+   "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proargmodes IS NOT NULL AND\n    array_length(proargmodes,1) < array_length(proargtypes,1);\n",
+   "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proargnames IS NOT NULL AND\n    array_length(proargnames,1) < array_length(proargtypes,1);\n",
+   "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND proargmodes IS NOT NULL AND\n    array_length(proallargtypes,1) <> array_length(proargmodes,1);\n",
+   "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND proargnames IS NOT NULL AND\n    array_length(proallargtypes,1) <> array_length(proargnames,1);\n",
+   "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proargmodes IS NOT NULL AND proargnames IS NOT NULL AND\n    array_length(proargmodes,1) <> array_length(proargnames,1);\n",
+   "\n-- Check that proallargtypes matches proargtypes\nSELECT p1.oid, p1.proname, p1.proargtypes, p1.proallargtypes, p1.proargmodes\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND\n  ARRAY(SELECT unnest(proargtypes)) <>\n  ARRAY(SELECT proallargtypes[i]\n        FROM generate_series(1, array_length(proallargtypes, 1)) g(i)\n        WHERE proargmodes IS NULL OR proargmodes[i] IN ('i', 'b', 'v'));\n",
+   "\n-- Check for type of the variadic array parameter's elements.\n-- provariadic should be ANYOID if the type of the last element is ANYOID,\n-- ANYELEMENTOID if the type of the last element is ANYARRAYOID,\n-- ANYCOMPATIBLEOID if the type of the last element is ANYCOMPATIBLEARRAYOID,\n-- and otherwise the element type corresponding to the array type.\n\nSELECT oid::regprocedure, provariadic::regtype, proargtypes::regtype[]\nFROM pg_proc\nWHERE provariadic != 0\nAND case proargtypes[array_length(proargtypes, 1)-1]\n\tWHEN '\"any\"'::regtype THEN '\"any\"'::regtype\n\tWHEN 'anyarray'::regtype THEN 'anyelement'::regtype\n\tWHEN 'anycompatiblearray'::regtype THEN 'anycompatible'::regtype\n\tELSE (SELECT t.oid\n\t\t  FROM pg_type t\n\t\t  WHERE t.typarray = proargtypes[array_length(proargtypes, 1)-1])\n\tEND  != provariadic;\n",
+   "\n-- Check that all and only those functions with a variadic type have\n-- a variadic argument.\nSELECT oid::regprocedure, proargmodes, provariadic\nFROM pg_proc\nWHERE (proargmodes IS NOT NULL AND 'v' = any(proargmodes))\n    IS DISTINCT FROM\n    (provariadic != 0);\n",
+   "\n-- Check for prosupport functions with the wrong signature\nSELECT p1.oid, p1.proname, p2.oid, p2.proname\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p2.oid = p1.prosupport AND\n    (p2.prorettype != 'internal'::regtype OR p2.proretset OR p2.pronargs != 1\n     OR p2.proargtypes[0] != 'internal'::regtype);\n",
+   "\n-- Insist that all built-in pg_proc entries have descriptions\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1 LEFT JOIN pg_description as d\n     ON p1.tableoid = d.classoid and p1.oid = d.objoid and d.objsubid = 0\nWHERE d.classoid IS NULL AND p1.oid <= 9999;\n",
+   "\n-- List of built-in leakproof functions\n--\n-- Leakproof functions should only be added after carefully\n-- scrutinizing all possibly executed codepaths for possible\n-- information leaks. Don't add functions here unless you know what a\n-- leakproof function is. If unsure, don't mark it as such.\n\n-- temporarily disable fancy output, so catalog changes create less diff noise\n\\a\\t\n",
+   "\nSELECT p1.oid::regprocedure\nFROM pg_proc p1 JOIN pg_namespace pn\n     ON pronamespace = pn.oid\nWHERE nspname = 'pg_catalog' AND proleakproof\nORDER BY 1;\n",
+   "\n-- Check that functions without argument are not marked as leakproof.\nSELECT p1.oid::regprocedure\nFROM pg_proc p1 JOIN pg_namespace pn\n     ON pronamespace = pn.oid\nWHERE nspname = 'pg_catalog' AND proleakproof AND pronargs = 0\nORDER BY 1;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "opr_sanity"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- OPR_SANITY\n-- Sanity checks for common errors in making operator/procedure system tables:\n-- pg_operator, pg_proc, pg_cast, pg_conversion, pg_aggregate, pg_am,\n-- pg_amop, pg_amproc, pg_opclass, pg_opfamily, pg_index.\n--\n-- Every test failure in this file should be closely inspected.\n-- The description of the failing test should be read carefully before\n-- adjusting the expected output.  In most cases, the queries should\n-- not find *any* matching entries.\n--\n-- NB: we assume the oidjoins test will have caught any dangling links,\n-- that is OID or REGPROC fields that are not zero and do not match some\n-- row in the linked-to table.  However, if we want to enforce that a link\n-- field can't be 0, we have to check it here.\n--\n-- NB: run this test earlier than the create_operator test, because\n-- that test creates some bogus operators...\n-- **************** pg_proc ****************\n-- Look for illegal values in pg_proc fields.\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prolang = 0 OR p1.prorettype = 0 OR\n       p1.pronargs < 0 OR\n       p1.pronargdefaults < 0 OR\n       p1.pronargdefaults > p1.pronargs OR\n       array_lower(p1.proargtypes, 1) != 0 OR\n       array_upper(p1.proargtypes, 1) != p1.pronargs-1 OR\n       0::oid = ANY (p1.proargtypes) OR\n       procost <= 0 OR\n       CASE WHEN proretset THEN prorows <= 0 ELSE prorows != 0 END OR\n       prokind NOT IN ('f', 'a', 'w', 'p') OR\n       provolatile NOT IN ('i', 's', 'v') OR\n       proparallel NOT IN ('s', 'r', 'u');\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- prosrc should never be null; it can be empty only if prosqlbody isn't null\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE prosrc IS NULL;\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE (prosrc = '' OR prosrc = '-') AND prosqlbody IS NULL;\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- proretset should only be set for normal functions\nSELECT p1.oid, p1.proname\nFROM pg_proc AS p1\nWHERE proretset AND prokind != 'f';\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- currently, no built-in functions should be SECURITY DEFINER;\n-- this might change in future, but there will probably never be many.\nSELECT p1.oid, p1.proname\nFROM pg_proc AS p1\nWHERE prosecdef\nORDER BY 1;\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- pronargdefaults should be 0 iff proargdefaults is null\nSELECT p1.oid, p1.proname\nFROM pg_proc AS p1\nWHERE (pronargdefaults <> 0) != (proargdefaults IS NOT NULL);\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- probin should be non-empty for C functions, null everywhere else\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE prolang = 13 AND (probin IS NULL OR probin = '' OR probin = '-');\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE prolang != 13 AND probin IS NOT NULL;\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- Look for conflicting proc definitions (same names and input datatypes).\n-- (This test should be dead code now that we have the unique index\n-- pg_proc_proname_args_nsp_index, but I'll leave it in anyway.)\nSELECT p1.oid, p1.proname, p2.oid, p2.proname\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.proname = p2.proname AND\n    p1.pronargs = p2.pronargs AND\n    p1.proargtypes = p2.proargtypes;\n oid | proname | oid | proname \n-----+---------+-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- Considering only built-in procs (prolang = 12), look for multiple uses\n-- of the same internal function (ie, matching prosrc fields).  It's OK to\n-- have several entries with different pronames for the same internal function,\n-- but conflicts in the number of arguments and other critical items should\n-- be complained of.  (We don't check data types here; see next query.)\n-- Note: ignore aggregate functions here, since they all point to the same\n-- dummy built-in function.\nSELECT p1.oid, p1.proname, p2.oid, p2.proname\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid < p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    (p1.prokind != 'a' OR p2.prokind != 'a') AND\n    (p1.prolang != p2.prolang OR\n     p1.prokind != p2.prokind OR\n     p1.prosecdef != p2.prosecdef OR\n     p1.proleakproof != p2.proleakproof OR\n     p1.proisstrict != p2.proisstrict OR\n     p1.proretset != p2.proretset OR\n     p1.provolatile != p2.provolatile OR\n     p1.pronargs != p2.pronargs);\n oid | proname | oid | proname \n-----+---------+-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- Look for uses of different type OIDs in the argument/result type fields\n-- for different aliases of the same built-in function.\n-- This indicates that the types are being presumed to be binary-equivalent,\n-- or that the built-in function is prepared to deal with different types.\n-- That's not wrong, necessarily, but we make lists of all the types being\n-- so treated.  Note that the expected output of this part of the test will\n-- need to be modified whenever new pairs of types are made binary-equivalent,\n-- or when new polymorphic built-in functions are added!\n-- Note: ignore aggregate functions here, since they all point to the same\n-- dummy built-in function.  Likewise, ignore range and multirange constructor\n-- functions.\nSELECT DISTINCT p1.prorettype::regtype, p2.prorettype::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    p1.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p1.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    (p1.prorettype < p2.prorettype)\nORDER BY 1, 2;\n         prorettype          |        prorettype        \n-----------------------------+--------------------------\n bigint                      | xid8\n text                        | character varying\n timestamp without time zone | timestamp with time zone\n txid_snapshot               | pg_snapshot\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT DISTINCT p1.proargtypes[0]::regtype, p2.proargtypes[0]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    p1.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p1.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    (p1.proargtypes[0] < p2.proargtypes[0])\nORDER BY 1, 2;\n         proargtypes         |       proargtypes        \n-----------------------------+--------------------------\n bigint                      | xid8\n text                        | character\n text                        | character varying\n timestamp without time zone | timestamp with time zone\n bit                         | bit varying\n txid_snapshot               | pg_snapshot\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT DISTINCT p1.proargtypes[1]::regtype, p2.proargtypes[1]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    p1.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p1.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    (p1.proargtypes[1] < p2.proargtypes[1])\nORDER BY 1, 2;\n         proargtypes         |       proargtypes        \n-----------------------------+--------------------------\n integer                     | xid\n timestamp without time zone | timestamp with time zone\n bit                         | bit varying\n txid_snapshot               | pg_snapshot\n anyrange                    | anymultirange\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT DISTINCT p1.proargtypes[2]::regtype, p2.proargtypes[2]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[2] < p2.proargtypes[2])\nORDER BY 1, 2;\n         proargtypes         |       proargtypes        \n-----------------------------+--------------------------\n timestamp without time zone | timestamp with time zone\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT DISTINCT p1.proargtypes[3]::regtype, p2.proargtypes[3]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[3] < p2.proargtypes[3])\nORDER BY 1, 2;\n         proargtypes         |       proargtypes        \n-----------------------------+--------------------------\n timestamp without time zone | timestamp with time zone\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT DISTINCT p1.proargtypes[4]::regtype, p2.proargtypes[4]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[4] < p2.proargtypes[4])\nORDER BY 1, 2;\n proargtypes | proargtypes \n-------------+-------------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT DISTINCT p1.proargtypes[5]::regtype, p2.proargtypes[5]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[5] < p2.proargtypes[5])\nORDER BY 1, 2;\n proargtypes | proargtypes \n-------------+-------------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT DISTINCT p1.proargtypes[6]::regtype, p2.proargtypes[6]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[6] < p2.proargtypes[6])\nORDER BY 1, 2;\n proargtypes | proargtypes \n-------------+-------------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT DISTINCT p1.proargtypes[7]::regtype, p2.proargtypes[7]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[7] < p2.proargtypes[7])\nORDER BY 1, 2;\n proargtypes | proargtypes \n-------------+-------------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- Look for functions that return type \"internal\" and do not have any\n-- \"internal\" argument.  Such a function would be a security hole since\n-- it might be used to call an internal function from an SQL command.\n-- As of 7.3 this query should find only internal_in, which is safe because\n-- it always throws an error when called.\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype = 'internal'::regtype AND NOT\n    'internal'::regtype = ANY (p1.proargtypes);\n oid  |   proname   \n------+-------------\n 2304 | internal_in\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- Look for functions that return a polymorphic type and do not have any\n-- polymorphic argument.  Calls of such functions would be unresolvable\n-- at parse time.  As of 9.6 this query should find only some input functions\n-- and GiST support functions associated with these pseudotypes.\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype IN\n    ('anyelement'::regtype, 'anyarray'::regtype, 'anynonarray'::regtype,\n     'anyenum'::regtype)\n  AND NOT\n    ('anyelement'::regtype = ANY (p1.proargtypes) OR\n     'anyarray'::regtype = ANY (p1.proargtypes) OR\n     'anynonarray'::regtype = ANY (p1.proargtypes) OR\n     'anyenum'::regtype = ANY (p1.proargtypes) OR\n     'anyrange'::regtype = ANY (p1.proargtypes) OR\n     'anymultirange'::regtype = ANY (p1.proargtypes))\nORDER BY 2;\n oid  |    proname     \n------+----------------\n 2296 | anyarray_in\n 2502 | anyarray_recv\n 2312 | anyelement_in\n 3504 | anyenum_in\n 2777 | anynonarray_in\n  750 | array_in\n 2400 | array_recv\n 3506 | enum_in\n 3532 | enum_recv\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "-- anyrange and anymultirange are tighter than the rest, can only resolve\n-- from each other\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype IN ('anyrange'::regtype, 'anymultirange'::regtype)\n  AND NOT\n    ('anyrange'::regtype = ANY (p1.proargtypes) OR\n      'anymultirange'::regtype = ANY (p1.proargtypes))\nORDER BY 2;\n oid  |     proname      \n------+------------------\n 4229 | anymultirange_in\n 3832 | anyrange_in\n 4231 | multirange_in\n 4233 | multirange_recv\n 3876 | range_gist_union\n 3834 | range_in\n 3836 | range_recv\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- similarly for the anycompatible family\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype IN\n    ('anycompatible'::regtype, 'anycompatiblearray'::regtype,\n     'anycompatiblenonarray'::regtype)\n  AND NOT\n    ('anycompatible'::regtype = ANY (p1.proargtypes) OR\n     'anycompatiblearray'::regtype = ANY (p1.proargtypes) OR\n     'anycompatiblenonarray'::regtype = ANY (p1.proargtypes) OR\n     'anycompatiblerange'::regtype = ANY (p1.proargtypes))\nORDER BY 2;\n oid  |         proname          \n------+--------------------------\n 5086 | anycompatible_in\n 5088 | anycompatiblearray_in\n 5090 | anycompatiblearray_recv\n 5092 | anycompatiblenonarray_in\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype = 'anycompatiblerange'::regtype\n  AND NOT\n     'anycompatiblerange'::regtype = ANY (p1.proargtypes)\nORDER BY 2;\n oid  |        proname        \n------+-----------------------\n 5094 | anycompatiblerange_in\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- Look for functions that accept cstring and are neither datatype input\n-- functions nor encoding conversion functions.  It's almost never a good\n-- idea to use cstring input for a function meant to be called from SQL;\n-- text should be used instead, because cstring lacks suitable casts.\n-- As of 9.6 this query should find only cstring_out and cstring_send.\n-- However, we must manually exclude shell_in, which might or might not be\n-- rejected by the EXISTS clause depending on whether there are currently\n-- any shell types.\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE 'cstring'::regtype = ANY (p1.proargtypes)\n    AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typinput = p1.oid)\n    AND NOT EXISTS(SELECT 1 FROM pg_conversion WHERE conproc = p1.oid)\n    AND p1.oid != 'shell_in(cstring)'::regprocedure\nORDER BY 1;\n oid  |   proname    \n------+--------------\n 2293 | cstring_out\n 2501 | cstring_send\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- Likewise, look for functions that return cstring and aren't datatype output\n-- functions nor typmod output functions.\n-- As of 9.6 this query should find only cstring_in and cstring_recv.\n-- However, we must manually exclude shell_out.\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE  p1.prorettype = 'cstring'::regtype\n    AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typoutput = p1.oid)\n    AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typmodout = p1.oid)\n    AND p1.oid != 'shell_out(void)'::regprocedure\nORDER BY 1;\n oid  |   proname    \n------+--------------\n 2292 | cstring_in\n 2500 | cstring_recv\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "-- Check for length inconsistencies between the various argument-info arrays.\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND\n    array_length(proallargtypes,1) < array_length(proargtypes,1);\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proargmodes IS NOT NULL AND\n    array_length(proargmodes,1) < array_length(proargtypes,1);\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proargnames IS NOT NULL AND\n    array_length(proargnames,1) < array_length(proargtypes,1);\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND proargmodes IS NOT NULL AND\n    array_length(proallargtypes,1) <> array_length(proargmodes,1);\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND proargnames IS NOT NULL AND\n    array_length(proallargtypes,1) <> array_length(proargnames,1);\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proargmodes IS NOT NULL AND proargnames IS NOT NULL AND\n    array_length(proargmodes,1) <> array_length(proargnames,1);\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- Check that proallargtypes matches proargtypes\nSELECT p1.oid, p1.proname, p1.proargtypes, p1.proallargtypes, p1.proargmodes\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND\n  ARRAY(SELECT unnest(proargtypes)) <>\n  ARRAY(SELECT proallargtypes[i]\n        FROM generate_series(1, array_length(proallargtypes, 1)) g(i)\n        WHERE proargmodes IS NULL OR proargmodes[i] IN ('i', 'b', 'v'));\n oid | proname | proargtypes | proallargtypes | proargmodes \n-----+---------+-------------+----------------+-------------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- Check for type of the variadic array parameter's elements.\n-- provariadic should be ANYOID if the type of the last element is ANYOID,\n-- ANYELEMENTOID if the type of the last element is ANYARRAYOID,\n-- ANYCOMPATIBLEOID if the type of the last element is ANYCOMPATIBLEARRAYOID,\n-- and otherwise the element type corresponding to the array type.\nSELECT oid::regprocedure, provariadic::regtype, proargtypes::regtype[]\nFROM pg_proc\nWHERE provariadic != 0\nAND case proargtypes[array_length(proargtypes, 1)-1]\n\tWHEN '\"any\"'::regtype THEN '\"any\"'::regtype\n\tWHEN 'anyarray'::regtype THEN 'anyelement'::regtype\n\tWHEN 'anycompatiblearray'::regtype THEN 'anycompatible'::regtype\n\tELSE (SELECT t.oid\n\t\t  FROM pg_type t\n\t\t  WHERE t.typarray = proargtypes[array_length(proargtypes, 1)-1])\n\tEND  != provariadic;\n oid | provariadic | proargtypes \n-----+-------------+-------------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- Check that all and only those functions with a variadic type have\n-- a variadic argument.\nSELECT oid::regprocedure, proargmodes, provariadic\nFROM pg_proc\nWHERE (proargmodes IS NOT NULL AND 'v' = any(proargmodes))\n    IS DISTINCT FROM\n    (provariadic != 0);\n oid | proargmodes | provariadic \n-----+-------------+-------------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- Check for prosupport functions with the wrong signature\nSELECT p1.oid, p1.proname, p2.oid, p2.proname\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p2.oid = p1.prosupport AND\n    (p2.prorettype != 'internal'::regtype OR p2.proretset OR p2.pronargs != 1\n     OR p2.proargtypes[0] != 'internal'::regtype);\n oid | proname | oid | proname \n-----+---------+-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- Insist that all built-in pg_proc entries have descriptions\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1 LEFT JOIN pg_description as d\n     ON p1.tableoid = d.classoid and p1.oid = d.objoid and d.objsubid = 0\nWHERE d.classoid IS NULL AND p1.oid <= 9999;\n oid | proname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- List of built-in leakproof functions\n--\n-- Leakproof functions should only be added after carefully\n-- scrutinizing all possibly executed codepaths for possible\n-- information leaks. Don't add functions here unless you know what a\n-- leakproof function is. If unsure, don't mark it as such.\n-- temporarily disable fancy output, so catalog changes create less diff noise\n\\a\\t\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT p1.oid::regprocedure\nFROM pg_proc p1 JOIN pg_namespace pn\n     ON pronamespace = pn.oid\nWHERE nspname = 'pg_catalog' AND proleakproof\nORDER BY 1;\nboollt(boolean,boolean)\nboolgt(boolean,boolean)\nbooleq(boolean,boolean)\nchareq(\"char\",\"char\")\nnameeq(name,name)\nint2eq(smallint,smallint)\nint2lt(smallint,smallint)\nint4eq(integer,integer)\nint4lt(integer,integer)\ntexteq(text,text)\nxideq(xid,xid)\ncideq(cid,cid)\ncharne(\"char\",\"char\")\ncharle(\"char\",\"char\")\nchargt(\"char\",\"char\")\ncharge(\"char\",\"char\")\nboolne(boolean,boolean)\nint4ne(integer,integer)\nint2ne(smallint,smallint)\nint2gt(smallint,smallint)\nint4gt(integer,integer)\nint2le(smallint,smallint)\nint4le(integer,integer)\nint4ge(integer,integer)\nint2ge(smallint,smallint)\ntextne(text,text)\nint24eq(smallint,integer)\nint42eq(integer,smallint)\nint24lt(smallint,integer)\nint42lt(integer,smallint)\nint24gt(smallint,integer)\nint42gt(integer,smallint)\nint24ne(smallint,integer)\nint42ne(integer,smallint)\nint24le(smallint,integer)\nint42le(integer,smallint)\nint24ge(smallint,integer)\nint42ge(integer,smallint)\noideq(oid,oid)\noidne(oid,oid)\nfloat8(smallint)\nfloat4(smallint)\nnameeqtext(name,text)\nnamelttext(name,text)\nnameletext(name,text)\nnamegetext(name,text)\nnamegttext(name,text)\nnamenetext(name,text)\nbtnametextcmp(name,text)\ntexteqname(text,name)\ntextltname(text,name)\ntextlename(text,name)\ntextgename(text,name)\ntextgtname(text,name)\ntextnename(text,name)\nbttextnamecmp(text,name)\nfloat4eq(real,real)\nfloat4ne(real,real)\nfloat4lt(real,real)\nfloat4le(real,real)\nfloat4gt(real,real)\nfloat4ge(real,real)\nfloat8eq(double precision,double precision)\nfloat8ne(double precision,double precision)\nfloat8lt(double precision,double precision)\nfloat8le(double precision,double precision)\nfloat8gt(double precision,double precision)\nfloat8ge(double precision,double precision)\nfloat48eq(real,double precision)\nfloat48ne(real,double precision)\nfloat48lt(real,double precision)\nfloat48le(real,double precision)\nfloat48gt(real,double precision)\nfloat48ge(real,double precision)\nfloat84eq(double precision,real)\nfloat84ne(double precision,real)\nfloat84lt(double precision,real)\nfloat84le(double precision,real)\nfloat84gt(double precision,real)\nfloat84ge(double precision,real)\nfloat8(real)\nint4(smallint)\nfloat8(integer)\nfloat4(integer)\nbtint2cmp(smallint,smallint)\nbtint4cmp(integer,integer)\nbtfloat4cmp(real,real)\nbtfloat8cmp(double precision,double precision)\nbtoidcmp(oid,oid)\nbtcharcmp(\"char\",\"char\")\nbtnamecmp(name,name)\nbttextcmp(text,text)\ncash_cmp(money,money)\nbtoidvectorcmp(oidvector,oidvector)\ntext(name)\nname(text)\nname(character)\ntext_larger(text,text)\ntext_smaller(text,text)\nint8eq(bigint,bigint)\nint8ne(bigint,bigint)\nint8lt(bigint,bigint)\nint8gt(bigint,bigint)\nint8le(bigint,bigint)\nint8ge(bigint,bigint)\nint84eq(bigint,integer)\nint84ne(bigint,integer)\nint84lt(bigint,integer)\nint84gt(bigint,integer)\nint84le(bigint,integer)\nint84ge(bigint,integer)\nint8(integer)\nfloat8(bigint)\noidvectorne(oidvector,oidvector)\nfloat4(bigint)\nnamelt(name,name)\nnamele(name,name)\nnamegt(name,name)\nnamege(name,name)\nnamene(name,name)\noidvectorlt(oidvector,oidvector)\noidvectorle(oidvector,oidvector)\noidvectoreq(oidvector,oidvector)\noidvectorge(oidvector,oidvector)\noidvectorgt(oidvector,oidvector)\noidlt(oid,oid)\noidle(oid,oid)\ntext_lt(text,text)\ntext_le(text,text)\ntext_gt(text,text)\ntext_ge(text,text)\nint8(smallint)\nmacaddr_eq(macaddr,macaddr)\nmacaddr_lt(macaddr,macaddr)\nmacaddr_le(macaddr,macaddr)\nmacaddr_gt(macaddr,macaddr)\nmacaddr_ge(macaddr,macaddr)\nmacaddr_ne(macaddr,macaddr)\nmacaddr_cmp(macaddr,macaddr)\nbtint8cmp(bigint,bigint)\nint48eq(integer,bigint)\nint48ne(integer,bigint)\nint48lt(integer,bigint)\nint48gt(integer,bigint)\nint48le(integer,bigint)\nint48ge(integer,bigint)\ncash_eq(money,money)\ncash_ne(money,money)\ncash_lt(money,money)\ncash_le(money,money)\ncash_gt(money,money)\ncash_ge(money,money)\nnetwork_eq(inet,inet)\nnetwork_lt(inet,inet)\nnetwork_le(inet,inet)\nnetwork_gt(inet,inet)\nnetwork_ge(inet,inet)\nnetwork_ne(inet,inet)\nnetwork_cmp(inet,inet)\nlseg_eq(lseg,lseg)\nbpchareq(character,character)\nbpcharlt(character,character)\nbpcharle(character,character)\nbpchargt(character,character)\nbpcharge(character,character)\nbpcharne(character,character)\nbpchar_larger(character,character)\nbpchar_smaller(character,character)\nbpcharcmp(character,character)\ndate_eq(date,date)\ndate_lt(date,date)\ndate_le(date,date)\ndate_gt(date,date)\ndate_ge(date,date)\ndate_ne(date,date)\ndate_cmp(date,date)\ntime_lt(time without time zone,time without time zone)\ntime_le(time without time zone,time without time zone)\ntime_gt(time without time zone,time without time zone)\ntime_ge(time without time zone,time without time zone)\ntime_ne(time without time zone,time without time zone)\ntime_cmp(time without time zone,time without time zone)\ntime_eq(time without time zone,time without time zone)\ntimestamptz_eq(timestamp with time zone,timestamp with time zone)\ntimestamptz_ne(timestamp with time zone,timestamp with time zone)\ntimestamptz_lt(timestamp with time zone,timestamp with time zone)\ntimestamptz_le(timestamp with time zone,timestamp with time zone)\ntimestamptz_ge(timestamp with time zone,timestamp with time zone)\ntimestamptz_gt(timestamp with time zone,timestamp with time zone)\ninterval_eq(interval,interval)\ninterval_ne(interval,interval)\ninterval_lt(interval,interval)\ninterval_le(interval,interval)\ninterval_ge(interval,interval)\ninterval_gt(interval,interval)\ncharlt(\"char\",\"char\")\ntidne(tid,tid)\nint8(oid)\ntideq(tid,tid)\ntimestamptz_cmp(timestamp with time zone,timestamp with time zone)\ninterval_cmp(interval,interval)\nxideqint4(xid,integer)\ntimetz_eq(time with time zone,time with time zone)\ntimetz_ne(time with time zone,time with time zone)\ntimetz_lt(time with time zone,time with time zone)\ntimetz_le(time with time zone,time with time zone)\ntimetz_ge(time with time zone,time with time zone)\ntimetz_gt(time with time zone,time with time zone)\ntimetz_cmp(time with time zone,time with time zone)\n\"interval\"(time without time zone)\nname(character varying)\n\"varchar\"(name)\ncircle_eq(circle,circle)\ncircle_ne(circle,circle)\ncircle_lt(circle,circle)\ncircle_gt(circle,circle)\ncircle_le(circle,circle)\ncircle_ge(circle,circle)\nlseg_ne(lseg,lseg)\nlseg_lt(lseg,lseg)\nlseg_le(lseg,lseg)\nlseg_gt(lseg,lseg)\nlseg_ge(lseg,lseg)\nbiteq(bit,bit)\nbitne(bit,bit)\nbitge(bit,bit)\nbitgt(bit,bit)\nbitle(bit,bit)\nbitlt(bit,bit)\nbitcmp(bit,bit)\noidgt(oid,oid)\noidge(oid,oid)\nvarbiteq(bit varying,bit varying)\nvarbitne(bit varying,bit varying)\nvarbitge(bit varying,bit varying)\nvarbitgt(bit varying,bit varying)\nvarbitle(bit varying,bit varying)\nvarbitlt(bit varying,bit varying)\nvarbitcmp(bit varying,bit varying)\nboolle(boolean,boolean)\nboolge(boolean,boolean)\nbtboolcmp(boolean,boolean)\n\"numeric\"(integer)\n\"numeric\"(real)\n\"numeric\"(double precision)\n\"numeric\"(bigint)\n\"numeric\"(smallint)\nint28eq(smallint,bigint)\nint28ne(smallint,bigint)\nint28lt(smallint,bigint)\nint28gt(smallint,bigint)\nint28le(smallint,bigint)\nint28ge(smallint,bigint)\nint82eq(bigint,smallint)\nint82ne(bigint,smallint)\nint82lt(bigint,smallint)\nint82gt(bigint,smallint)\nint82le(bigint,smallint)\nint82ge(bigint,smallint)\nbyteaeq(bytea,bytea)\nbytealt(bytea,bytea)\nbyteale(bytea,bytea)\nbyteagt(bytea,bytea)\nbyteage(bytea,bytea)\nbyteane(bytea,bytea)\nbyteacmp(bytea,bytea)\ntimestamp_cmp(timestamp without time zone,timestamp without time zone)\ntimestamp_eq(timestamp without time zone,timestamp without time zone)\ntimestamp_ne(timestamp without time zone,timestamp without time zone)\ntimestamp_lt(timestamp without time zone,timestamp without time zone)\ntimestamp_le(timestamp without time zone,timestamp without time zone)\ntimestamp_ge(timestamp without time zone,timestamp without time zone)\ntimestamp_gt(timestamp without time zone,timestamp without time zone)\ntext_pattern_lt(text,text)\ntext_pattern_le(text,text)\ntext_pattern_ge(text,text)\ntext_pattern_gt(text,text)\nbttext_pattern_cmp(text,text)\nbpchar_pattern_lt(character,character)\nbpchar_pattern_le(character,character)\nbpchar_pattern_ge(character,character)\nbpchar_pattern_gt(character,character)\nbtbpchar_pattern_cmp(character,character)\nbtint48cmp(integer,bigint)\nbtint84cmp(bigint,integer)\nbtint24cmp(smallint,integer)\nbtint42cmp(integer,smallint)\nbtint28cmp(smallint,bigint)\nbtint82cmp(bigint,smallint)\nbtfloat48cmp(real,double precision)\nbtfloat84cmp(double precision,real)\nmd5(text)\nmd5(bytea)\nbool(integer)\nint4(boolean)\ntidgt(tid,tid)\ntidlt(tid,tid)\ntidge(tid,tid)\ntidle(tid,tid)\nbttidcmp(tid,tid)\nuuid_lt(uuid,uuid)\nuuid_le(uuid,uuid)\nuuid_eq(uuid,uuid)\nuuid_ge(uuid,uuid)\nuuid_gt(uuid,uuid)\nuuid_ne(uuid,uuid)\nuuid_cmp(uuid,uuid)\npg_lsn_lt(pg_lsn,pg_lsn)\npg_lsn_le(pg_lsn,pg_lsn)\npg_lsn_eq(pg_lsn,pg_lsn)\npg_lsn_ge(pg_lsn,pg_lsn)\npg_lsn_gt(pg_lsn,pg_lsn)\npg_lsn_ne(pg_lsn,pg_lsn)\npg_lsn_cmp(pg_lsn,pg_lsn)\nxidneq(xid,xid)\nxidneqint4(xid,integer)\nsha224(bytea)\nsha256(bytea)\nsha384(bytea)\nsha512(bytea)\nstarts_with(text,text)\nmacaddr8_eq(macaddr8,macaddr8)\nmacaddr8_lt(macaddr8,macaddr8)\nmacaddr8_le(macaddr8,macaddr8)\nmacaddr8_gt(macaddr8,macaddr8)\nmacaddr8_ge(macaddr8,macaddr8)\nmacaddr8_ne(macaddr8,macaddr8)\nmacaddr8_cmp(macaddr8,macaddr8)\nmacaddr8(macaddr)\nxid8lt(xid8,xid8)\nxid8gt(xid8,xid8)\nxid8le(xid8,xid8)\nxid8ge(xid8,xid8)\nxid8eq(xid8,xid8)\nxid8ne(xid8,xid8)\nxid8cmp(xid8,xid8)\nuuid_extract_timestamp(uuid)\nuuid_extract_version(uuid)\ncrc32(bytea)\ncrc32c(bytea)\nbytea_larger(bytea,bytea)\nbytea_smaller(bytea,bytea)\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- Check that functions without argument are not marked as leakproof.\nSELECT p1.oid::regprocedure\nFROM pg_proc p1 JOIN pg_namespace pn\n     ON pronamespace = pn.oid\nWHERE nspname = 'pg_catalog' AND proleakproof AND pronargs = 0\nORDER BY 1;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "398d3e3b5b8f4c81795e07655f28036839cc0550",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- OPR_SANITY\n-- Sanity checks for common errors in making operator/procedure system tables:\n-- pg_operator, pg_proc, pg_cast, pg_conversion, pg_aggregate, pg_am,\n-- pg_amop, pg_amproc, pg_opclass, pg_opfamily, pg_index.\n--\n-- Every test failure in this file should be closely inspected.\n-- The description of the failing test should be read carefully before\n-- adjusting the expected output.  In most cases, the queries should\n-- not find *any* matching entries.\n--\n-- NB: we assume the oidjoins test will have caught any dangling links,\n-- that is OID or REGPROC fields that are not zero and do not match some\n-- row in the linked-to table.  However, if we want to enforce that a link\n-- field can't be 0, we have to check it here.\n--\n-- NB: run this test earlier than the create_operator test, because\n-- that test creates some bogus operators...\n\n\n-- **************** pg_proc ****************\n\n-- Look for illegal values in pg_proc fields.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prolang = 0 OR p1.prorettype = 0 OR\n       p1.pronargs < 0 OR\n       p1.pronargdefaults < 0 OR\n       p1.pronargdefaults > p1.pronargs OR\n       array_lower(p1.proargtypes, 1) != 0 OR\n       array_upper(p1.proargtypes, 1) != p1.pronargs-1 OR\n       0::oid = ANY (p1.proargtypes) OR\n       procost <= 0 OR\n       CASE WHEN proretset THEN prorows <= 0 ELSE prorows != 0 END OR\n       prokind NOT IN ('f', 'a', 'w', 'p') OR\n       provolatile NOT IN ('i', 's', 'v') OR\n       proparallel NOT IN ('s', 'r', 'u');\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- prosrc should never be null; it can be empty only if prosqlbody isn't null\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE prosrc IS NULL;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE (prosrc = '' OR prosrc = '-') AND prosqlbody IS NULL;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- proretset should only be set for normal functions\nSELECT p1.oid, p1.proname\nFROM pg_proc AS p1\nWHERE proretset AND prokind != 'f';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- currently, no built-in functions should be SECURITY DEFINER;\n-- this might change in future, but there will probably never be many.\nSELECT p1.oid, p1.proname\nFROM pg_proc AS p1\nWHERE prosecdef\nORDER BY 1;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- pronargdefaults should be 0 iff proargdefaults is null\nSELECT p1.oid, p1.proname\nFROM pg_proc AS p1\nWHERE (pronargdefaults <> 0) != (proargdefaults IS NOT NULL);\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- probin should be non-empty for C functions, null everywhere else\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE prolang = 13 AND (probin IS NULL OR probin = '' OR probin = '-');\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE prolang != 13 AND probin IS NOT NULL;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- Look for conflicting proc definitions (same names and input datatypes).\n-- (This test should be dead code now that we have the unique index\n-- pg_proc_proname_args_nsp_index, but I'll leave it in anyway.)\n\nSELECT p1.oid, p1.proname, p2.oid, p2.proname\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.proname = p2.proname AND\n    p1.pronargs = p2.pronargs AND\n    p1.proargtypes = p2.proargtypes;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- Considering only built-in procs (prolang = 12), look for multiple uses\n-- of the same internal function (ie, matching prosrc fields).  It's OK to\n-- have several entries with different pronames for the same internal function,\n-- but conflicts in the number of arguments and other critical items should\n-- be complained of.  (We don't check data types here; see next query.)\n-- Note: ignore aggregate functions here, since they all point to the same\n-- dummy built-in function.\n\nSELECT p1.oid, p1.proname, p2.oid, p2.proname\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid < p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    (p1.prokind != 'a' OR p2.prokind != 'a') AND\n    (p1.prolang != p2.prolang OR\n     p1.prokind != p2.prokind OR\n     p1.prosecdef != p2.prosecdef OR\n     p1.proleakproof != p2.proleakproof OR\n     p1.proisstrict != p2.proisstrict OR\n     p1.proretset != p2.proretset OR\n     p1.provolatile != p2.provolatile OR\n     p1.pronargs != p2.pronargs);\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- Look for uses of different type OIDs in the argument/result type fields\n-- for different aliases of the same built-in function.\n-- This indicates that the types are being presumed to be binary-equivalent,\n-- or that the built-in function is prepared to deal with different types.\n-- That's not wrong, necessarily, but we make lists of all the types being\n-- so treated.  Note that the expected output of this part of the test will\n-- need to be modified whenever new pairs of types are made binary-equivalent,\n-- or when new polymorphic built-in functions are added!\n-- Note: ignore aggregate functions here, since they all point to the same\n-- dummy built-in function.  Likewise, ignore range and multirange constructor\n-- functions.\n\nSELECT DISTINCT p1.prorettype::regtype, p2.prorettype::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    p1.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p1.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    (p1.prorettype < p2.prorettype)\nORDER BY 1, 2;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nSELECT DISTINCT p1.proargtypes[0]::regtype, p2.proargtypes[0]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    p1.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p1.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    (p1.proargtypes[0] < p2.proargtypes[0])\nORDER BY 1, 2;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nSELECT DISTINCT p1.proargtypes[1]::regtype, p2.proargtypes[1]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    p1.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'range\\\\_constructor_' AND\n    p1.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    p2.prosrc NOT LIKE E'multirange\\\\_constructor_' AND\n    (p1.proargtypes[1] < p2.proargtypes[1])\nORDER BY 1, 2;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nSELECT DISTINCT p1.proargtypes[2]::regtype, p2.proargtypes[2]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[2] < p2.proargtypes[2])\nORDER BY 1, 2;\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nSELECT DISTINCT p1.proargtypes[3]::regtype, p2.proargtypes[3]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[3] < p2.proargtypes[3])\nORDER BY 1, 2;\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nSELECT DISTINCT p1.proargtypes[4]::regtype, p2.proargtypes[4]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[4] < p2.proargtypes[4])\nORDER BY 1, 2;\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nSELECT DISTINCT p1.proargtypes[5]::regtype, p2.proargtypes[5]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[5] < p2.proargtypes[5])\nORDER BY 1, 2;\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\nSELECT DISTINCT p1.proargtypes[6]::regtype, p2.proargtypes[6]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[6] < p2.proargtypes[6])\nORDER BY 1, 2;\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nSELECT DISTINCT p1.proargtypes[7]::regtype, p2.proargtypes[7]::regtype\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p1.oid != p2.oid AND\n    p1.prosrc = p2.prosrc AND\n    p1.prolang = 12 AND p2.prolang = 12 AND\n    p1.prokind != 'a' AND p2.prokind != 'a' AND\n    (p1.proargtypes[7] < p2.proargtypes[7])\nORDER BY 1, 2;\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- Look for functions that return type \"internal\" and do not have any\n-- \"internal\" argument.  Such a function would be a security hole since\n-- it might be used to call an internal function from an SQL command.\n-- As of 7.3 this query should find only internal_in, which is safe because\n-- it always throws an error when called.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype = 'internal'::regtype AND NOT\n    'internal'::regtype = ANY (p1.proargtypes);\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\n-- Look for functions that return a polymorphic type and do not have any\n-- polymorphic argument.  Calls of such functions would be unresolvable\n-- at parse time.  As of 9.6 this query should find only some input functions\n-- and GiST support functions associated with these pseudotypes.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype IN\n    ('anyelement'::regtype, 'anyarray'::regtype, 'anynonarray'::regtype,\n     'anyenum'::regtype)\n  AND NOT\n    ('anyelement'::regtype = ANY (p1.proargtypes) OR\n     'anyarray'::regtype = ANY (p1.proargtypes) OR\n     'anynonarray'::regtype = ANY (p1.proargtypes) OR\n     'anyenum'::regtype = ANY (p1.proargtypes) OR\n     'anyrange'::regtype = ANY (p1.proargtypes) OR\n     'anymultirange'::regtype = ANY (p1.proargtypes))\nORDER BY 2;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n-- anyrange and anymultirange are tighter than the rest, can only resolve\n-- from each other\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype IN ('anyrange'::regtype, 'anymultirange'::regtype)\n  AND NOT\n    ('anyrange'::regtype = ANY (p1.proargtypes) OR\n      'anymultirange'::regtype = ANY (p1.proargtypes))\nORDER BY 2;\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- similarly for the anycompatible family\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype IN\n    ('anycompatible'::regtype, 'anycompatiblearray'::regtype,\n     'anycompatiblenonarray'::regtype)\n  AND NOT\n    ('anycompatible'::regtype = ANY (p1.proargtypes) OR\n     'anycompatiblearray'::regtype = ANY (p1.proargtypes) OR\n     'anycompatiblenonarray'::regtype = ANY (p1.proargtypes) OR\n     'anycompatiblerange'::regtype = ANY (p1.proargtypes))\nORDER BY 2;\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE p1.prorettype = 'anycompatiblerange'::regtype\n  AND NOT\n     'anycompatiblerange'::regtype = ANY (p1.proargtypes)\nORDER BY 2;\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n\n-- Look for functions that accept cstring and are neither datatype input\n-- functions nor encoding conversion functions.  It's almost never a good\n-- idea to use cstring input for a function meant to be called from SQL;\n-- text should be used instead, because cstring lacks suitable casts.\n-- As of 9.6 this query should find only cstring_out and cstring_send.\n-- However, we must manually exclude shell_in, which might or might not be\n-- rejected by the EXISTS clause depending on whether there are currently\n-- any shell types.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE 'cstring'::regtype = ANY (p1.proargtypes)\n    AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typinput = p1.oid)\n    AND NOT EXISTS(SELECT 1 FROM pg_conversion WHERE conproc = p1.oid)\n    AND p1.oid != 'shell_in(cstring)'::regprocedure\nORDER BY 1;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- Likewise, look for functions that return cstring and aren't datatype output\n-- functions nor typmod output functions.\n-- As of 9.6 this query should find only cstring_in and cstring_recv.\n-- However, we must manually exclude shell_out.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE  p1.prorettype = 'cstring'::regtype\n    AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typoutput = p1.oid)\n    AND NOT EXISTS(SELECT 1 FROM pg_type WHERE typmodout = p1.oid)\n    AND p1.oid != 'shell_out(void)'::regprocedure\nORDER BY 1;\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n-- Check for length inconsistencies between the various argument-info arrays.\n\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND\n    array_length(proallargtypes,1) < array_length(proargtypes,1);\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proargmodes IS NOT NULL AND\n    array_length(proargmodes,1) < array_length(proargtypes,1);\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proargnames IS NOT NULL AND\n    array_length(proargnames,1) < array_length(proargtypes,1);\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND proargmodes IS NOT NULL AND\n    array_length(proallargtypes,1) <> array_length(proargmodes,1);\n",
+   "offset": 322
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND proargnames IS NOT NULL AND\n    array_length(proallargtypes,1) <> array_length(proargnames,1);\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1\nWHERE proargmodes IS NOT NULL AND proargnames IS NOT NULL AND\n    array_length(proargmodes,1) <> array_length(proargnames,1);\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- Check that proallargtypes matches proargtypes\nSELECT p1.oid, p1.proname, p1.proargtypes, p1.proallargtypes, p1.proargmodes\nFROM pg_proc as p1\nWHERE proallargtypes IS NOT NULL AND\n  ARRAY(SELECT unnest(proargtypes)) <>\n  ARRAY(SELECT proallargtypes[i]\n        FROM generate_series(1, array_length(proallargtypes, 1)) g(i)\n        WHERE proargmodes IS NULL OR proargmodes[i] IN ('i', 'b', 'v'));\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- Check for type of the variadic array parameter's elements.\n-- provariadic should be ANYOID if the type of the last element is ANYOID,\n-- ANYELEMENTOID if the type of the last element is ANYARRAYOID,\n-- ANYCOMPATIBLEOID if the type of the last element is ANYCOMPATIBLEARRAYOID,\n-- and otherwise the element type corresponding to the array type.\n\nSELECT oid::regprocedure, provariadic::regtype, proargtypes::regtype[]\nFROM pg_proc\nWHERE provariadic != 0\nAND case proargtypes[array_length(proargtypes, 1)-1]\n\tWHEN '\"any\"'::regtype THEN '\"any\"'::regtype\n\tWHEN 'anyarray'::regtype THEN 'anyelement'::regtype\n\tWHEN 'anycompatiblearray'::regtype THEN 'anycompatible'::regtype\n\tELSE (SELECT t.oid\n\t\t  FROM pg_type t\n\t\t  WHERE t.typarray = proargtypes[array_length(proargtypes, 1)-1])\n\tEND  != provariadic;\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\n-- Check that all and only those functions with a variadic type have\n-- a variadic argument.\nSELECT oid::regprocedure, proargmodes, provariadic\nFROM pg_proc\nWHERE (proargmodes IS NOT NULL AND 'v' = any(proargmodes))\n    IS DISTINCT FROM\n    (provariadic != 0);\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- Check for prosupport functions with the wrong signature\nSELECT p1.oid, p1.proname, p2.oid, p2.proname\nFROM pg_proc AS p1, pg_proc AS p2\nWHERE p2.oid = p1.prosupport AND\n    (p2.prorettype != 'internal'::regtype OR p2.proretset OR p2.pronargs != 1\n     OR p2.proargtypes[0] != 'internal'::regtype);\n",
+   "offset": 372
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n-- Insist that all built-in pg_proc entries have descriptions\nSELECT p1.oid, p1.proname\nFROM pg_proc as p1 LEFT JOIN pg_description as d\n     ON p1.tableoid = d.classoid and p1.oid = d.objoid and d.objsubid = 0\nWHERE d.classoid IS NULL AND p1.oid <= 9999;\n",
+   "offset": 379
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- List of built-in leakproof functions\n--\n-- Leakproof functions should only be added after carefully\n-- scrutinizing all possibly executed codepaths for possible\n-- information leaks. Don't add functions here unless you know what a\n-- leakproof function is. If unsure, don't mark it as such.\n\n-- temporarily disable fancy output, so catalog changes create less diff noise\n\\a\\t\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nSELECT p1.oid::regprocedure\nFROM pg_proc p1 JOIN pg_namespace pn\n     ON pronamespace = pn.oid\nWHERE nspname = 'pg_catalog' AND proleakproof\nORDER BY 1;\n",
+   "offset": 395
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- Check that functions without argument are not marked as leakproof.\nSELECT p1.oid::regprocedure\nFROM pg_proc p1 JOIN pg_namespace pn\n     ON pronamespace = pn.oid\nWHERE nspname = 'pg_catalog' AND proleakproof AND pronargs = 0\nORDER BY 1;\n",
+   "offset": 401
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/opr_sanity.out\", \"first_judged_line\": 401, \"judged_steps\": [39], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [], \"setup_files\": [], \"steps_lines\": [1, 407], \"test_file\": \"src/test/regress/sql/opr_sanity.sql\", \"unechoed_steps\": []}"
+}

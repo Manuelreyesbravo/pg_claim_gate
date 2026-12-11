@@ -1,0 +1,2245 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-9d3e094f12cc",
+ "source": {
+  "kind": "git",
+  "commit": "9d3e094f12cce57a477c3df92f411b2fae816b60",
+  "date": "2026-04-22T10:32:10+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Allow ALTER INDEX .. ATTACH PARTITION to validate a parent index",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- Creating an index on a partitioned table makes the partitions\n-- automatically get the index\ncreate table idxpart (a int, b int, c text) partition by range (a);\n",
+   "\n-- relhassubclass of a partitioned index is false before creating any partition.\n-- It will be set after the first partition is created.\ncreate index idxpart_idx on idxpart (a);\n",
+   "select relhassubclass from pg_class where relname = 'idxpart_idx';\n",
+   "\n-- Check that partitioned indexes are present in pg_indexes.\nselect indexdef from pg_indexes where indexname like 'idxpart_idx%';\n",
+   "drop index idxpart_idx;\n",
+   "\ncreate table idxpart1 partition of idxpart for values from (0) to (10);\n",
+   "create table idxpart2 partition of idxpart for values from (10) to (100)\n\tpartition by range (b);\n",
+   "create table idxpart21 partition of idxpart2 for values from (0) to (100);\n",
+   "\n-- Even with partitions, relhassubclass should not be set if a partitioned\n-- index is created only on the parent.\ncreate index idxpart_idx on only idxpart(a);\n",
+   "select relhassubclass from pg_class where relname = 'idxpart_idx';\n",
+   "drop index idxpart_idx;\n",
+   "\ncreate index on idxpart (a);\n",
+   "select relname, relkind, relhassubclass, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "drop table idxpart;\n",
+   "\n-- Some unsupported features\ncreate table idxpart (a int, b int, c text) partition by range (a);\n",
+   "create table idxpart1 partition of idxpart for values from (0) to (10);\n",
+   "create index concurrently on idxpart (a);\n",
+   "drop table idxpart;\n",
+   "\n-- Verify bugfix with query on indexed partitioned table with no partitions\n-- https://postgr.es/m/20180124162006.pmapfiznhgngwtjf@alvherre.pgsql\nCREATE TABLE idxpart (col1 INT) PARTITION BY RANGE (col1);\n",
+   "CREATE INDEX ON idxpart (col1);\n",
+   "CREATE TABLE idxpart_two (col2 INT);\n",
+   "SELECT col2 FROM idxpart_two fk LEFT OUTER JOIN idxpart pk ON (col1 = col2);\n",
+   "DROP table idxpart, idxpart_two;\n",
+   "\n-- Verify bugfix with index rewrite on ALTER TABLE / SET DATA TYPE\n-- https://postgr.es/m/CAKcux6mxNCGsgATwf5CGMF8g4WSupCXicCVMeKUTuWbyxHOMsQ@mail.gmail.com\nCREATE TABLE idxpart (a INT, b TEXT, c INT) PARTITION BY RANGE(a);\n",
+   "CREATE TABLE idxpart1 PARTITION OF idxpart FOR VALUES FROM (MINVALUE) TO (MAXVALUE);\n",
+   "CREATE INDEX partidx_abc_idx ON idxpart (a, b, c);\n",
+   "INSERT INTO idxpart (a, b, c) SELECT i, i, i FROM generate_series(1, 50) i;\n",
+   "ALTER TABLE idxpart ALTER COLUMN c TYPE numeric;\n",
+   "DROP TABLE idxpart;\n",
+   "\n-- If a table without index is attached as partition to a table with\n-- an index, the index is automatically created\ncreate table idxpart (a int, b int, c text) partition by range (a);\n",
+   "create index idxparti on idxpart (a);\n",
+   "create index idxparti2 on idxpart (b, c);\n",
+   "create table idxpart1 (like idxpart);\n",
+   "\\d idxpart1\n",
+   "alter table idxpart attach partition idxpart1 for values from (0) to (10);\n",
+   "\\d idxpart1\n",
+   "\\d+ idxpart1_a_idx\n",
+   "\\d+ idxpart1_b_c_idx\n",
+   "\n-- Forbid ALTER TABLE when attaching or detaching an index to a partition.\ncreate index idxpart_c on only idxpart (c);\n",
+   "create index idxpart1_c on idxpart1 (c);\n",
+   "alter table idxpart_c attach partition idxpart1_c for values from (10) to (20);\n",
+   "alter index idxpart_c attach partition idxpart1_c;\n",
+   "select relname, relpartbound from pg_class\n  where relname in ('idxpart_c', 'idxpart1_c')\n  order by relname;\n",
+   "alter table idxpart_c detach partition idxpart1_c;\n",
+   "drop table idxpart;\n",
+   "\n-- If a partition already has an index, don't create a duplicative one\ncreate table idxpart (a int, b int) partition by range (a, b);\n",
+   "create table idxpart1 partition of idxpart for values from (0, 0) to (10, 10);\n",
+   "create index on idxpart1 (a, b);\n",
+   "create index on idxpart (a, b);\n",
+   "\\d idxpart1\n",
+   "select relname, relkind, relhassubclass, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "drop table idxpart;\n",
+   "\n-- DROP behavior for partitioned indexes\ncreate table idxpart (a int) partition by range (a);\n",
+   "create index on idxpart (a);\n",
+   "create table idxpart1 partition of idxpart for values from (0) to (10);\n",
+   "drop index idxpart1_a_idx;\t-- no way\n",
+   "drop index concurrently idxpart_a_idx;\t-- unsupported\n",
+   "drop index idxpart_a_idx;\t-- both indexes go away\n",
+   "select relname, relkind from pg_class\n  where relname like 'idxpart%' order by relname;\n",
+   "create index on idxpart (a);\n",
+   "drop table idxpart1;\t\t-- the index on partition goes away too\n",
+   "select relname, relkind from pg_class\n  where relname like 'idxpart%' order by relname;\n",
+   "drop table idxpart;\n",
+   "\n-- DROP behavior with temporary partitioned indexes\ncreate temp table idxpart_temp (a int) partition by range (a);\n",
+   "create index on idxpart_temp(a);\n",
+   "create temp table idxpart1_temp partition of idxpart_temp\n  for values from (0) to (10);\n",
+   "drop index idxpart1_temp_a_idx; -- error\n",
+   "-- non-concurrent drop is enforced here, so it is a valid case.\ndrop index concurrently idxpart_temp_a_idx;\n",
+   "select relname, relkind from pg_class\n  where relname like 'idxpart_temp%' order by relname;\n",
+   "drop table idxpart_temp;\n",
+   "\n-- ALTER INDEX .. ATTACH, error cases\ncreate table idxpart (a int, b int) partition by range (a, b);\n",
+   "create table idxpart1 partition of idxpart for values from (0, 0) to (10, 10);\n",
+   "create index idxpart_a_b_idx on only idxpart (a, b);\n",
+   "create index idxpart1_a_b_idx on idxpart1 (a, b);\n",
+   "create index idxpart1_tst1 on idxpart1 (b, a);\n",
+   "create index idxpart1_tst2 on idxpart1 using hash (a);\n",
+   "create index idxpart1_tst3 on idxpart1 (a, b) where a > 10;\n",
+   "\nalter index idxpart attach partition idxpart1;\n",
+   "alter index idxpart_a_b_idx attach partition idxpart1;\n",
+   "alter index idxpart_a_b_idx attach partition idxpart_a_b_idx;\n",
+   "alter index idxpart_a_b_idx attach partition idxpart1_b_idx;\n",
+   "alter index idxpart_a_b_idx attach partition idxpart1_tst1;\n",
+   "alter index idxpart_a_b_idx attach partition idxpart1_tst2;\n",
+   "alter index idxpart_a_b_idx attach partition idxpart1_tst3;\n",
+   "-- OK\nalter index idxpart_a_b_idx attach partition idxpart1_a_b_idx;\n",
+   "alter index idxpart_a_b_idx attach partition idxpart1_a_b_idx; -- quiet\n",
+   "\n-- reject dupe\ncreate index idxpart1_2_a_b on idxpart1 (a, b);\n",
+   "alter index idxpart_a_b_idx attach partition idxpart1_2_a_b;\n",
+   "drop table idxpart;\n",
+   "-- make sure everything's gone\nselect indexrelid::regclass, indrelid::regclass\n  from pg_index where indexrelid::regclass::text like 'idxpart%';\n",
+   "\n-- Don't auto-attach incompatible indexes\ncreate table idxpart (a int, b int) partition by range (a);\n",
+   "create table idxpart1 (a int, b int);\n",
+   "create index on idxpart1 using hash (a);\n",
+   "create index on idxpart1 (a) where b > 1;\n",
+   "create index on idxpart1 ((a + 0));\n",
+   "create index on idxpart1 (a, a);\n",
+   "create index on idxpart (a);\n",
+   "alter table idxpart attach partition idxpart1 for values from (0) to (1000);\n",
+   "\\d idxpart1\n",
+   "drop table idxpart;\n",
+   "\n-- If CREATE INDEX ONLY, don't create indexes on partitions; and existing\n-- indexes on partitions don't change parent.  ALTER INDEX ATTACH can change\n-- the parent after the fact.\ncreate table idxpart (a int) partition by range (a);\n",
+   "create table idxpart1 partition of idxpart for values from (0) to (100);\n",
+   "create table idxpart2 partition of idxpart for values from (100) to (1000)\n  partition by range (a);\n",
+   "create table idxpart21 partition of idxpart2 for values from (100) to (200);\n",
+   "create table idxpart22 partition of idxpart2 for values from (200) to (300);\n",
+   "create index on idxpart22 (a);\n",
+   "create index on only idxpart2 (a);\n",
+   "create index on idxpart (a);\n",
+   "-- Here we expect that idxpart1 and idxpart2 have a new index, but idxpart21\n-- does not; also, idxpart22 is not attached.\n\\d idxpart1\n",
+   "\\d idxpart2\n",
+   "\\d idxpart21\n",
+   "select indexrelid::regclass, indrelid::regclass, inhparent::regclass\n  from pg_index idx left join pg_inherits inh on (idx.indexrelid = inh.inhrelid)\nwhere indexrelid::regclass::text like 'idxpart%'\n  order by indexrelid::regclass::text collate \"C\";\n",
+   "alter index idxpart2_a_idx attach partition idxpart22_a_idx;\n",
+   "select indexrelid::regclass, indrelid::regclass, inhparent::regclass\n  from pg_index idx left join pg_inherits inh on (idx.indexrelid = inh.inhrelid)\nwhere indexrelid::regclass::text like 'idxpart%'\n  order by indexrelid::regclass::text collate \"C\";\n",
+   "-- attaching idxpart22 is not enough to set idxpart22_a_idx valid ...\nalter index idxpart2_a_idx attach partition idxpart22_a_idx;\n",
+   "\\d idxpart2\n",
+   "-- ... but this one is.\ncreate index on idxpart21 (a);\n",
+   "alter index idxpart2_a_idx attach partition idxpart21_a_idx;\n",
+   "\\d idxpart2\n",
+   "drop table idxpart;\n",
+   "\n-- When a table is attached a partition and it already has an index, a\n-- duplicate index should not get created, but rather the index becomes\n-- attached to the parent's index.\ncreate table idxpart (a int, b int, c text, d bool) partition by range (a);\n",
+   "create index idxparti on idxpart (a);\n",
+   "create index idxparti2 on idxpart (b, c);\n",
+   "create table idxpart1 (like idxpart including indexes);\n",
+   "\\d idxpart1\n",
+   "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "alter table idxpart attach partition idxpart1 for values from (0) to (10);\n",
+   "\\d idxpart1\n",
+   "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "-- While here, also check matching when creating an index after the fact.\ncreate index on idxpart1 ((a+b)) where d = true;\n",
+   "\\d idxpart1\n",
+   "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "create index idxparti3 on idxpart ((a+b)) where d = true;\n",
+   "\\d idxpart1\n",
+   "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "drop table idxpart;\n",
+   "\n-- Verify that attaching an invalid index does not mark the parent index valid.\n-- On the other hand, attaching a valid index marks not only its direct\n-- ancestor valid, but also any indirect ancestor that was only missing the one\n-- that was just made valid\ncreate table idxpart (a int, b int) partition by range (a);\n",
+   "create table idxpart1 partition of idxpart for values from (1) to (1000) partition by range (a);\n",
+   "create table idxpart11 partition of idxpart1 for values from (1) to (100);\n",
+   "create index on only idxpart1 (a);\n",
+   "create index on only idxpart (a);\n",
+   "-- this results in two invalid indexes:\nselect relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "-- idxpart1_a_idx is not valid, so idxpart_a_idx should not become valid:\nalter index idxpart_a_idx attach partition idxpart1_a_idx;\n",
+   "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "-- after creating and attaching this, both idxpart1_a_idx and idxpart_a_idx\n-- should become valid\ncreate index on idxpart11 (a);\n",
+   "alter index idxpart1_a_idx attach partition idxpart11_a_idx;\n",
+   "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "drop table idxpart;\n",
+   "\n-- Verify that re-attaching an already-attached partition index can\n-- validate the parent index if it was still invalid, including\n-- indirect ancestors in subpartitions.\ncreate table idxpart (a int, b int) partition by range (a);\n",
+   "create table idxpart1 partition of idxpart for values from (0) to (1000) partition by range (a);\n",
+   "create table idxpart11 partition of idxpart1 for values from (0) to (500);\n",
+   "-- Partitioned table with no partitions\ncreate table idxpart2 partition of idxpart for values from (1000) to (2000) partition by range (a);\n",
+   "-- create parent indexes\ncreate index on only idxpart ((a/b));\n",
+   "create index on only idxpart1 ((a/b));\n",
+   "create index on only idxpart2 ((a/b));\n",
+   "-- fail, leaves behind an invalid index on the leaf partition\ninsert into idxpart11 values (1, 0);\n",
+   "create index concurrently on idxpart11 ((a/b));\n",
+   "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "-- attach the indexes; parents stay invalid\nalter index idxpart1_expr_idx attach partition idxpart11_expr_idx;\n",
+   "alter index idxpart_expr_idx attach partition idxpart1_expr_idx;\n",
+   "alter index idxpart_expr_idx attach partition idxpart2_expr_idx;\n",
+   "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "-- fix the index on the leaf partition\ndelete from idxpart11 where b = 0;\n",
+   "reindex index concurrently idxpart11_expr_idx;\n",
+   "-- reattach the leaf partition index; parents should now be valid\nalter index idxpart1_expr_idx attach partition idxpart11_expr_idx;\n",
+   "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "drop table idxpart;\n",
+   "\n-- Verify that re-attaching does not validate the parent when another\n-- child index is still invalid.\ncreate table idxpart (a int, b int) partition by range (a);\n",
+   "create table idxpart1 partition of idxpart for values from (0) to (500);\n",
+   "create table idxpart2 partition of idxpart for values from (500) to (1000);\n",
+   "create index on only idxpart ((a/b));\n",
+   "-- create invalid indexes on both children\ninsert into idxpart1 values (1, 0);\n",
+   "insert into idxpart2 values (501, 0);\n",
+   "create index concurrently on idxpart1 ((a/b));\n",
+   "create index concurrently on idxpart2 ((a/b));\n",
+   "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "-- attach both; parent stays invalid\nalter index idxpart_expr_idx attach partition idxpart1_expr_idx;\n",
+   "alter index idxpart_expr_idx attach partition idxpart2_expr_idx;\n",
+   "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "-- fix only idxpart1's index, leave idxpart2's still invalid\ndelete from idxpart1 where b = 0;\n",
+   "reindex index concurrently idxpart1_expr_idx;\n",
+   "-- re-attach the fixed child; parent should stay invalid\nalter index idxpart_expr_idx attach partition idxpart1_expr_idx;\n",
+   "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "drop table idxpart;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "indexing"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- Creating an index on a partitioned table makes the partitions\n-- automatically get the index\ncreate table idxpart (a int, b int, c text) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- relhassubclass of a partitioned index is false before creating any partition.\n-- It will be set after the first partition is created.\ncreate index idxpart_idx on idxpart (a);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "select relhassubclass from pg_class where relname = 'idxpart_idx';\n relhassubclass \n----------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- Check that partitioned indexes are present in pg_indexes.\nselect indexdef from pg_indexes where indexname like 'idxpart_idx%';\n                            indexdef                             \n-----------------------------------------------------------------\n CREATE INDEX idxpart_idx ON ONLY public.idxpart USING btree (a)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "drop index idxpart_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "create table idxpart1 partition of idxpart for values from (0) to (10);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "create table idxpart2 partition of idxpart for values from (10) to (100)\n\tpartition by range (b);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "create table idxpart21 partition of idxpart2 for values from (0) to (100);\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- Even with partitions, relhassubclass should not be set if a partitioned\n-- index is created only on the parent.\ncreate index idxpart_idx on only idxpart(a);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "select relhassubclass from pg_class where relname = 'idxpart_idx';\n relhassubclass \n----------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "drop index idxpart_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "create index on idxpart (a);\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "select relname, relkind, relhassubclass, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n     relname     | relkind | relhassubclass |   inhparent    \n-----------------+---------+----------------+----------------\n idxpart         | p       | t              | \n idxpart1        | r       | f              | \n idxpart1_a_idx  | i       | f              | idxpart_a_idx\n idxpart2        | p       | t              | \n idxpart21       | r       | f              | \n idxpart21_a_idx | i       | f              | idxpart2_a_idx\n idxpart2_a_idx  | I       | t              | idxpart_a_idx\n idxpart_a_idx   | I       | t              | \n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- Some unsupported features\ncreate table idxpart (a int, b int, c text) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "create table idxpart1 partition of idxpart for values from (0) to (10);\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "create index concurrently on idxpart (a);\nERROR:  cannot create index on partitioned table \"idxpart\" concurrently\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- Verify bugfix with query on indexed partitioned table with no partitions\n-- https://postgr.es/m/20180124162006.pmapfiznhgngwtjf@alvherre.pgsql\nCREATE TABLE idxpart (col1 INT) PARTITION BY RANGE (col1);\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "CREATE INDEX ON idxpart (col1);\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "CREATE TABLE idxpart_two (col2 INT);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT col2 FROM idxpart_two fk LEFT OUTER JOIN idxpart pk ON (col1 = col2);\n col2 \n------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "DROP table idxpart, idxpart_two;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- Verify bugfix with index rewrite on ALTER TABLE / SET DATA TYPE\n-- https://postgr.es/m/CAKcux6mxNCGsgATwf5CGMF8g4WSupCXicCVMeKUTuWbyxHOMsQ@mail.gmail.com\nCREATE TABLE idxpart (a INT, b TEXT, c INT) PARTITION BY RANGE(a);\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "CREATE TABLE idxpart1 PARTITION OF idxpart FOR VALUES FROM (MINVALUE) TO (MAXVALUE);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "CREATE INDEX partidx_abc_idx ON idxpart (a, b, c);\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "INSERT INTO idxpart (a, b, c) SELECT i, i, i FROM generate_series(1, 50) i;\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "ALTER TABLE idxpart ALTER COLUMN c TYPE numeric;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "DROP TABLE idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- If a table without index is attached as partition to a table with\n-- an index, the index is automatically created\ncreate table idxpart (a int, b int, c text) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "create index idxparti on idxpart (a);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "create index idxparti2 on idxpart (b, c);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "create table idxpart1 (like idxpart);\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "\\d idxpart1\n              Table \"public.idxpart1\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \n b      | integer |           |          | \n c      | text    |           |          | \n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "alter table idxpart attach partition idxpart1 for values from (0) to (10);\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "\\d idxpart1\n              Table \"public.idxpart1\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \n b      | integer |           |          | \n c      | text    |           |          | \nPartition of: idxpart FOR VALUES FROM (0) TO (10)\nIndexes:\n    \"idxpart1_a_idx\" btree (a)\n    \"idxpart1_b_c_idx\" btree (b, c)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "\\d+ idxpart1_a_idx\n                 Index \"public.idxpart1_a_idx\"\n Column |  Type   | Key? | Definition | Storage | Stats target \n--------+---------+------+------------+---------+--------------\n a      | integer | yes  | a          | plain   | \nPartition of: idxparti \nNo partition constraint\nbtree, for table \"public.idxpart1\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "\\d+ idxpart1_b_c_idx\n                Index \"public.idxpart1_b_c_idx\"\n Column |  Type   | Key? | Definition | Storage  | Stats target \n--------+---------+------+------------+----------+--------------\n b      | integer | yes  | b          | plain    | \n c      | text    | yes  | c          | extended | \nPartition of: idxparti2 \nNo partition constraint\nbtree, for table \"public.idxpart1\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- Forbid ALTER TABLE when attaching or detaching an index to a partition.\ncreate index idxpart_c on only idxpart (c);\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "create index idxpart1_c on idxpart1 (c);\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "alter table idxpart_c attach partition idxpart1_c for values from (10) to (20);\nERROR:  \"idxpart_c\" is not a partitioned table\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "alter index idxpart_c attach partition idxpart1_c;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "select relname, relpartbound from pg_class\n  where relname in ('idxpart_c', 'idxpart1_c')\n  order by relname;\n  relname   | relpartbound \n------------+--------------\n idxpart1_c | \n idxpart_c  | \n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "alter table idxpart_c detach partition idxpart1_c;\nERROR:  ALTER action DETACH PARTITION cannot be performed on relation \"idxpart_c\"\nDETAIL:  This operation is not supported for partitioned indexes.\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- If a partition already has an index, don't create a duplicative one\ncreate table idxpart (a int, b int) partition by range (a, b);\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "create table idxpart1 partition of idxpart for values from (0, 0) to (10, 10);\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "create index on idxpart1 (a, b);\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "create index on idxpart (a, b);\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "\\d idxpart1\n              Table \"public.idxpart1\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \n b      | integer |           |          | \nPartition of: idxpart FOR VALUES FROM (0, 0) TO (10, 10)\nIndexes:\n    \"idxpart1_a_b_idx\" btree (a, b)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "select relname, relkind, relhassubclass, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n     relname      | relkind | relhassubclass |    inhparent    \n------------------+---------+----------------+-----------------\n idxpart          | p       | t              | \n idxpart1         | r       | f              | \n idxpart1_a_b_idx | i       | f              | idxpart_a_b_idx\n idxpart_a_b_idx  | I       | t              | \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- DROP behavior for partitioned indexes\ncreate table idxpart (a int) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "create index on idxpart (a);\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "create table idxpart1 partition of idxpart for values from (0) to (10);\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "drop index idxpart1_a_idx;\t-- no way\nERROR:  cannot drop index idxpart1_a_idx because index idxpart_a_idx requires it\nHINT:  You can drop index idxpart_a_idx instead.\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "drop index concurrently idxpart_a_idx;\t-- unsupported\nERROR:  cannot drop partitioned index \"idxpart_a_idx\" concurrently\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "drop index idxpart_a_idx;\t-- both indexes go away\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "select relname, relkind from pg_class\n  where relname like 'idxpart%' order by relname;\n relname  | relkind \n----------+---------\n idxpart  | p\n idxpart1 | r\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "create index on idxpart (a);\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "drop table idxpart1;\t\t-- the index on partition goes away too\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "select relname, relkind from pg_class\n  where relname like 'idxpart%' order by relname;\n    relname    | relkind \n---------------+---------\n idxpart       | p\n idxpart_a_idx | I\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "-- DROP behavior with temporary partitioned indexes\ncreate temp table idxpart_temp (a int) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "create index on idxpart_temp(a);\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "create temp table idxpart1_temp partition of idxpart_temp\n  for values from (0) to (10);\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "drop index idxpart1_temp_a_idx; -- error\nERROR:  cannot drop index idxpart1_temp_a_idx because index idxpart_temp_a_idx requires it\nHINT:  You can drop index idxpart_temp_a_idx instead.\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "-- non-concurrent drop is enforced here, so it is a valid case.\ndrop index concurrently idxpart_temp_a_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "select relname, relkind from pg_class\n  where relname like 'idxpart_temp%' order by relname;\n   relname    | relkind \n--------------+---------\n idxpart_temp | p\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "drop table idxpart_temp;\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "-- ALTER INDEX .. ATTACH, error cases\ncreate table idxpart (a int, b int) partition by range (a, b);\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "create table idxpart1 partition of idxpart for values from (0, 0) to (10, 10);\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "create index idxpart_a_b_idx on only idxpart (a, b);\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "create index idxpart1_a_b_idx on idxpart1 (a, b);\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "create index idxpart1_tst1 on idxpart1 (b, a);\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "create index idxpart1_tst2 on idxpart1 using hash (a);\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "create index idxpart1_tst3 on idxpart1 (a, b) where a > 10;\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "alter index idxpart attach partition idxpart1;\nERROR:  \"idxpart\" is not an index\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "alter index idxpart_a_b_idx attach partition idxpart1;\nERROR:  \"idxpart1\" is not an index\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "alter index idxpart_a_b_idx attach partition idxpart_a_b_idx;\nERROR:  cannot attach index \"idxpart_a_b_idx\" as a partition of index \"idxpart_a_b_idx\"\nDETAIL:  Index \"idxpart_a_b_idx\" is not an index on any partition of table \"idxpart\".\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "alter index idxpart_a_b_idx attach partition idxpart1_b_idx;\nERROR:  relation \"idxpart1_b_idx\" does not exist\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "alter index idxpart_a_b_idx attach partition idxpart1_tst1;\nERROR:  cannot attach index \"idxpart1_tst1\" as a partition of index \"idxpart_a_b_idx\"\nDETAIL:  The index definitions do not match.\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "alter index idxpart_a_b_idx attach partition idxpart1_tst2;\nERROR:  cannot attach index \"idxpart1_tst2\" as a partition of index \"idxpart_a_b_idx\"\nDETAIL:  The index definitions do not match.\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "alter index idxpart_a_b_idx attach partition idxpart1_tst3;\nERROR:  cannot attach index \"idxpart1_tst3\" as a partition of index \"idxpart_a_b_idx\"\nDETAIL:  The index definitions do not match.\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "-- OK\nalter index idxpart_a_b_idx attach partition idxpart1_a_b_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "alter index idxpart_a_b_idx attach partition idxpart1_a_b_idx; -- quiet\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "-- reject dupe\ncreate index idxpart1_2_a_b on idxpart1 (a, b);\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "alter index idxpart_a_b_idx attach partition idxpart1_2_a_b;\nERROR:  cannot attach index \"idxpart1_2_a_b\" as a partition of index \"idxpart_a_b_idx\"\nDETAIL:  Another index \"idxpart1_a_b_idx\" is already attached for partition \"idxpart1\".\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "-- make sure everything's gone\nselect indexrelid::regclass, indrelid::regclass\n  from pg_index where indexrelid::regclass::text like 'idxpart%';\n indexrelid | indrelid \n------------+----------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "-- Don't auto-attach incompatible indexes\ncreate table idxpart (a int, b int) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "create table idxpart1 (a int, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "create index on idxpart1 using hash (a);\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "create index on idxpart1 (a) where b > 1;\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "create index on idxpart1 ((a + 0));\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "create index on idxpart1 (a, a);\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "create index on idxpart (a);\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "alter table idxpart attach partition idxpart1 for values from (0) to (1000);\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "\\d idxpart1\n              Table \"public.idxpart1\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \n b      | integer |           |          | \nPartition of: idxpart FOR VALUES FROM (0) TO (1000)\nIndexes:\n    \"idxpart1_a_a1_idx\" btree (a, a)\n    \"idxpart1_a_idx\" hash (a)\n    \"idxpart1_a_idx1\" btree (a) WHERE b > 1\n    \"idxpart1_a_idx2\" btree (a)\n    \"idxpart1_expr_idx\" btree ((a + 0))\n\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "-- If CREATE INDEX ONLY, don't create indexes on partitions; and existing\n-- indexes on partitions don't change parent.  ALTER INDEX ATTACH can change\n-- the parent after the fact.\ncreate table idxpart (a int) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "create table idxpart1 partition of idxpart for values from (0) to (100);\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "create table idxpart2 partition of idxpart for values from (100) to (1000)\n  partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "create table idxpart21 partition of idxpart2 for values from (100) to (200);\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "create table idxpart22 partition of idxpart2 for values from (200) to (300);\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "create index on idxpart22 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "create index on only idxpart2 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "create index on idxpart (a);\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "-- Here we expect that idxpart1 and idxpart2 have a new index, but idxpart21\n-- does not; also, idxpart22 is not attached.\n\\d idxpart1\n              Table \"public.idxpart1\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \nPartition of: idxpart FOR VALUES FROM (0) TO (100)\nIndexes:\n    \"idxpart1_a_idx\" btree (a)\n\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "\\d idxpart2\n        Partitioned table \"public.idxpart2\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \nPartition of: idxpart FOR VALUES FROM (100) TO (1000)\nPartition key: RANGE (a)\nIndexes:\n    \"idxpart2_a_idx\" btree (a) INVALID\nNumber of partitions: 2 (Use \\d+ to list them.)\n\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "\\d idxpart21\n             Table \"public.idxpart21\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \nPartition of: idxpart2 FOR VALUES FROM (100) TO (200)\n\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "select indexrelid::regclass, indrelid::regclass, inhparent::regclass\n  from pg_index idx left join pg_inherits inh on (idx.indexrelid = inh.inhrelid)\nwhere indexrelid::regclass::text like 'idxpart%'\n  order by indexrelid::regclass::text collate \"C\";\n   indexrelid    | indrelid  |   inhparent   \n-----------------+-----------+---------------\n idxpart1_a_idx  | idxpart1  | idxpart_a_idx\n idxpart22_a_idx | idxpart22 | \n idxpart2_a_idx  | idxpart2  | idxpart_a_idx\n idxpart_a_idx   | idxpart   | \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "alter index idxpart2_a_idx attach partition idxpart22_a_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "select indexrelid::regclass, indrelid::regclass, inhparent::regclass\n  from pg_index idx left join pg_inherits inh on (idx.indexrelid = inh.inhrelid)\nwhere indexrelid::regclass::text like 'idxpart%'\n  order by indexrelid::regclass::text collate \"C\";\n   indexrelid    | indrelid  |   inhparent    \n-----------------+-----------+----------------\n idxpart1_a_idx  | idxpart1  | idxpart_a_idx\n idxpart22_a_idx | idxpart22 | idxpart2_a_idx\n idxpart2_a_idx  | idxpart2  | idxpart_a_idx\n idxpart_a_idx   | idxpart   | \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "-- attaching idxpart22 is not enough to set idxpart22_a_idx valid ...\nalter index idxpart2_a_idx attach partition idxpart22_a_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "\\d idxpart2\n        Partitioned table \"public.idxpart2\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \nPartition of: idxpart FOR VALUES FROM (100) TO (1000)\nPartition key: RANGE (a)\nIndexes:\n    \"idxpart2_a_idx\" btree (a) INVALID\nNumber of partitions: 2 (Use \\d+ to list them.)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "-- ... but this one is.\ncreate index on idxpart21 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "alter index idxpart2_a_idx attach partition idxpart21_a_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "\\d idxpart2\n        Partitioned table \"public.idxpart2\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \nPartition of: idxpart FOR VALUES FROM (100) TO (1000)\nPartition key: RANGE (a)\nIndexes:\n    \"idxpart2_a_idx\" btree (a)\nNumber of partitions: 2 (Use \\d+ to list them.)\n\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "-- When a table is attached a partition and it already has an index, a\n-- duplicate index should not get created, but rather the index becomes\n-- attached to the parent's index.\ncreate table idxpart (a int, b int, c text, d bool) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "create index idxparti on idxpart (a);\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "create index idxparti2 on idxpart (b, c);\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "create table idxpart1 (like idxpart including indexes);\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "\\d idxpart1\n              Table \"public.idxpart1\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \n b      | integer |           |          | \n c      | text    |           |          | \n d      | boolean |           |          | \nIndexes:\n    \"idxpart1_a_idx\" btree (a)\n    \"idxpart1_b_c_idx\" btree (b, c)\n\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n     relname      | relkind | inhparent \n------------------+---------+-----------\n idxpart          | p       | \n idxpart1         | r       | \n idxpart1_a_idx   | i       | \n idxpart1_b_c_idx | i       | \n idxparti         | I       | \n idxparti2        | I       | \n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "alter table idxpart attach partition idxpart1 for values from (0) to (10);\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "\\d idxpart1\n              Table \"public.idxpart1\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \n b      | integer |           |          | \n c      | text    |           |          | \n d      | boolean |           |          | \nPartition of: idxpart FOR VALUES FROM (0) TO (10)\nIndexes:\n    \"idxpart1_a_idx\" btree (a)\n    \"idxpart1_b_c_idx\" btree (b, c)\n\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n     relname      | relkind | inhparent \n------------------+---------+-----------\n idxpart          | p       | \n idxpart1         | r       | \n idxpart1_a_idx   | i       | idxparti\n idxpart1_b_c_idx | i       | idxparti2\n idxparti         | I       | \n idxparti2        | I       | \n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "-- While here, also check matching when creating an index after the fact.\ncreate index on idxpart1 ((a+b)) where d = true;\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "\\d idxpart1\n              Table \"public.idxpart1\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \n b      | integer |           |          | \n c      | text    |           |          | \n d      | boolean |           |          | \nPartition of: idxpart FOR VALUES FROM (0) TO (10)\nIndexes:\n    \"idxpart1_a_idx\" btree (a)\n    \"idxpart1_b_c_idx\" btree (b, c)\n    \"idxpart1_expr_idx\" btree ((a + b)) WHERE d = true\n\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n      relname      | relkind | inhparent \n-------------------+---------+-----------\n idxpart           | p       | \n idxpart1          | r       | \n idxpart1_a_idx    | i       | idxparti\n idxpart1_b_c_idx  | i       | idxparti2\n idxpart1_expr_idx | i       | \n idxparti          | I       | \n idxparti2         | I       | \n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "create index idxparti3 on idxpart ((a+b)) where d = true;\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "\\d idxpart1\n              Table \"public.idxpart1\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \n b      | integer |           |          | \n c      | text    |           |          | \n d      | boolean |           |          | \nPartition of: idxpart FOR VALUES FROM (0) TO (10)\nIndexes:\n    \"idxpart1_a_idx\" btree (a)\n    \"idxpart1_b_c_idx\" btree (b, c)\n    \"idxpart1_expr_idx\" btree ((a + b)) WHERE d = true\n\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n      relname      | relkind | inhparent \n-------------------+---------+-----------\n idxpart           | p       | \n idxpart1          | r       | \n idxpart1_a_idx    | i       | idxparti\n idxpart1_b_c_idx  | i       | idxparti2\n idxpart1_expr_idx | i       | idxparti3\n idxparti          | I       | \n idxparti2         | I       | \n idxparti3         | I       | \n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "-- Verify that attaching an invalid index does not mark the parent index valid.\n-- On the other hand, attaching a valid index marks not only its direct\n-- ancestor valid, but also any indirect ancestor that was only missing the one\n-- that was just made valid\ncreate table idxpart (a int, b int) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "create table idxpart1 partition of idxpart for values from (1) to (1000) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "create table idxpart11 partition of idxpart1 for values from (1) to (100);\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "create index on only idxpart1 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "create index on only idxpart (a);\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "-- this results in two invalid indexes:\nselect relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n    relname     | indisvalid \n----------------+------------\n idxpart1_a_idx | f\n idxpart_a_idx  | f\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "-- idxpart1_a_idx is not valid, so idxpart_a_idx should not become valid:\nalter index idxpart_a_idx attach partition idxpart1_a_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n    relname     | indisvalid \n----------------+------------\n idxpart1_a_idx | f\n idxpart_a_idx  | f\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "-- after creating and attaching this, both idxpart1_a_idx and idxpart_a_idx\n-- should become valid\ncreate index on idxpart11 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "alter index idxpart1_a_idx attach partition idxpart11_a_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n     relname     | indisvalid \n-----------------+------------\n idxpart11_a_idx | t\n idxpart1_a_idx  | t\n idxpart_a_idx   | t\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "drop table idxpart;\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "-- Verify that re-attaching an already-attached partition index can\n-- validate the parent index if it was still invalid, including\n-- indirect ancestors in subpartitions.\ncreate table idxpart (a int, b int) partition by range (a);\n",
+    "judged": true
+   },
+   {
+    "step": 149,
+    "expected": "create table idxpart1 partition of idxpart for values from (0) to (1000) partition by range (a);\n",
+    "judged": true
+   },
+   {
+    "step": 150,
+    "expected": "create table idxpart11 partition of idxpart1 for values from (0) to (500);\n",
+    "judged": true
+   },
+   {
+    "step": 151,
+    "expected": "-- Partitioned table with no partitions\ncreate table idxpart2 partition of idxpart for values from (1000) to (2000) partition by range (a);\n",
+    "judged": true
+   },
+   {
+    "step": 152,
+    "expected": "-- create parent indexes\ncreate index on only idxpart ((a/b));\n",
+    "judged": true
+   },
+   {
+    "step": 153,
+    "expected": "create index on only idxpart1 ((a/b));\n",
+    "judged": true
+   },
+   {
+    "step": 154,
+    "expected": "create index on only idxpart2 ((a/b));\n",
+    "judged": true
+   },
+   {
+    "step": 155,
+    "expected": "-- fail, leaves behind an invalid index on the leaf partition\ninsert into idxpart11 values (1, 0);\n",
+    "judged": true
+   },
+   {
+    "step": 156,
+    "expected": "create index concurrently on idxpart11 ((a/b));\nERROR:  division by zero\n",
+    "judged": true
+   },
+   {
+    "step": 157,
+    "expected": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n      relname       | indisvalid \n--------------------+------------\n idxpart11_expr_idx | f\n idxpart1_expr_idx  | f\n idxpart2_expr_idx  | t\n idxpart_expr_idx   | f\n(4 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 158,
+    "expected": "-- attach the indexes; parents stay invalid\nalter index idxpart1_expr_idx attach partition idxpart11_expr_idx;\n",
+    "judged": true
+   },
+   {
+    "step": 159,
+    "expected": "alter index idxpart_expr_idx attach partition idxpart1_expr_idx;\n",
+    "judged": true
+   },
+   {
+    "step": 160,
+    "expected": "alter index idxpart_expr_idx attach partition idxpart2_expr_idx;\n",
+    "judged": true
+   },
+   {
+    "step": 161,
+    "expected": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n      relname       | indisvalid \n--------------------+------------\n idxpart11_expr_idx | f\n idxpart1_expr_idx  | f\n idxpart2_expr_idx  | t\n idxpart_expr_idx   | f\n(4 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 162,
+    "expected": "-- fix the index on the leaf partition\ndelete from idxpart11 where b = 0;\n",
+    "judged": true
+   },
+   {
+    "step": 163,
+    "expected": "reindex index concurrently idxpart11_expr_idx;\n",
+    "judged": true
+   },
+   {
+    "step": 164,
+    "expected": "-- reattach the leaf partition index; parents should now be valid\nalter index idxpart1_expr_idx attach partition idxpart11_expr_idx;\n",
+    "judged": true
+   },
+   {
+    "step": 165,
+    "expected": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n      relname       | indisvalid \n--------------------+------------\n idxpart11_expr_idx | t\n idxpart1_expr_idx  | t\n idxpart2_expr_idx  | t\n idxpart_expr_idx   | t\n(4 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 166,
+    "expected": "drop table idxpart;\n",
+    "judged": true
+   },
+   {
+    "step": 167,
+    "expected": "-- Verify that re-attaching does not validate the parent when another\n-- child index is still invalid.\ncreate table idxpart (a int, b int) partition by range (a);\n",
+    "judged": true
+   },
+   {
+    "step": 168,
+    "expected": "create table idxpart1 partition of idxpart for values from (0) to (500);\n",
+    "judged": true
+   },
+   {
+    "step": 169,
+    "expected": "create table idxpart2 partition of idxpart for values from (500) to (1000);\n",
+    "judged": true
+   },
+   {
+    "step": 170,
+    "expected": "create index on only idxpart ((a/b));\n",
+    "judged": true
+   },
+   {
+    "step": 171,
+    "expected": "-- create invalid indexes on both children\ninsert into idxpart1 values (1, 0);\n",
+    "judged": true
+   },
+   {
+    "step": 172,
+    "expected": "insert into idxpart2 values (501, 0);\n",
+    "judged": true
+   },
+   {
+    "step": 173,
+    "expected": "create index concurrently on idxpart1 ((a/b));\nERROR:  division by zero\n",
+    "judged": true
+   },
+   {
+    "step": 174,
+    "expected": "create index concurrently on idxpart2 ((a/b));\nERROR:  division by zero\n",
+    "judged": true
+   },
+   {
+    "step": 175,
+    "expected": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n      relname      | indisvalid \n-------------------+------------\n idxpart1_expr_idx | f\n idxpart2_expr_idx | f\n idxpart_expr_idx  | f\n(3 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 176,
+    "expected": "-- attach both; parent stays invalid\nalter index idxpart_expr_idx attach partition idxpart1_expr_idx;\n",
+    "judged": true
+   },
+   {
+    "step": 177,
+    "expected": "alter index idxpart_expr_idx attach partition idxpart2_expr_idx;\n",
+    "judged": true
+   },
+   {
+    "step": 178,
+    "expected": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n      relname      | indisvalid \n-------------------+------------\n idxpart1_expr_idx | f\n idxpart2_expr_idx | f\n idxpart_expr_idx  | f\n(3 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 179,
+    "expected": "-- fix only idxpart1's index, leave idxpart2's still invalid\ndelete from idxpart1 where b = 0;\n",
+    "judged": true
+   },
+   {
+    "step": 180,
+    "expected": "reindex index concurrently idxpart1_expr_idx;\n",
+    "judged": true
+   },
+   {
+    "step": 181,
+    "expected": "-- re-attach the fixed child; parent should stay invalid\nalter index idxpart_expr_idx attach partition idxpart1_expr_idx;\n",
+    "judged": true
+   },
+   {
+    "step": 182,
+    "expected": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n      relname      | indisvalid \n-------------------+------------\n idxpart1_expr_idx | t\n idxpart2_expr_idx | f\n idxpart_expr_idx  | f\n(3 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 183,
+    "expected": "drop table idxpart;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "9d3e094f12cce57a477c3df92f411b2fae816b60",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- Creating an index on a partitioned table makes the partitions\n-- automatically get the index\ncreate table idxpart (a int, b int, c text) partition by range (a);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- relhassubclass of a partitioned index is false before creating any partition.\n-- It will be set after the first partition is created.\ncreate index idxpart_idx on idxpart (a);\n",
+   "offset": 4
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "select relhassubclass from pg_class where relname = 'idxpart_idx';\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- Check that partitioned indexes are present in pg_indexes.\nselect indexdef from pg_indexes where indexname like 'idxpart_idx%';\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "drop index idxpart_idx;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\ncreate table idxpart1 partition of idxpart for values from (0) to (10);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "create table idxpart2 partition of idxpart for values from (10) to (100)\n\tpartition by range (b);\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "create table idxpart21 partition of idxpart2 for values from (0) to (100);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- Even with partitions, relhassubclass should not be set if a partitioned\n-- index is created only on the parent.\ncreate index idxpart_idx on only idxpart(a);\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "select relhassubclass from pg_class where relname = 'idxpart_idx';\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "drop index idxpart_idx;\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\ncreate index on idxpart (a);\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "select relname, relkind, relhassubclass, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "drop table idxpart;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- Some unsupported features\ncreate table idxpart (a int, b int, c text) partition by range (a);\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "create table idxpart1 partition of idxpart for values from (0) to (10);\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "create index concurrently on idxpart (a);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "drop table idxpart;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- Verify bugfix with query on indexed partitioned table with no partitions\n-- https://postgr.es/m/20180124162006.pmapfiznhgngwtjf@alvherre.pgsql\nCREATE TABLE idxpart (col1 INT) PARTITION BY RANGE (col1);\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "CREATE INDEX ON idxpart (col1);\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "CREATE TABLE idxpart_two (col2 INT);\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT col2 FROM idxpart_two fk LEFT OUTER JOIN idxpart pk ON (col1 = col2);\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "DROP table idxpart, idxpart_two;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- Verify bugfix with index rewrite on ALTER TABLE / SET DATA TYPE\n-- https://postgr.es/m/CAKcux6mxNCGsgATwf5CGMF8g4WSupCXicCVMeKUTuWbyxHOMsQ@mail.gmail.com\nCREATE TABLE idxpart (a INT, b TEXT, c INT) PARTITION BY RANGE(a);\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "CREATE TABLE idxpart1 PARTITION OF idxpart FOR VALUES FROM (MINVALUE) TO (MAXVALUE);\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "CREATE INDEX partidx_abc_idx ON idxpart (a, b, c);\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "INSERT INTO idxpart (a, b, c) SELECT i, i, i FROM generate_series(1, 50) i;\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "ALTER TABLE idxpart ALTER COLUMN c TYPE numeric;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "DROP TABLE idxpart;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- If a table without index is attached as partition to a table with\n-- an index, the index is automatically created\ncreate table idxpart (a int, b int, c text) partition by range (a);\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "create index idxparti on idxpart (a);\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "create index idxparti2 on idxpart (b, c);\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "create table idxpart1 (like idxpart);\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\\d idxpart1\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "alter table idxpart attach partition idxpart1 for values from (0) to (10);\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\\d idxpart1\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\\d+ idxpart1_a_idx\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\\d+ idxpart1_b_c_idx\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- Forbid ALTER TABLE when attaching or detaching an index to a partition.\ncreate index idxpart_c on only idxpart (c);\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "create index idxpart1_c on idxpart1 (c);\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "alter table idxpart_c attach partition idxpart1_c for values from (10) to (20);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "alter index idxpart_c attach partition idxpart1_c;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "select relname, relpartbound from pg_class\n  where relname in ('idxpart_c', 'idxpart1_c')\n  order by relname;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "alter table idxpart_c detach partition idxpart1_c;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "drop table idxpart;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- If a partition already has an index, don't create a duplicative one\ncreate table idxpart (a int, b int) partition by range (a, b);\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "create table idxpart1 partition of idxpart for values from (0, 0) to (10, 10);\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "create index on idxpart1 (a, b);\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "create index on idxpart (a, b);\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\\d idxpart1\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "select relname, relkind, relhassubclass, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "drop table idxpart;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- DROP behavior for partitioned indexes\ncreate table idxpart (a int) partition by range (a);\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "create index on idxpart (a);\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "create table idxpart1 partition of idxpart for values from (0) to (10);\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "drop index idxpart1_a_idx;\t-- no way\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "drop index concurrently idxpart_a_idx;\t-- unsupported\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "drop index idxpart_a_idx;\t-- both indexes go away\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "select relname, relkind from pg_class\n  where relname like 'idxpart%' order by relname;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "create index on idxpart (a);\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "drop table idxpart1;\t\t-- the index on partition goes away too\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "select relname, relkind from pg_class\n  where relname like 'idxpart%' order by relname;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "drop table idxpart;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\n-- DROP behavior with temporary partitioned indexes\ncreate temp table idxpart_temp (a int) partition by range (a);\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "create index on idxpart_temp(a);\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "create temp table idxpart1_temp partition of idxpart_temp\n  for values from (0) to (10);\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "drop index idxpart1_temp_a_idx; -- error\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "-- non-concurrent drop is enforced here, so it is a valid case.\ndrop index concurrently idxpart_temp_a_idx;\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "select relname, relkind from pg_class\n  where relname like 'idxpart_temp%' order by relname;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "drop table idxpart_temp;\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n-- ALTER INDEX .. ATTACH, error cases\ncreate table idxpart (a int, b int) partition by range (a, b);\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "create table idxpart1 partition of idxpart for values from (0, 0) to (10, 10);\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "create index idxpart_a_b_idx on only idxpart (a, b);\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "create index idxpart1_a_b_idx on idxpart1 (a, b);\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "create index idxpart1_tst1 on idxpart1 (b, a);\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "create index idxpart1_tst2 on idxpart1 using hash (a);\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "create index idxpart1_tst3 on idxpart1 (a, b) where a > 10;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nalter index idxpart attach partition idxpart1;\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "alter index idxpart_a_b_idx attach partition idxpart1;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "alter index idxpart_a_b_idx attach partition idxpart_a_b_idx;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "alter index idxpart_a_b_idx attach partition idxpart1_b_idx;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "alter index idxpart_a_b_idx attach partition idxpart1_tst1;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "alter index idxpart_a_b_idx attach partition idxpart1_tst2;\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "alter index idxpart_a_b_idx attach partition idxpart1_tst3;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "-- OK\nalter index idxpart_a_b_idx attach partition idxpart1_a_b_idx;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "alter index idxpart_a_b_idx attach partition idxpart1_a_b_idx; -- quiet\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\n-- reject dupe\ncreate index idxpart1_2_a_b on idxpart1 (a, b);\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "alter index idxpart_a_b_idx attach partition idxpart1_2_a_b;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "drop table idxpart;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "-- make sure everything's gone\nselect indexrelid::regclass, indrelid::regclass\n  from pg_index where indexrelid::regclass::text like 'idxpart%';\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\n-- Don't auto-attach incompatible indexes\ncreate table idxpart (a int, b int) partition by range (a);\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "create table idxpart1 (a int, b int);\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "create index on idxpart1 using hash (a);\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "create index on idxpart1 (a) where b > 1;\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "create index on idxpart1 ((a + 0));\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "create index on idxpart1 (a, a);\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "create index on idxpart (a);\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "alter table idxpart attach partition idxpart1 for values from (0) to (1000);\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\\d idxpart1\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "drop table idxpart;\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\n-- If CREATE INDEX ONLY, don't create indexes on partitions; and existing\n-- indexes on partitions don't change parent.  ALTER INDEX ATTACH can change\n-- the parent after the fact.\ncreate table idxpart (a int) partition by range (a);\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "create table idxpart1 partition of idxpart for values from (0) to (100);\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "create table idxpart2 partition of idxpart for values from (100) to (1000)\n  partition by range (a);\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "create table idxpart21 partition of idxpart2 for values from (100) to (200);\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "create table idxpart22 partition of idxpart2 for values from (200) to (300);\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "create index on idxpart22 (a);\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "create index on only idxpart2 (a);\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "create index on idxpart (a);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "-- Here we expect that idxpart1 and idxpart2 have a new index, but idxpart21\n-- does not; also, idxpart22 is not attached.\n\\d idxpart1\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\\d idxpart2\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "\\d idxpart21\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "select indexrelid::regclass, indrelid::regclass, inhparent::regclass\n  from pg_index idx left join pg_inherits inh on (idx.indexrelid = inh.inhrelid)\nwhere indexrelid::regclass::text like 'idxpart%'\n  order by indexrelid::regclass::text collate \"C\";\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "alter index idxpart2_a_idx attach partition idxpart22_a_idx;\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "select indexrelid::regclass, indrelid::regclass, inhparent::regclass\n  from pg_index idx left join pg_inherits inh on (idx.indexrelid = inh.inhrelid)\nwhere indexrelid::regclass::text like 'idxpart%'\n  order by indexrelid::regclass::text collate \"C\";\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "-- attaching idxpart22 is not enough to set idxpart22_a_idx valid ...\nalter index idxpart2_a_idx attach partition idxpart22_a_idx;\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "\\d idxpart2\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "-- ... but this one is.\ncreate index on idxpart21 (a);\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "alter index idxpart2_a_idx attach partition idxpart21_a_idx;\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\\d idxpart2\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "drop table idxpart;\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\n-- When a table is attached a partition and it already has an index, a\n-- duplicate index should not get created, but rather the index becomes\n-- attached to the parent's index.\ncreate table idxpart (a int, b int, c text, d bool) partition by range (a);\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "create index idxparti on idxpart (a);\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "create index idxparti2 on idxpart (b, c);\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "create table idxpart1 (like idxpart including indexes);\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\\d idxpart1\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "alter table idxpart attach partition idxpart1 for values from (0) to (10);\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\\d idxpart1\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "-- While here, also check matching when creating an index after the fact.\ncreate index on idxpart1 ((a+b)) where d = true;\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\\d idxpart1\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "create index idxparti3 on idxpart ((a+b)) where d = true;\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "\\d idxpart1\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "select relname, relkind, inhparent::regclass\n    from pg_class left join pg_index ix on (indexrelid = oid)\n\tleft join pg_inherits on (ix.indexrelid = inhrelid)\n\twhere relname like 'idxpart%' order by relname;\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "drop table idxpart;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\n-- Verify that attaching an invalid index does not mark the parent index valid.\n-- On the other hand, attaching a valid index marks not only its direct\n-- ancestor valid, but also any indirect ancestor that was only missing the one\n-- that was just made valid\ncreate table idxpart (a int, b int) partition by range (a);\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "create table idxpart1 partition of idxpart for values from (1) to (1000) partition by range (a);\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "create table idxpart11 partition of idxpart1 for values from (1) to (100);\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "create index on only idxpart1 (a);\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "create index on only idxpart (a);\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "-- this results in two invalid indexes:\nselect relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "-- idxpart1_a_idx is not valid, so idxpart_a_idx should not become valid:\nalter index idxpart_a_idx attach partition idxpart1_a_idx;\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "-- after creating and attaching this, both idxpart1_a_idx and idxpart_a_idx\n-- should become valid\ncreate index on idxpart11 (a);\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "alter index idxpart1_a_idx attach partition idxpart11_a_idx;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "drop table idxpart;\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "\n-- Verify that re-attaching an already-attached partition index can\n-- validate the parent index if it was still invalid, including\n-- indirect ancestors in subpartitions.\ncreate table idxpart (a int, b int) partition by range (a);\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "create table idxpart1 partition of idxpart for values from (0) to (1000) partition by range (a);\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "create table idxpart11 partition of idxpart1 for values from (0) to (500);\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "-- Partitioned table with no partitions\ncreate table idxpart2 partition of idxpart for values from (1000) to (2000) partition by range (a);\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "-- create parent indexes\ncreate index on only idxpart ((a/b));\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "create index on only idxpart1 ((a/b));\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "create index on only idxpart2 ((a/b));\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "-- fail, leaves behind an invalid index on the leaf partition\ninsert into idxpart11 values (1, 0);\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "create index concurrently on idxpart11 ((a/b));\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "-- attach the indexes; parents stay invalid\nalter index idxpart1_expr_idx attach partition idxpart11_expr_idx;\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "alter index idxpart_expr_idx attach partition idxpart1_expr_idx;\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "alter index idxpart_expr_idx attach partition idxpart2_expr_idx;\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "-- fix the index on the leaf partition\ndelete from idxpart11 where b = 0;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "reindex index concurrently idxpart11_expr_idx;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "-- reattach the leaf partition index; parents should now be valid\nalter index idxpart1_expr_idx attach partition idxpart11_expr_idx;\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "drop table idxpart;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "\n-- Verify that re-attaching does not validate the parent when another\n-- child index is still invalid.\ncreate table idxpart (a int, b int) partition by range (a);\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "create table idxpart1 partition of idxpart for values from (0) to (500);\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "create table idxpart2 partition of idxpart for values from (500) to (1000);\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "create index on only idxpart ((a/b));\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "-- create invalid indexes on both children\ninsert into idxpart1 values (1, 0);\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "insert into idxpart2 values (501, 0);\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "create index concurrently on idxpart1 ((a/b));\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "create index concurrently on idxpart2 ((a/b));\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "-- attach both; parent stays invalid\nalter index idxpart_expr_idx attach partition idxpart1_expr_idx;\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "alter index idxpart_expr_idx attach partition idxpart2_expr_idx;\n",
+   "offset": 296
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "offset": 297
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "-- fix only idxpart1's index, leave idxpart2's still invalid\ndelete from idxpart1 where b = 0;\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "reindex index concurrently idxpart1_expr_idx;\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "-- re-attach the fixed child; parent should stay invalid\nalter index idxpart_expr_idx attach partition idxpart1_expr_idx;\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "select relname, indisvalid from pg_class join pg_index on indexrelid = oid\n   where relname like 'idxpart%' order by relname;\n",
+   "offset": 304
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "drop table idxpart;\n",
+   "offset": 306
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/indexing.out\", \"first_judged_line\": 248, \"judged_steps\": [148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 306], \"test_file\": \"src/test/regress/sql/indexing.sql\", \"unechoed_steps\": []}"
+}

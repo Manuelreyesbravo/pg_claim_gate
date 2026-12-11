@@ -1,0 +1,542 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-e1d8f81d4961",
+ "source": {
+  "kind": "git",
+  "commit": "e1d8f81d4961ca6c4228eb9a3ab5d36168008e42",
+  "date": "2026-09-17T11:15:52-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "pg_plan_advice: Fix defects in JOIN_ORDER advice feedback.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "LOAD 'pg_plan_advice';\n",
+   "SET max_parallel_workers_per_gather = 0;\n",
+   "\nCREATE TABLE jo_dim1 (id integer primary key, dim1 text, val1 int)\n\tWITH (autovacuum_enabled = false);\n",
+   "INSERT INTO jo_dim1 (id, dim1, val1)\n\tSELECT g, 'some filler text ' || g, (g % 3) + 1\n\t  FROM generate_series(1,100) g;\n",
+   "VACUUM ANALYZE jo_dim1;\n",
+   "CREATE TABLE jo_dim2 (id integer primary key, dim2 text, val2 int)\n\tWITH (autovacuum_enabled = false);\n",
+   "INSERT INTO jo_dim2 (id, dim2, val2)\n\tSELECT g, 'some filler text ' || g, (g % 53) + 1\n\t  FROM generate_series(1,1000) g;\n",
+   "VACUUM ANALYZE jo_dim2;\n",
+   "\nCREATE TABLE jo_fact (\n\tid int primary key,\n\tdim1_id integer not null references jo_dim1 (id),\n\tdim2_id integer not null references jo_dim2 (id)\n) WITH (autovacuum_enabled = false);\n",
+   "INSERT INTO jo_fact\n\tSELECT g, (g%100)+1, (g%100)+1 FROM generate_series(1,100000) g;\n",
+   "VACUUM ANALYZE jo_fact;\n",
+   "\n-- We expect to join to d2 first and then d1, since the condition on d2\n-- is more selective.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "\n-- Force a few different join orders. Some of these are very inefficient,\n-- but the planner considers them all viable.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order(f d1 d2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order(f d2 d1)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order(d1 f d2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order(f (d1 d2))';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order(f {d1 d2})';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "COMMIT;\n",
+   "\n-- Test cases for initial sublists, which require special handling in the code.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order((f d1) d2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order({f d1} d2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "COMMIT;\n",
+   "\n-- Test cases for single-element groupings. The extra grouping levels should\n-- be ignored.\nBEGIN;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order((f) d1 d2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order({f} d1 d2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order(f (d1) d2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order(f {d1} d2)';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "SET LOCAL pg_plan_advice.advice = 'join_order(f ({d1 d2}))';\n",
+   "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "COMMIT;\n"
+  ],
+  "extensions": [
+   "pg_plan_advice",
+   "tsm_system_time",
+   "postgres_fdw"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "LOAD 'pg_plan_advice';\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "SET max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE jo_dim1 (id integer primary key, dim1 text, val1 int)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "INSERT INTO jo_dim1 (id, dim1, val1)\n\tSELECT g, 'some filler text ' || g, (g % 3) + 1\n\t  FROM generate_series(1,100) g;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "VACUUM ANALYZE jo_dim1;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE TABLE jo_dim2 (id integer primary key, dim2 text, val2 int)\n\tWITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "INSERT INTO jo_dim2 (id, dim2, val2)\n\tSELECT g, 'some filler text ' || g, (g % 53) + 1\n\t  FROM generate_series(1,1000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "VACUUM ANALYZE jo_dim2;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE TABLE jo_fact (\n\tid int primary key,\n\tdim1_id integer not null references jo_dim1 (id),\n\tdim2_id integer not null references jo_dim2 (id)\n) WITH (autovacuum_enabled = false);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "INSERT INTO jo_fact\n\tSELECT g, (g%100)+1, (g%100)+1 FROM generate_series(1,100000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "VACUUM ANALYZE jo_fact;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- We expect to join to d2 first and then d1, since the condition on d2\n-- is more selective.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (f.dim1_id = d1.id)\n   ->  Hash Join\n         Hash Cond: (f.dim2_id = d2.id)\n         ->  Seq Scan on jo_fact f\n         ->  Hash\n               ->  Seq Scan on jo_dim2 d2\n                     Filter: (val2 = 1)\n   ->  Hash\n         ->  Seq Scan on jo_dim1 d1\n               Filter: (val1 = 1)\n Generated Plan Advice:\n   JOIN_ORDER(f d2 d1)\n   HASH_JOIN(d2 d1)\n   SEQ_SCAN(f d2 d1)\n   NO_GATHER(f d1 d2)\n(16 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- Force a few different join orders. Some of these are very inefficient,\n-- but the planner considers them all viable.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order(f d1 d2)';\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (f.dim2_id = d2.id)\n   ->  Hash Join\n         Hash Cond: (f.dim1_id = d1.id)\n         ->  Seq Scan on jo_fact f\n         ->  Hash\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n   ->  Hash\n         ->  Seq Scan on jo_dim2 d2\n               Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER(f d1 d2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f d1 d2)\n   HASH_JOIN(d1 d2)\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order(f d2 d1)';\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (f.dim1_id = d1.id)\n   ->  Hash Join\n         Hash Cond: (f.dim2_id = d2.id)\n         ->  Seq Scan on jo_fact f\n         ->  Hash\n               ->  Seq Scan on jo_dim2 d2\n                     Filter: (val2 = 1)\n   ->  Hash\n         ->  Seq Scan on jo_dim1 d1\n               Filter: (val1 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER(f d2 d1) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f d2 d1)\n   HASH_JOIN(d2 d1)\n   SEQ_SCAN(f d2 d1)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order(d1 f d2)';\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n               QUERY PLAN                \n-----------------------------------------\n Hash Join\n   Hash Cond: (f.dim2_id = d2.id)\n   ->  Hash Join\n         Hash Cond: (d1.id = f.dim1_id)\n         ->  Seq Scan on jo_dim1 d1\n               Filter: (val1 = 1)\n         ->  Hash\n               ->  Seq Scan on jo_fact f\n   ->  Hash\n         ->  Seq Scan on jo_dim2 d2\n               Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER(d1 f d2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(d1 f d2)\n   HASH_JOIN(f d2)\n   SEQ_SCAN(d1 f d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order(f (d1 d2))';\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                         QUERY PLAN                         \n------------------------------------------------------------\n Hash Join\n   Hash Cond: ((f.dim1_id = d1.id) AND (f.dim2_id = d2.id))\n   ->  Seq Scan on jo_fact f\n   ->  Hash\n         ->  Nested Loop\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n               ->  Materialize\n                     ->  Seq Scan on jo_dim2 d2\n                           Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER(f (d1 d2)) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f (d1 d2))\n   NESTED_LOOP_MATERIALIZE(d2)\n   HASH_JOIN((d1 d2))\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order(f {d1 d2})';\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                         QUERY PLAN                         \n------------------------------------------------------------\n Hash Join\n   Hash Cond: ((f.dim1_id = d1.id) AND (f.dim2_id = d2.id))\n   ->  Seq Scan on jo_fact f\n   ->  Hash\n         ->  Nested Loop\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n               ->  Materialize\n                     ->  Seq Scan on jo_dim2 d2\n                           Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER(f {d1 d2}) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f (d1 d2))\n   NESTED_LOOP_MATERIALIZE(d2)\n   HASH_JOIN((d1 d2))\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- Test cases for initial sublists, which require special handling in the code.\nBEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 25,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order((f d1) d2)';\n",
+    "judged": true
+   },
+   {
+    "step": 26,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (f.dim2_id = d2.id)\n   ->  Hash Join\n         Hash Cond: (f.dim1_id = d1.id)\n         ->  Seq Scan on jo_fact f\n         ->  Hash\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n   ->  Hash\n         ->  Seq Scan on jo_dim2 d2\n               Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER((f d1) d2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f d1 d2)\n   HASH_JOIN(d1 d2)\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 27,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order({f d1} d2)';\n",
+    "judged": true
+   },
+   {
+    "step": 28,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (f.dim2_id = d2.id)\n   ->  Hash Join\n         Hash Cond: (f.dim1_id = d1.id)\n         ->  Seq Scan on jo_fact f\n         ->  Hash\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n   ->  Hash\n         ->  Seq Scan on jo_dim2 d2\n               Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER({f d1} d2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f d1 d2)\n   HASH_JOIN(d1 d2)\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 29,
+    "expected": "COMMIT;\n",
+    "judged": true
+   },
+   {
+    "step": 30,
+    "expected": "-- Test cases for single-element groupings. The extra grouping levels should\n-- be ignored.\nBEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 31,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order((f) d1 d2)';\n",
+    "judged": true
+   },
+   {
+    "step": 32,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (f.dim2_id = d2.id)\n   ->  Hash Join\n         Hash Cond: (f.dim1_id = d1.id)\n         ->  Seq Scan on jo_fact f\n         ->  Hash\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n   ->  Hash\n         ->  Seq Scan on jo_dim2 d2\n               Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER((f) d1 d2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f d1 d2)\n   HASH_JOIN(d1 d2)\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 33,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order({f} d1 d2)';\n",
+    "judged": true
+   },
+   {
+    "step": 34,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (f.dim2_id = d2.id)\n   ->  Hash Join\n         Hash Cond: (f.dim1_id = d1.id)\n         ->  Seq Scan on jo_fact f\n         ->  Hash\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n   ->  Hash\n         ->  Seq Scan on jo_dim2 d2\n               Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER({f} d1 d2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f d1 d2)\n   HASH_JOIN(d1 d2)\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 35,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order(f (d1) d2)';\n",
+    "judged": true
+   },
+   {
+    "step": 36,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (f.dim2_id = d2.id)\n   ->  Hash Join\n         Hash Cond: (f.dim1_id = d1.id)\n         ->  Seq Scan on jo_fact f\n         ->  Hash\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n   ->  Hash\n         ->  Seq Scan on jo_dim2 d2\n               Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER(f (d1) d2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f d1 d2)\n   HASH_JOIN(d1 d2)\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 37,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order(f {d1} d2)';\n",
+    "judged": true
+   },
+   {
+    "step": 38,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                QUERY PLAN                \n------------------------------------------\n Hash Join\n   Hash Cond: (f.dim2_id = d2.id)\n   ->  Hash Join\n         Hash Cond: (f.dim1_id = d1.id)\n         ->  Seq Scan on jo_fact f\n         ->  Hash\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n   ->  Hash\n         ->  Seq Scan on jo_dim2 d2\n               Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER(f {d1} d2) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f d1 d2)\n   HASH_JOIN(d1 d2)\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 39,
+    "expected": "SET LOCAL pg_plan_advice.advice = 'join_order(f ({d1 d2}))';\n",
+    "judged": true
+   },
+   {
+    "step": 40,
+    "expected": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n                         QUERY PLAN                         \n------------------------------------------------------------\n Hash Join\n   Hash Cond: ((f.dim1_id = d1.id) AND (f.dim2_id = d2.id))\n   ->  Seq Scan on jo_fact f\n   ->  Hash\n         ->  Nested Loop\n               ->  Seq Scan on jo_dim1 d1\n                     Filter: (val1 = 1)\n               ->  Materialize\n                     ->  Seq Scan on jo_dim2 d2\n                           Filter: (val2 = 1)\n Supplied Plan Advice:\n   JOIN_ORDER(f ({d1 d2})) /* matched */\n Generated Plan Advice:\n   JOIN_ORDER(f (d1 d2))\n   NESTED_LOOP_MATERIALIZE(d2)\n   HASH_JOIN((d1 d2))\n   SEQ_SCAN(f d1 d2)\n   NO_GATHER(f d1 d2)\n(18 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 41,
+    "expected": "COMMIT;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "e1d8f81d4961ca6c4228eb9a3ab5d36168008e42",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "LOAD 'pg_plan_advice';\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "SET max_parallel_workers_per_gather = 0;\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE TABLE jo_dim1 (id integer primary key, dim1 text, val1 int)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "INSERT INTO jo_dim1 (id, dim1, val1)\n\tSELECT g, 'some filler text ' || g, (g % 3) + 1\n\t  FROM generate_series(1,100) g;\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "VACUUM ANALYZE jo_dim1;\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE TABLE jo_dim2 (id integer primary key, dim2 text, val2 int)\n\tWITH (autovacuum_enabled = false);\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "INSERT INTO jo_dim2 (id, dim2, val2)\n\tSELECT g, 'some filler text ' || g, (g % 53) + 1\n\t  FROM generate_series(1,1000) g;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "VACUUM ANALYZE jo_dim2;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nCREATE TABLE jo_fact (\n\tid int primary key,\n\tdim1_id integer not null references jo_dim1 (id),\n\tdim2_id integer not null references jo_dim2 (id)\n) WITH (autovacuum_enabled = false);\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "INSERT INTO jo_fact\n\tSELECT g, (g%100)+1, (g%100)+1 FROM generate_series(1,100000) g;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "VACUUM ANALYZE jo_fact;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- We expect to join to d2 first and then d1, since the condition on d2\n-- is more selective.\nEXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- Force a few different join orders. Some of these are very inefficient,\n-- but the planner considers them all viable.\nBEGIN;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order(f d1 d2)';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order(f d2 d1)';\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order(d1 f d2)';\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order(f (d1 d2))';\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order(f {d1 d2})';\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "COMMIT;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n-- Test cases for initial sublists, which require special handling in the code.\nBEGIN;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order((f d1) d2)';\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order({f d1} d2)';\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "COMMIT;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- Test cases for single-element groupings. The extra grouping levels should\n-- be ignored.\nBEGIN;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order((f) d1 d2)';\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order({f} d1 d2)';\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order(f (d1) d2)';\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order(f {d1} d2)';\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SET LOCAL pg_plan_advice.advice = 'join_order(f ({d1 d2}))';\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "EXPLAIN (COSTS OFF, PLAN_ADVICE)\nSELECT * FROM jo_fact f\n\tLEFT JOIN jo_dim1 d1 ON f.dim1_id = d1.id\n\tLEFT JOIN jo_dim2 d2 ON f.dim2_id = d2.id\n\tWHERE val1 = 1 AND val2 = 1;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "COMMIT;\n",
+   "offset": 118
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pg_plan_advice/expected/join_order.out\", \"first_judged_line\": 68, \"judged_steps\": [24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41], \"other_test_files\": [\"contrib/pg_plan_advice/sql/partitionwise.sql\"], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"load\", \"set\"], \"setup_files\": [], \"steps_lines\": [1, 118], \"test_file\": \"contrib/pg_plan_advice/sql/join_order.sql\", \"unechoed_steps\": []}"
+}

@@ -1,0 +1,1091 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-e5d64fd6545d",
+ "source": {
+  "kind": "git",
+  "commit": "e5d64fd6545d1339b58e604b812f1a1200b48839",
+  "date": "2025-05-28T15:10:48-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Tighten parsing of datetime input.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n",
+   "--\n-- DATE\n--\n\nCREATE TABLE DATE_TBL (f1 date);\n\nINSERT INTO DATE_TBL VALUES ('1957-04-09');\nINSERT INTO DATE_TBL VALUES ('1957-06-13');\nINSERT INTO DATE_TBL VALUES ('1996-02-28');\nINSERT INTO DATE_TBL VALUES ('1996-02-29');\nINSERT INTO DATE_TBL VALUES ('1996-03-01');\nINSERT INTO DATE_TBL VALUES ('1996-03-02');\nINSERT INTO DATE_TBL VALUES ('1997-02-28');\nINSERT INTO DATE_TBL VALUES ('1997-02-29');\nINSERT INTO DATE_TBL VALUES ('1997-03-01');\nINSERT INTO DATE_TBL VALUES ('1997-03-02');\nINSERT INTO DATE_TBL VALUES ('2000-04-01');\nINSERT INTO DATE_TBL VALUES ('2000-04-02');\nINSERT INTO DATE_TBL VALUES ('2000-04-03');\nINSERT INTO DATE_TBL VALUES ('2038-04-08');\nINSERT INTO DATE_TBL VALUES ('2039-04-09');\nINSERT INTO DATE_TBL VALUES ('2040-04-10');\nINSERT INTO DATE_TBL VALUES ('2040-04-10 BC');\n\nSELECT f1 FROM DATE_TBL;\n\nSELECT f1 FROM DATE_TBL WHERE f1 < '2000-01-01';\n\nSELECT f1 FROM DATE_TBL\n  WHERE f1 BETWEEN '2000-01-01' AND '2001-01-01';\n\n--\n-- Check all the documented input formats\n--\nSET datestyle TO iso;  -- display results in ISO\n\nSET datestyle TO ymd;\n\nSELECT date 'January 8, 1999';\nSELECT date '1999-01-08';\nSELECT date '1999-01-18';\nSELECT date '1/8/1999';\nSELECT date '1/18/1999';\nSELECT date '18/1/1999';\nSELECT date '01/02/03';\nSELECT date '19990108';\nSELECT date '990108';\nSELECT date '1999.008';\nSELECT date 'J2451187';\nSELECT date 'January 8, 99 BC';\n\nSELECT date '99-Jan-08';\nSELECT date '1999-Jan-08';\nSELECT date '08-Jan-99';\nSELECT date '08-Jan-1999';\nSELECT date 'Jan-08-99';\nSELECT date 'Jan-08-1999';\nSELECT date '99-08-Jan';\nSELECT date '1999-08-Jan';\n\nSELECT date '99 Jan 08';\nSELECT date '1999 Jan 08';\nSELECT date '08 Jan 99';\nSELECT date '08 Jan 1999';\nSELECT date 'Jan 08 99';\nSELECT date 'Jan 08 1999';\nSELECT date '99 08 Jan';\nSELECT date '1999 08 Jan';\n\nSELECT date '99-01-08';\nSELECT date '1999-01-08';\nSELECT date '08-01-99';\nSELECT date '08-01-1999';\nSELECT date '01-08-99';\nSELECT date '01-08-1999';\nSELECT date '99-08-01';\nSELECT date '1999-08-01';\n\nSELECT date '99 01 08';\nSELECT date '1999 01 08';\nSELECT date '08 01 99';\nSELECT date '08 01 1999';\nSELECT date '01 08 99';\nSELECT date '01 08 1999';\nSELECT date '99 08 01';\nSELECT date '1999 08 01';\n\nSET datestyle TO dmy;\n\nSELECT date 'January 8, 1999';\nSELECT date '1999-01-08';\nSELECT date '1999-01-18';\nSELECT date '1/8/1999';\nSELECT date '1/18/1999';\nSELECT date '18/1/1999';\nSELECT date '01/02/03';\nSELECT date '19990108';\nSELECT date '990108';\nSELECT date '1999.008';\nSELECT date 'J2451187';\nSELECT date 'January 8, 99 BC';\n\nSELECT date '99-Jan-08';\nSELECT date '1999-Jan-08';\nSELECT date '08-Jan-99';\nSELECT date '08-Jan-1999';\nSELECT date 'Jan-08-99';\nSELECT date 'Jan-08-1999';\nSELECT date '99-08-Jan';\nSELECT date '1999-08-Jan';\n\nSELECT date '99 Jan 08';\nSELECT date '1999 Jan 08';\nSELECT date '08 Jan 99';\nSELECT date '08 Jan 1999';\nSELECT date 'Jan 08 99';\nSELECT date 'Jan 08 1999';\nSELECT date '99 08 Jan';\nSELECT date '1999 08 Jan';\n\nSELECT date '99-01-08';\nSELECT date '1999-01-08';\nSELECT date '08-01-99';\nSELECT date '08-01-1999';\nSELECT date '01-08-99';\nSELECT date '01-08-1999';\nSELECT date '99-08-01';\nSELECT date '1999-08-01';\n\nSELECT date '99 01 08';\nSELECT date '1999 01 08';\nSELECT date '08 01 99';\nSELECT date '08 01 1999';\nSELECT date '01 08 99';\nSELECT date '01 08 1999';\nSELECT date '99 08 01';\nSELECT date '1999 08 01';\n\nSET datestyle TO mdy;\n\nSELECT date 'January 8, 1999';\nSELECT date '1999-01-08';\nSELECT date '1999-01-18';\nSELECT date '1/8/1999';\nSELECT date '1/18/1999';\nSELECT date '18/1/1999';\nSELECT date '01/02/03';\nSELECT date '19990108';\nSELECT date '990108';\nSELECT date '1999.008';\nSELECT date 'J2451187';\nSELECT date 'January 8, 99 BC';\n\nSELECT date '99-Jan-08';\nSELECT date '1999-Jan-08';\nSELECT date '08-Jan-99';\nSELECT date '08-Jan-1999';\nSELECT date 'Jan-08-99';\nSELECT date 'Jan-08-1999';\nSELECT date '99-08-Jan';\nSELECT date '1999-08-Jan';\n\nSELECT date '99 Jan 08';\nSELECT date '1999 Jan 08';\nSELECT date '08 Jan 99';\nSELECT date '08 Jan 1999';\nSELECT date 'Jan 08 99';\nSELECT date 'Jan 08 1999';\nSELECT date '99 08 Jan';\nSELECT date '1999 08 Jan';\n\nSELECT date '99-01-08';\nSELECT date '1999-01-08';\nSELECT date '08-01-99';\nSELECT date '08-01-1999';\nSELECT date '01-08-99';\nSELECT date '01-08-1999';\nSELECT date '99-08-01';\nSELECT date '1999-08-01';\n\nSELECT date '99 01 08';\nSELECT date '1999 01 08';\nSELECT date '08 01 99';\nSELECT date '08 01 1999';\nSELECT date '01 08 99';\nSELECT date '01 08 1999';\nSELECT date '99 08 01';\nSELECT date '1999 08 01';\n\n-- Check upper and lower limits of date range\nSELECT date '4714-11-24 BC';\nSELECT date '4714-11-23 BC';  -- out of range\nSELECT date '5874897-12-31';\nSELECT date '5874898-01-01';  -- out of range\n\n-- Test non-error-throwing API\nSELECT pg_input_is_valid('now', 'date');\nSELECT pg_input_is_valid('garbage', 'date');\nSELECT pg_input_is_valid('6874898-01-01', 'date');\nSELECT * FROM pg_input_error_info('garbage', 'date');\nSELECT * FROM pg_input_error_info('6874898-01-01', 'date');\n\nRESET datestyle;\n\n--\n-- Simple math\n-- Leave most of it for the horology tests\n--\n\nSELECT f1 - date '2000-01-01' AS \"Days From 2K\" FROM DATE_TBL;\n\nSELECT f1 - date 'epoch' AS \"Days From Epoch\" FROM DATE_TBL;\n\nSELECT date 'yesterday' - date 'today' AS \"One day\";\n\nSELECT date 'today' - date 'tomorrow' AS \"One day\";\n\nSELECT date 'yesterday' - date 'tomorrow' AS \"Two days\";\n\nSELECT date 'tomorrow' - date 'today' AS \"One day\";\n\nSELECT date 'today' - date 'yesterday' AS \"One day\";\n\nSELECT date 'tomorrow' - date 'yesterday' AS \"Two days\";\n\n--\n-- test extract!\n--\nSELECT f1 as \"date\",\n    date_part('year', f1) AS year,\n    date_part('month', f1) AS month,\n    date_part('day', f1) AS day,\n    date_part('quarter', f1) AS quarter,\n    date_part('decade', f1) AS decade,\n    date_part('century', f1) AS century,\n    date_part('millennium', f1) AS millennium,\n    date_part('isoyear', f1) AS isoyear,\n    date_part('week', f1) AS week,\n    date_part('dow', f1) AS dow,\n    date_part('isodow', f1) AS isodow,\n    date_part('doy', f1) AS doy,\n    date_part('julian', f1) AS julian,\n    date_part('epoch', f1) AS epoch\n    FROM date_tbl;\n--\n-- epoch\n--\nSELECT EXTRACT(EPOCH FROM DATE        '1970-01-01');     --  0\n--\n-- century\n--\nSELECT EXTRACT(CENTURY FROM DATE '0101-12-31 BC'); -- -2\nSELECT EXTRACT(CENTURY FROM DATE '0100-12-31 BC'); -- -1\nSELECT EXTRACT(CENTURY FROM DATE '0001-12-31 BC'); -- -1\nSELECT EXTRACT(CENTURY FROM DATE '0001-01-01');    --  1\nSELECT EXTRACT(CENTURY FROM DATE '0001-01-01 AD'); --  1\nSELECT EXTRACT(CENTURY FROM DATE '1900-12-31');    -- 19\nSELECT EXTRACT(CENTURY FROM DATE '1901-01-01');    -- 20\nSELECT EXTRACT(CENTURY FROM DATE '2000-12-31');    -- 20\nSELECT EXTRACT(CENTURY FROM DATE '2001-01-01');    -- 21\nSELECT EXTRACT(CENTURY FROM CURRENT_DATE)>=21 AS True;     -- true\n--\n-- millennium\n--\nSELECT EXTRACT(MILLENNIUM FROM DATE '0001-12-31 BC'); -- -1\nSELECT EXTRACT(MILLENNIUM FROM DATE '0001-01-01 AD'); --  1\nSELECT EXTRACT(MILLENNIUM FROM DATE '1000-12-31');    --  1\nSELECT EXTRACT(MILLENNIUM FROM DATE '1001-01-01');    --  2\nSELECT EXTRACT(MILLENNIUM FROM DATE '2000-12-31');    --  2\nSELECT EXTRACT(MILLENNIUM FROM DATE '2001-01-01');    --  3\n-- next test to be fixed on the turn of the next millennium;-)\nSELECT EXTRACT(MILLENNIUM FROM CURRENT_DATE);         --  3\n--\n-- decade\n--\nSELECT EXTRACT(DECADE FROM DATE '1994-12-25');    -- 199\nSELECT EXTRACT(DECADE FROM DATE '0010-01-01');    --   1\nSELECT EXTRACT(DECADE FROM DATE '0009-12-31');    --   0\nSELECT EXTRACT(DECADE FROM DATE '0001-01-01 BC'); --   0\nSELECT EXTRACT(DECADE FROM DATE '0002-12-31 BC'); --  -1\nSELECT EXTRACT(DECADE FROM DATE '0011-01-01 BC'); --  -1\nSELECT EXTRACT(DECADE FROM DATE '0012-12-31 BC'); --  -2\n--\n-- all possible fields\n--\nSELECT EXTRACT(MICROSECONDS  FROM DATE '2020-08-11');\nSELECT EXTRACT(MILLISECONDS  FROM DATE '2020-08-11');\nSELECT EXTRACT(SECOND        FROM DATE '2020-08-11');\nSELECT EXTRACT(MINUTE        FROM DATE '2020-08-11');\nSELECT EXTRACT(HOUR          FROM DATE '2020-08-11');\nSELECT EXTRACT(DAY           FROM DATE '2020-08-11');\nSELECT EXTRACT(MONTH         FROM DATE '2020-08-11');\nSELECT EXTRACT(YEAR          FROM DATE '2020-08-11');\nSELECT EXTRACT(YEAR          FROM DATE '2020-08-11 BC');\nSELECT EXTRACT(DECADE        FROM DATE '2020-08-11');\nSELECT EXTRACT(CENTURY       FROM DATE '2020-08-11');\nSELECT EXTRACT(MILLENNIUM    FROM DATE '2020-08-11');\nSELECT EXTRACT(ISOYEAR       FROM DATE '2020-08-11');\nSELECT EXTRACT(ISOYEAR       FROM DATE '2020-08-11 BC');\nSELECT EXTRACT(QUARTER       FROM DATE '2020-08-11');\nSELECT EXTRACT(WEEK          FROM DATE '2020-08-11');\nSELECT EXTRACT(DOW           FROM DATE '2020-08-11');\nSELECT EXTRACT(DOW           FROM DATE '2020-08-16');\nSELECT EXTRACT(ISODOW        FROM DATE '2020-08-11');\nSELECT EXTRACT(ISODOW        FROM DATE '2020-08-16');\nSELECT EXTRACT(DOY           FROM DATE '2020-08-11');\nSELECT EXTRACT(TIMEZONE      FROM DATE '2020-08-11');\nSELECT EXTRACT(TIMEZONE_M    FROM DATE '2020-08-11');\nSELECT EXTRACT(TIMEZONE_H    FROM DATE '2020-08-11');\nSELECT EXTRACT(EPOCH         FROM DATE '2020-08-11');\nSELECT EXTRACT(JULIAN        FROM DATE '2020-08-11');\n--\n-- test trunc function!\n--\nSELECT DATE_TRUNC('MILLENNIUM', TIMESTAMP '1970-03-20 04:30:00.00000'); -- 1001\nSELECT DATE_TRUNC('MILLENNIUM', DATE '1970-03-20'); -- 1001-01-01\nSELECT DATE_TRUNC('CENTURY', TIMESTAMP '1970-03-20 04:30:00.00000'); -- 1901\nSELECT DATE_TRUNC('CENTURY', DATE '1970-03-20'); -- 1901\nSELECT DATE_TRUNC('CENTURY', DATE '2004-08-10'); -- 2001-01-01\nSELECT DATE_TRUNC('CENTURY', DATE '0002-02-04'); -- 0001-01-01\nSELECT DATE_TRUNC('CENTURY', DATE '0055-08-10 BC'); -- 0100-01-01 BC\nSELECT DATE_TRUNC('DECADE', DATE '1993-12-25'); -- 1990-01-01\nSELECT DATE_TRUNC('DECADE', DATE '0004-12-25'); -- 0001-01-01 BC\nSELECT DATE_TRUNC('DECADE', DATE '0002-12-31 BC'); -- 0011-01-01 BC\n--\n-- test infinity\n--\nselect 'infinity'::date, '-infinity'::date;\nselect 'infinity'::date > 'today'::date as t;\nselect '-infinity'::date < 'today'::date as t;\nselect isfinite('infinity'::date), isfinite('-infinity'::date), isfinite('today'::date);\nselect 'infinity'::date = '+infinity'::date as t;\n\n--\n-- oscillating fields from non-finite date:\n--\nSELECT EXTRACT(DAY FROM DATE 'infinity');      -- NULL\nSELECT EXTRACT(DAY FROM DATE '-infinity');     -- NULL\n-- all supported fields\nSELECT EXTRACT(DAY           FROM DATE 'infinity');    -- NULL\nSELECT EXTRACT(MONTH         FROM DATE 'infinity');    -- NULL\nSELECT EXTRACT(QUARTER       FROM DATE 'infinity');    -- NULL\nSELECT EXTRACT(WEEK          FROM DATE 'infinity');    -- NULL\nSELECT EXTRACT(DOW           FROM DATE 'infinity');    -- NULL\nSELECT EXTRACT(ISODOW        FROM DATE 'infinity');    -- NULL\nSELECT EXTRACT(DOY           FROM DATE 'infinity');    -- NULL\n--\n-- monotonic fields from non-finite date:\n--\nSELECT EXTRACT(EPOCH FROM DATE 'infinity');         --  Infinity\nSELECT EXTRACT(EPOCH FROM DATE '-infinity');        -- -Infinity\n-- all supported fields\nSELECT EXTRACT(YEAR       FROM DATE 'infinity');    --  Infinity\nSELECT EXTRACT(DECADE     FROM DATE 'infinity');    --  Infinity\nSELECT EXTRACT(CENTURY    FROM DATE 'infinity');    --  Infinity\nSELECT EXTRACT(MILLENNIUM FROM DATE 'infinity');    --  Infinity\nSELECT EXTRACT(JULIAN     FROM DATE 'infinity');    --  Infinity\nSELECT EXTRACT(ISOYEAR    FROM DATE 'infinity');    --  Infinity\nSELECT EXTRACT(EPOCH      FROM DATE 'infinity');    --  Infinity\n--\n-- wrong fields from non-finite date:\n--\nSELECT EXTRACT(MICROSEC  FROM DATE 'infinity');     -- error\n\n-- test constructors\nselect make_date(2013, 7, 15);\nselect make_date(-44, 3, 15);\nselect make_time(8, 20, 0.0);\n-- should fail\nselect make_date(0, 7, 15);\nselect make_date(2013, 2, 30);\nselect make_date(2013, 13, 1);\nselect make_date(2013, 11, -1);\nSELECT make_date(-2147483648, 1, 1);\nselect make_time(10, 55, 100.1);\nselect make_time(24, 0, 2.1);\n",
+   "--\n-- TIME\n--\n\nCREATE TABLE TIME_TBL (f1 time(2));\n\nINSERT INTO TIME_TBL VALUES ('00:00');\nINSERT INTO TIME_TBL VALUES ('01:00');\n-- as of 7.4, timezone spec should be accepted and ignored\nINSERT INTO TIME_TBL VALUES ('02:03 PST');\nINSERT INTO TIME_TBL VALUES ('11:59 EDT');\nINSERT INTO TIME_TBL VALUES ('12:00');\nINSERT INTO TIME_TBL VALUES ('12:01');\nINSERT INTO TIME_TBL VALUES ('23:59');\nINSERT INTO TIME_TBL VALUES ('11:59:59.99 PM');\n\nINSERT INTO TIME_TBL VALUES ('2003-03-07 15:36:39 America/New_York');\nINSERT INTO TIME_TBL VALUES ('2003-07-07 15:36:39 America/New_York');\n-- this should fail (the timezone offset is not known)\nINSERT INTO TIME_TBL VALUES ('15:36:39 America/New_York');\n\n\nSELECT f1 AS \"Time\" FROM TIME_TBL;\n\nSELECT f1 AS \"Three\" FROM TIME_TBL WHERE f1 < '05:06:07';\n\nSELECT f1 AS \"Five\" FROM TIME_TBL WHERE f1 > '05:06:07';\n\nSELECT f1 AS \"None\" FROM TIME_TBL WHERE f1 < '00:00';\n\nSELECT f1 AS \"Eight\" FROM TIME_TBL WHERE f1 >= '00:00';\n\n-- Check edge cases\nSELECT '23:59:59.999999'::time;\nSELECT '23:59:59.9999999'::time;  -- rounds up\nSELECT '23:59:60'::time;  -- rounds up\nSELECT '24:00:00'::time;  -- allowed\nSELECT '24:00:00.01'::time;  -- not allowed\nSELECT '23:59:60.01'::time;  -- not allowed\nSELECT '24:01:00'::time;  -- not allowed\nSELECT '25:00:00'::time;  -- not allowed\n\n-- Test non-error-throwing API\nSELECT pg_input_is_valid('12:00:00', 'time');\nSELECT pg_input_is_valid('25:00:00', 'time');\nSELECT pg_input_is_valid('15:36:39 America/New_York', 'time');\nSELECT * FROM pg_input_error_info('25:00:00', 'time');\nSELECT * FROM pg_input_error_info('15:36:39 America/New_York', 'time');\n\n--\n-- TIME simple math\n--\n-- We now make a distinction between time and intervals,\n-- and adding two times together makes no sense at all.\n-- Leave in one query to show that it is rejected,\n-- and do the rest of the testing in horology.sql\n-- where we do mixed-type arithmetic. - thomas 2000-12-02\n\nSELECT f1 + time '00:01' AS \"Illegal\" FROM TIME_TBL;\n\n--\n-- test EXTRACT\n--\nSELECT EXTRACT(MICROSECOND FROM TIME '2020-05-26 13:30:25.575401');\nSELECT EXTRACT(MILLISECOND FROM TIME '2020-05-26 13:30:25.575401');\nSELECT EXTRACT(SECOND      FROM TIME '2020-05-26 13:30:25.575401');\nSELECT EXTRACT(MINUTE      FROM TIME '2020-05-26 13:30:25.575401');\nSELECT EXTRACT(HOUR        FROM TIME '2020-05-26 13:30:25.575401');\nSELECT EXTRACT(DAY         FROM TIME '2020-05-26 13:30:25.575401');  -- error\nSELECT EXTRACT(FORTNIGHT   FROM TIME '2020-05-26 13:30:25.575401');  -- error\nSELECT EXTRACT(TIMEZONE    FROM TIME '2020-05-26 13:30:25.575401');  -- error\nSELECT EXTRACT(EPOCH       FROM TIME '2020-05-26 13:30:25.575401');\n\n-- date_part implementation is mostly the same as extract, so only\n-- test a few cases for additional coverage.\nSELECT date_part('microsecond', TIME '2020-05-26 13:30:25.575401');\nSELECT date_part('millisecond', TIME '2020-05-26 13:30:25.575401');\nSELECT date_part('second',      TIME '2020-05-26 13:30:25.575401');\nSELECT date_part('epoch',       TIME '2020-05-26 13:30:25.575401');\n",
+   "--\n-- TIMETZ\n--\n\nCREATE TABLE TIMETZ_TBL (f1 time(2) with time zone);\n\nINSERT INTO TIMETZ_TBL VALUES ('00:01 PDT');\nINSERT INTO TIMETZ_TBL VALUES ('01:00 PDT');\nINSERT INTO TIMETZ_TBL VALUES ('02:03 PDT');\nINSERT INTO TIMETZ_TBL VALUES ('07:07 PST');\nINSERT INTO TIMETZ_TBL VALUES ('08:08 EDT');\nINSERT INTO TIMETZ_TBL VALUES ('11:59 PDT');\nINSERT INTO TIMETZ_TBL VALUES ('12:00 PDT');\nINSERT INTO TIMETZ_TBL VALUES ('12:01 PDT');\nINSERT INTO TIMETZ_TBL VALUES ('23:59 PDT');\nINSERT INTO TIMETZ_TBL VALUES ('11:59:59.99 PM PDT');\n\nINSERT INTO TIMETZ_TBL VALUES ('2003-03-07 15:36:39 America/New_York');\nINSERT INTO TIMETZ_TBL VALUES ('2003-07-07 15:36:39 America/New_York');\n-- this should fail (the timezone offset is not known)\nINSERT INTO TIMETZ_TBL VALUES ('15:36:39 America/New_York');\n-- this should fail (timezone not specified without a date)\nINSERT INTO TIMETZ_TBL VALUES ('15:36:39 m2');\n-- this should fail (dynamic timezone abbreviation without a date)\nINSERT INTO TIMETZ_TBL VALUES ('15:36:39 MSK m2');\n\n\nSELECT f1 AS \"Time TZ\" FROM TIMETZ_TBL;\n\nSELECT f1 AS \"Three\" FROM TIMETZ_TBL WHERE f1 < '05:06:07-07';\n\nSELECT f1 AS \"Seven\" FROM TIMETZ_TBL WHERE f1 > '05:06:07-07';\n\nSELECT f1 AS \"None\" FROM TIMETZ_TBL WHERE f1 < '00:00-07';\n\nSELECT f1 AS \"Ten\" FROM TIMETZ_TBL WHERE f1 >= '00:00-07';\n\n-- Check edge cases\nSELECT '23:59:59.999999 PDT'::timetz;\nSELECT '23:59:59.9999999 PDT'::timetz;  -- rounds up\nSELECT '23:59:60 PDT'::timetz;  -- rounds up\nSELECT '24:00:00 PDT'::timetz;  -- allowed\nSELECT '24:00:00.01 PDT'::timetz;  -- not allowed\nSELECT '23:59:60.01 PDT'::timetz;  -- not allowed\nSELECT '24:01:00 PDT'::timetz;  -- not allowed\nSELECT '25:00:00 PDT'::timetz;  -- not allowed\n\n-- Test non-error-throwing API\nSELECT pg_input_is_valid('12:00:00 PDT', 'timetz');\nSELECT pg_input_is_valid('25:00:00 PDT', 'timetz');\nSELECT pg_input_is_valid('15:36:39 America/New_York', 'timetz');\nSELECT * FROM pg_input_error_info('25:00:00 PDT', 'timetz');\nSELECT * FROM pg_input_error_info('15:36:39 America/New_York', 'timetz');\n\n--\n-- TIME simple math\n--\n-- We now make a distinction between time and intervals,\n-- and adding two times together makes no sense at all.\n-- Leave in one query to show that it is rejected,\n-- and do the rest of the testing in horology.sql\n-- where we do mixed-type arithmetic. - thomas 2000-12-02\n\nSELECT f1 + time with time zone '00:01' AS \"Illegal\" FROM TIMETZ_TBL;\n\n--\n-- test EXTRACT\n--\nSELECT EXTRACT(MICROSECOND FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\nSELECT EXTRACT(MILLISECOND FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\nSELECT EXTRACT(SECOND      FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\nSELECT EXTRACT(MINUTE      FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\nSELECT EXTRACT(HOUR        FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\nSELECT EXTRACT(DAY         FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');  -- error\nSELECT EXTRACT(FORTNIGHT   FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');  -- error\nSELECT EXTRACT(TIMEZONE    FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04:30');\nSELECT EXTRACT(TIMEZONE_HOUR   FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04:30');\nSELECT EXTRACT(TIMEZONE_MINUTE FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04:30');\nSELECT EXTRACT(EPOCH       FROM TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\n\n-- date_part implementation is mostly the same as extract, so only\n-- test a few cases for additional coverage.\nSELECT date_part('microsecond', TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\nSELECT date_part('millisecond', TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\nSELECT date_part('second',      TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\nSELECT date_part('epoch',       TIME WITH TIME ZONE '2020-05-26 13:30:25.575401-04');\n\n--\n-- Test timetz_zone, timetz_izone, AT LOCAL\n--\nBEGIN;\nSET LOCAL TimeZone TO 'UTC';\nCREATE VIEW timetz_local_view AS\n  SELECT f1 AS dat,\n       timezone(f1) AS dat_func,\n       f1 AT LOCAL AS dat_at_local,\n       f1 AT TIME ZONE current_setting('TimeZone') AS dat_at_tz,\n       f1 AT TIME ZONE INTERVAL '00:00' AS dat_at_int\n  FROM TIMETZ_TBL\n  ORDER BY f1;\nSELECT pg_get_viewdef('timetz_local_view', true);\nTABLE timetz_local_view;\nSELECT f1 AS dat,\n       f1 AT TIME ZONE 'UTC+10' AS dat_at_tz,\n       f1 AT TIME ZONE INTERVAL '-10:00' AS dat_at_int\n  FROM TIMETZ_TBL\n  ORDER BY f1;\nROLLBACK;\n",
+   "--\n-- TIMESTAMP\n--\n\nCREATE TABLE TIMESTAMP_TBL (d1 timestamp(2) without time zone);\n\n-- Test shorthand input values\n-- We can't just \"select\" the results since they aren't constants; test for\n-- equality instead.  We can do that by running the test inside a transaction\n-- block, within which the value of 'now' shouldn't change, and so these\n-- related values shouldn't either.\n\nBEGIN;\n\nINSERT INTO TIMESTAMP_TBL VALUES ('today');\nINSERT INTO TIMESTAMP_TBL VALUES ('yesterday');\nINSERT INTO TIMESTAMP_TBL VALUES ('tomorrow');\n-- time zone should be ignored by this data type\nINSERT INTO TIMESTAMP_TBL VALUES ('tomorrow EST');\nINSERT INTO TIMESTAMP_TBL VALUES ('tomorrow zulu');\n\nSELECT count(*) AS One FROM TIMESTAMP_TBL WHERE d1 = timestamp without time zone 'today';\nSELECT count(*) AS Three FROM TIMESTAMP_TBL WHERE d1 = timestamp without time zone 'tomorrow';\nSELECT count(*) AS One FROM TIMESTAMP_TBL WHERE d1 = timestamp without time zone 'yesterday';\n\nCOMMIT;\n\nDELETE FROM TIMESTAMP_TBL;\n\n-- Verify that 'now' *does* change over a reasonable interval such as 100 msec,\n-- and that it doesn't change over the same interval within a transaction block\n\nINSERT INTO TIMESTAMP_TBL VALUES ('now');\nSELECT pg_sleep(0.1);\n\nBEGIN;\nINSERT INTO TIMESTAMP_TBL VALUES ('now');\nSELECT pg_sleep(0.1);\nINSERT INTO TIMESTAMP_TBL VALUES ('now');\nSELECT pg_sleep(0.1);\nSELECT count(*) AS two FROM TIMESTAMP_TBL WHERE d1 = timestamp(2) without time zone 'now';\nSELECT count(d1) AS three, count(DISTINCT d1) AS two FROM TIMESTAMP_TBL;\nCOMMIT;\n\nTRUNCATE TIMESTAMP_TBL;\n\n-- Special values\nINSERT INTO TIMESTAMP_TBL VALUES ('-infinity');\nINSERT INTO TIMESTAMP_TBL VALUES ('infinity');\nINSERT INTO TIMESTAMP_TBL VALUES ('epoch');\n\nSELECT timestamp 'infinity' = timestamp '+infinity' AS t;\n\n-- Postgres v6.0 standard output format\nINSERT INTO TIMESTAMP_TBL VALUES ('Mon Feb 10 17:32:01 1997 PST');\n\n-- Variations on Postgres v6.1 standard output format\nINSERT INTO TIMESTAMP_TBL VALUES ('Mon Feb 10 17:32:01.000001 1997 PST');\nINSERT INTO TIMESTAMP_TBL VALUES ('Mon Feb 10 17:32:01.999999 1997 PST');\nINSERT INTO TIMESTAMP_TBL VALUES ('Mon Feb 10 17:32:01.4 1997 PST');\nINSERT INTO TIMESTAMP_TBL VALUES ('Mon Feb 10 17:32:01.5 1997 PST');\nINSERT INTO TIMESTAMP_TBL VALUES ('Mon Feb 10 17:32:01.6 1997 PST');\n\n-- ISO 8601 format\nINSERT INTO TIMESTAMP_TBL VALUES ('1997-01-02');\nINSERT INTO TIMESTAMP_TBL VALUES ('1997-01-02 03:04:05');\nINSERT INTO TIMESTAMP_TBL VALUES ('1997-02-10 17:32:01-08');\nINSERT INTO TIMESTAMP_TBL VALUES ('1997-02-10 17:32:01-0800');\nINSERT INTO TIMESTAMP_TBL VALUES ('1997-02-10 17:32:01 -08:00');\nINSERT INTO TIMESTAMP_TBL VALUES ('19970210 173201 -0800');\nINSERT INTO TIMESTAMP_TBL VALUES ('1997-06-10 17:32:01 -07:00');\nINSERT INTO TIMESTAMP_TBL VALUES ('2001-09-22T18:19:20');\n\n-- POSIX format (note that the timezone abbrev is just decoration here)\nINSERT INTO TIMESTAMP_TBL VALUES ('2000-03-15 08:14:01 GMT+8');\nINSERT INTO TIMESTAMP_TBL VALUES ('2000-03-15 13:14:02 GMT-1');\nINSERT INTO TIMESTAMP_TBL VALUES ('2000-03-15 12:14:03 GMT-2');\nINSERT INTO TIMESTAMP_TBL VALUES ('2000-03-15 03:14:04 PST+8');\nINSERT INTO TIMESTAMP_TBL VALUES ('2000-03-15 02:14:05 MST+7:00');\n\n-- Variations for acceptable input formats\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 10 17:32:01 1997 -0800');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 10 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 10 5:32PM 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('1997/02/10 17:32:01-0800');\nINSERT INTO TIMESTAMP_TBL VALUES ('1997-02-10 17:32:01 PST');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb-10-1997 17:32:01 PST');\nINSERT INTO TIMESTAMP_TBL VALUES ('02-10-1997 17:32:01 PST');\nINSERT INTO TIMESTAMP_TBL VALUES ('19970210 173201 PST');\nset datestyle to ymd;\nINSERT INTO TIMESTAMP_TBL VALUES ('97FEB10 5:32:01PM UTC');\nINSERT INTO TIMESTAMP_TBL VALUES ('97/02/10 17:32:01 UTC');\nreset datestyle;\nINSERT INTO TIMESTAMP_TBL VALUES ('1997.041 17:32:01 UTC');\nINSERT INTO TIMESTAMP_TBL VALUES ('19970210 173201 America/New_York');\n-- this fails (even though TZ is a no-op, we still look it up)\nINSERT INTO TIMESTAMP_TBL VALUES ('19970710 173201 America/Does_not_exist');\n\n-- Test non-error-throwing API\nSELECT pg_input_is_valid('now', 'timestamp');\nSELECT pg_input_is_valid('garbage', 'timestamp');\nSELECT pg_input_is_valid('2001-01-01 00:00 Nehwon/Lankhmar', 'timestamp');\nSELECT * FROM pg_input_error_info('garbage', 'timestamp');\nSELECT * FROM pg_input_error_info('2001-01-01 00:00 Nehwon/Lankhmar', 'timestamp');\n\n-- Check date conversion and date arithmetic\nINSERT INTO TIMESTAMP_TBL VALUES ('1997-06-10 18:32:01 PDT');\n\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 10 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 11 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 12 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 13 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 14 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 15 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 1997');\n\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 0097 BC');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 0097');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 0597');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 1097');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 1697');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 1797');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 1897');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 2097');\n\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 28 17:32:01 1996');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 29 17:32:01 1996');\nINSERT INTO TIMESTAMP_TBL VALUES ('Mar 01 17:32:01 1996');\nINSERT INTO TIMESTAMP_TBL VALUES ('Dec 30 17:32:01 1996');\nINSERT INTO TIMESTAMP_TBL VALUES ('Dec 31 17:32:01 1996');\nINSERT INTO TIMESTAMP_TBL VALUES ('Jan 01 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 28 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 29 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Mar 01 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Dec 30 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Dec 31 17:32:01 1997');\nINSERT INTO TIMESTAMP_TBL VALUES ('Dec 31 17:32:01 1999');\nINSERT INTO TIMESTAMP_TBL VALUES ('Jan 01 17:32:01 2000');\nINSERT INTO TIMESTAMP_TBL VALUES ('Dec 31 17:32:01 2000');\nINSERT INTO TIMESTAMP_TBL VALUES ('Jan 01 17:32:01 2001');\n\n-- Currently unsupported syntax and ranges\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 -0097');\nINSERT INTO TIMESTAMP_TBL VALUES ('Feb 16 17:32:01 5097 BC');\n\nSELECT d1 FROM TIMESTAMP_TBL;\n\n-- Check behavior at the boundaries of the timestamp range\nSELECT '4714-11-24 00:00:00 BC'::timestamp;\nSELECT '4714-11-23 23:59:59 BC'::timestamp;  -- out of range\nSELECT '294276-12-31 23:59:59'::timestamp;\nSELECT '294277-01-01 00:00:00'::timestamp;  -- out of range\n\n-- Demonstrate functions and operators\nSELECT d1 FROM TIMESTAMP_TBL\n   WHERE d1 > timestamp without time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMP_TBL\n   WHERE d1 < timestamp without time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMP_TBL\n   WHERE d1 = timestamp without time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMP_TBL\n   WHERE d1 != timestamp without time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMP_TBL\n   WHERE d1 <= timestamp without time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMP_TBL\n   WHERE d1 >= timestamp without time zone '1997-01-02';\n\nSELECT d1 - timestamp without time zone '1997-01-02' AS diff\n   FROM TIMESTAMP_TBL WHERE d1 BETWEEN '1902-01-01' AND '2038-01-01';\n\nSELECT date_trunc( 'week', timestamp '2004-02-29 15:44:17.71393' ) AS week_trunc;\n\nSELECT date_trunc( 'ago', timestamp 'infinity' ) AS invalid_trunc;\n\n-- verify date_bin behaves the same as date_trunc for relevant intervals\n\n-- case 1: AD dates, origin < input\nSELECT\n  str,\n  interval,\n  date_trunc(str, ts) = date_bin(interval::interval, ts, timestamp '2001-01-01') AS equal\nFROM (\n  VALUES\n  ('week', '7 d'),\n  ('day', '1 d'),\n  ('hour', '1 h'),\n  ('minute', '1 m'),\n  ('second', '1 s'),\n  ('millisecond', '1 ms'),\n  ('microsecond', '1 us')\n) intervals (str, interval),\n(VALUES (timestamp '2020-02-29 15:44:17.71393')) ts (ts);\n\n-- case 2: BC dates, origin < input\nSELECT\n  str,\n  interval,\n  date_trunc(str, ts) = date_bin(interval::interval, ts, timestamp '2000-01-01 BC') AS equal\nFROM (\n  VALUES\n  ('week', '7 d'),\n  ('day', '1 d'),\n  ('hour', '1 h'),\n  ('minute', '1 m'),\n  ('second', '1 s'),\n  ('millisecond', '1 ms'),\n  ('microsecond', '1 us')\n) intervals (str, interval),\n(VALUES (timestamp '0055-6-10 15:44:17.71393 BC')) ts (ts);\n\n-- case 3: AD dates, origin > input\nSELECT\n  str,\n  interval,\n  date_trunc(str, ts) = date_bin(interval::interval, ts, timestamp '2020-03-02') AS equal\nFROM (\n  VALUES\n  ('week', '7 d'),\n  ('day', '1 d'),\n  ('hour', '1 h'),\n  ('minute', '1 m'),\n  ('second', '1 s'),\n  ('millisecond', '1 ms'),\n  ('microsecond', '1 us')\n) intervals (str, interval),\n(VALUES (timestamp '2020-02-29 15:44:17.71393')) ts (ts);\n\n-- case 4: BC dates, origin > input\nSELECT\n  str,\n  interval,\n  date_trunc(str, ts) = date_bin(interval::interval, ts, timestamp '0055-06-17 BC') AS equal\nFROM (\n  VALUES\n  ('week', '7 d'),\n  ('day', '1 d'),\n  ('hour', '1 h'),\n  ('minute', '1 m'),\n  ('second', '1 s'),\n  ('millisecond', '1 ms'),\n  ('microsecond', '1 us')\n) intervals (str, interval),\n(VALUES (timestamp '0055-6-10 15:44:17.71393 BC')) ts (ts);\n\n-- bin timestamps into arbitrary intervals\nSELECT\n  interval,\n  ts,\n  origin,\n  date_bin(interval::interval, ts, origin)\nFROM (\n  VALUES\n  ('15 days'),\n  ('2 hours'),\n  ('1 hour 30 minutes'),\n  ('15 minutes'),\n  ('10 seconds'),\n  ('100 milliseconds'),\n  ('250 microseconds')\n) intervals (interval),\n(VALUES (timestamp '2020-02-11 15:44:17.71393')) ts (ts),\n(VALUES (timestamp '2001-01-01')) origin (origin);\n\n-- shift bins using the origin parameter:\nSELECT date_bin('5 min'::interval, timestamp '2020-02-01 01:01:01', timestamp '2020-02-01 00:02:30');\n\n-- test roundoff edge case when source < origin\nSELECT date_bin('30 minutes'::interval, timestamp '2024-02-01 15:00:00', timestamp '2024-02-01 17:00:00');\n\n-- disallow intervals with months or years\nSELECT date_bin('5 months'::interval, timestamp '2020-02-01 01:01:01', timestamp '2001-01-01');\nSELECT date_bin('5 years'::interval,  timestamp '2020-02-01 01:01:01', timestamp '2001-01-01');\n\n-- disallow zero intervals\nSELECT date_bin('0 days'::interval, timestamp '1970-01-01 01:00:00' , timestamp '1970-01-01 00:00:00');\n\n-- disallow negative intervals\nSELECT date_bin('-2 days'::interval, timestamp '1970-01-01 01:00:00' , timestamp '1970-01-01 00:00:00');\n\n-- test overflow cases\nselect date_bin('15 minutes'::interval, timestamp '294276-12-30', timestamp '4000-12-20 BC');\nselect date_bin('200000000 days'::interval, '2024-02-01'::timestamp, '2024-01-01'::timestamp);\nselect date_bin('365000 days'::interval, '4400-01-01 BC'::timestamp, '4000-01-01 BC'::timestamp);\n\n-- Test casting within a BETWEEN qualifier\nSELECT d1 - timestamp without time zone '1997-01-02' AS diff\n  FROM TIMESTAMP_TBL\n  WHERE d1 BETWEEN timestamp without time zone '1902-01-01'\n   AND timestamp without time zone '2038-01-01';\n\n-- DATE_PART (timestamp_part)\nSELECT d1 as \"timestamp\",\n   date_part( 'year', d1) AS year, date_part( 'month', d1) AS month,\n   date_part( 'day', d1) AS day, date_part( 'hour', d1) AS hour,\n   date_part( 'minute', d1) AS minute, date_part( 'second', d1) AS second\n   FROM TIMESTAMP_TBL;\n\nSELECT d1 as \"timestamp\",\n   date_part( 'quarter', d1) AS quarter, date_part( 'msec', d1) AS msec,\n   date_part( 'usec', d1) AS usec\n   FROM TIMESTAMP_TBL;\n\nSELECT d1 as \"timestamp\",\n   date_part( 'isoyear', d1) AS isoyear, date_part( 'week', d1) AS week,\n   date_part( 'isodow', d1) AS isodow, date_part( 'dow', d1) AS dow,\n   date_part( 'doy', d1) AS doy\n   FROM TIMESTAMP_TBL;\n\nSELECT d1 as \"timestamp\",\n   date_part( 'decade', d1) AS decade,\n   date_part( 'century', d1) AS century,\n   date_part( 'millennium', d1) AS millennium,\n   round(date_part( 'julian', d1)) AS julian,\n   date_part( 'epoch', d1) AS epoch\n   FROM TIMESTAMP_TBL;\n\n-- extract implementation is mostly the same as date_part, so only\n-- test a few cases for additional coverage.\nSELECT d1 as \"timestamp\",\n   extract(microseconds from d1) AS microseconds,\n   extract(milliseconds from d1) AS milliseconds,\n   extract(seconds from d1) AS seconds,\n   round(extract(julian from d1)) AS julian,\n   extract(epoch from d1) AS epoch\n   FROM TIMESTAMP_TBL;\n\n-- value near upper bound uses special case in code\nSELECT date_part('epoch', '294270-01-01 00:00:00'::timestamp);\nSELECT extract(epoch from '294270-01-01 00:00:00'::timestamp);\n-- another internal overflow test case\nSELECT extract(epoch from '5000-01-01 00:00:00'::timestamp);\n\n-- test edge-case overflow in timestamp subtraction\nSELECT timestamp '294276-12-31 23:59:59' - timestamp '1999-12-23 19:59:04.224193' AS ok;\nSELECT timestamp '294276-12-31 23:59:59' - timestamp '1999-12-23 19:59:04.224192' AS overflows;\n\n-- TO_CHAR()\nSELECT to_char(d1, 'DAY Day day DY Dy dy MONTH Month month RM MON Mon mon')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, 'FMDAY FMDay FMday FMMONTH FMMonth FMmonth FMRM')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, 'Y,YYY YYYY YYY YY Y CC Q MM WW DDD DD D J')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, 'FMY,YYY FMYYYY FMYYY FMYY FMY FMCC FMQ FMMM FMWW FMDDD FMDD FMD FMJ')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, 'HH HH12 HH24 MI SS SSSS')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, E'\"HH:MI:SS is\" HH:MI:SS \"\\\\\"text between quote marks\\\\\"\"')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, 'HH24--text--MI--text--SS')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, 'YYYYTH YYYYth Jth')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, 'YYYY A.D. YYYY a.d. YYYY bc HH:MI:SS P.M. HH:MI:SS p.m. HH:MI:SS pm')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, 'IYYY IYY IY I IW IDDD ID')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d1, 'FMIYYY FMIYY FMIY FMI FMIW FMIDDD FMID')\n   FROM TIMESTAMP_TBL;\n\nSELECT to_char(d, 'FF1 FF2 FF3 FF4 FF5 FF6  ff1 ff2 ff3 ff4 ff5 ff6  MS US')\n   FROM (VALUES\n       ('2018-11-02 12:34:56'::timestamp),\n       ('2018-11-02 12:34:56.78'),\n       ('2018-11-02 12:34:56.78901'),\n       ('2018-11-02 12:34:56.78901234')\n   ) d(d);\n\n-- Roman months, with upper and lower case.\nSELECT i,\n       to_char(i * interval '1mon', 'rm'),\n       to_char(i * interval '1mon', 'RM')\n    FROM generate_series(-13, 13) i;\n\n-- timestamp numeric fields constructor\nSELECT make_timestamp(2014, 12, 28, 6, 30, 45.887);\nSELECT make_timestamp(-44, 3, 15, 12, 30, 15);\n-- should fail\nselect make_timestamp(0, 7, 15, 12, 30, 15);\n\n-- generate_series for timestamp\nselect * from generate_series('2020-01-01 00:00'::timestamp,\n                              '2020-01-02 03:00'::timestamp,\n                              '1 hour'::interval);\n-- the LIMIT should allow this to terminate in a reasonable amount of time\n-- (but that unfortunately doesn't work yet for SELECT * FROM ...)\nselect generate_series('2022-01-01 00:00'::timestamp,\n                       'infinity'::timestamp,\n                       '1 month'::interval) limit 10;\n-- errors\nselect * from generate_series('2020-01-01 00:00'::timestamp,\n                              '2020-01-02 03:00'::timestamp,\n                              '0 hour'::interval);\nselect generate_series(timestamp '1995-08-06 12:12:12', timestamp '1996-08-06 12:12:12', interval 'infinity');\nselect generate_series(timestamp '1995-08-06 12:12:12', timestamp '1996-08-06 12:12:12', interval '-infinity');\n\n\n-- test arithmetic with infinite timestamps\nselect timestamp 'infinity' - timestamp 'infinity';\nselect timestamp 'infinity' - timestamp '-infinity';\nselect timestamp '-infinity' - timestamp 'infinity';\nselect timestamp '-infinity' - timestamp '-infinity';\nselect timestamp 'infinity' - timestamp '1995-08-06 12:12:12';\nselect timestamp '-infinity' - timestamp '1995-08-06 12:12:12';\n\n-- test age() with infinite timestamps\nselect age(timestamp 'infinity');\nselect age(timestamp '-infinity');\nselect age(timestamp 'infinity', timestamp 'infinity');\nselect age(timestamp 'infinity', timestamp '-infinity');\nselect age(timestamp '-infinity', timestamp 'infinity');\nselect age(timestamp '-infinity', timestamp '-infinity');\n\n-- test timestamp near POSTGRES_EPOCH_JDATE\nselect timestamp '1999-12-31 24:00:00';\nselect make_timestamp(1999, 12, 31, 24, 0, 0);\n",
+   "--\n-- TIMESTAMPTZ\n--\n\nCREATE TABLE TIMESTAMPTZ_TBL (d1 timestamp(2) with time zone);\n\n-- Test shorthand input values\n-- We can't just \"select\" the results since they aren't constants; test for\n-- equality instead.  We can do that by running the test inside a transaction\n-- block, within which the value of 'now' shouldn't change, and so these\n-- related values shouldn't either.\n\nBEGIN;\n\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('today');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('yesterday');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('tomorrow');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('tomorrow EST');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('tomorrow zulu');\n\nSELECT count(*) AS One FROM TIMESTAMPTZ_TBL WHERE d1 = timestamp with time zone 'today';\nSELECT count(*) AS One FROM TIMESTAMPTZ_TBL WHERE d1 = timestamp with time zone 'tomorrow';\nSELECT count(*) AS One FROM TIMESTAMPTZ_TBL WHERE d1 = timestamp with time zone 'yesterday';\nSELECT count(*) AS One FROM TIMESTAMPTZ_TBL WHERE d1 = timestamp with time zone 'tomorrow EST';\nSELECT count(*) AS One FROM TIMESTAMPTZ_TBL WHERE d1 = timestamp with time zone 'tomorrow zulu';\n\nCOMMIT;\n\nDELETE FROM TIMESTAMPTZ_TBL;\n\n-- Verify that 'now' *does* change over a reasonable interval such as 100 msec,\n-- and that it doesn't change over the same interval within a transaction block\n\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('now');\nSELECT pg_sleep(0.1);\n\nBEGIN;\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('now');\nSELECT pg_sleep(0.1);\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('now');\nSELECT pg_sleep(0.1);\nSELECT count(*) AS two FROM TIMESTAMPTZ_TBL WHERE d1 = timestamp(2) with time zone 'now';\nSELECT count(d1) AS three, count(DISTINCT d1) AS two FROM TIMESTAMPTZ_TBL;\nCOMMIT;\n\nTRUNCATE TIMESTAMPTZ_TBL;\n\n-- Special values\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('-infinity');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('infinity');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('epoch');\n\nSELECT timestamptz 'infinity' = timestamptz '+infinity' AS t;\n\n-- Postgres v6.0 standard output format\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Mon Feb 10 17:32:01 1997 PST');\n\n-- Variations on Postgres v6.1 standard output format\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Mon Feb 10 17:32:01.000001 1997 PST');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Mon Feb 10 17:32:01.999999 1997 PST');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Mon Feb 10 17:32:01.4 1997 PST');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Mon Feb 10 17:32:01.5 1997 PST');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Mon Feb 10 17:32:01.6 1997 PST');\n\n-- ISO 8601 format\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997-01-02');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997-01-02 03:04:05');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997-02-10 17:32:01-08');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997-02-10 17:32:01-0800');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997-02-10 17:32:01 -08:00');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('19970210 173201 -0800');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997-06-10 17:32:01 -07:00');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('2001-09-22T18:19:20');\n\n-- POSIX format (note that the timezone abbrev is just decoration here)\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('2000-03-15 08:14:01 GMT+8');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('2000-03-15 13:14:02 GMT-1');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('2000-03-15 12:14:03 GMT-2');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('2000-03-15 03:14:04 PST+8');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('2000-03-15 02:14:05 MST+7:00');\n\n-- Variations for acceptable input formats\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 10 17:32:01 1997 -0800');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 10 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 10 5:32PM 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997/02/10 17:32:01-0800');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997-02-10 17:32:01 PST');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb-10-1997 17:32:01 PST');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('02-10-1997 17:32:01 PST');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('19970210 173201 PST');\nset datestyle to ymd;\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('97FEB10 5:32:01PM UTC');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('97/02/10 17:32:01 UTC');\nreset datestyle;\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997.041 17:32:01 UTC');\n\n-- timestamps at different timezones\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('19970210 173201 America/New_York');\nSELECT '19970210 173201' AT TIME ZONE 'America/New_York';\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('19970710 173201 America/New_York');\nSELECT '19970710 173201' AT TIME ZONE 'America/New_York';\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('19970710 173201 America/Does_not_exist');\nSELECT '19970710 173201' AT TIME ZONE 'America/Does_not_exist';\n\n-- Daylight saving time for timestamps beyond 32-bit time_t range.\nSELECT '20500710 173201 Europe/Helsinki'::timestamptz; -- DST\nSELECT '20500110 173201 Europe/Helsinki'::timestamptz; -- non-DST\n\nSELECT '205000-07-10 17:32:01 Europe/Helsinki'::timestamptz; -- DST\nSELECT '205000-01-10 17:32:01 Europe/Helsinki'::timestamptz; -- non-DST\n\n-- Recognize \"LMT\" as whatever it means in the current zone\nSELECT 'Jan 01 00:00:00 1000 LMT'::timestamptz;\nSELECT 'Jan 01 00:00:00 2024 LMT'::timestamptz;\nSET timezone = 'Europe/London';\nSELECT 'Jan 01 00:00:00 1000 LMT'::timestamptz;\nSELECT 'Jan 01 00:00:00 2024 LMT'::timestamptz;\n-- which might be nothing\nSET timezone = 'UTC';\nSELECT 'Jan 01 00:00:00 2024 LMT'::timestamptz;  -- fail\n-- Another example of an abbrev that varies across zones\nSELECT '1912-01-01 00:00 MMT'::timestamptz;  -- from timezone_abbreviations\nSET timezone = 'America/Montevideo';\nSELECT '1912-01-01 00:00'::timestamptz;\nSELECT '1912-01-01 00:00 MMT'::timestamptz;\nSELECT '1912-01-01 00:00 MMT'::timestamptz AT TIME ZONE 'UTC';\nRESET timezone;\n\n-- Test non-error-throwing API\nSELECT pg_input_is_valid('now', 'timestamptz');\nSELECT pg_input_is_valid('garbage', 'timestamptz');\nSELECT pg_input_is_valid('2001-01-01 00:00 Nehwon/Lankhmar', 'timestamptz');\nSELECT * FROM pg_input_error_info('garbage', 'timestamptz');\nSELECT * FROM pg_input_error_info('2001-01-01 00:00 Nehwon/Lankhmar', 'timestamptz');\n\n-- Check date conversion and date arithmetic\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('1997-06-10 18:32:01 PDT');\n\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 10 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 11 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 12 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 13 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 14 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 15 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 1997');\n\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 0097 BC');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 0097');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 0597');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 1097');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 1697');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 1797');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 1897');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 2097');\n\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 28 17:32:01 1996');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 29 17:32:01 1996');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Mar 01 17:32:01 1996');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Dec 30 17:32:01 1996');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Dec 31 17:32:01 1996');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Jan 01 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 28 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 29 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Mar 01 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Dec 30 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Dec 31 17:32:01 1997');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Dec 31 17:32:01 1999');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Jan 01 17:32:01 2000');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Dec 31 17:32:01 2000');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Jan 01 17:32:01 2001');\n\n-- Currently unsupported syntax and ranges\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 -0097');\nINSERT INTO TIMESTAMPTZ_TBL VALUES ('Feb 16 17:32:01 5097 BC');\n\n-- Alternative field order that we've historically supported (sort of)\n-- with regular and POSIXy timezone specs\nSELECT 'Wed Jul 11 10:51:14 America/New_York 2001'::timestamptz;\nSELECT 'Wed Jul 11 10:51:14 GMT-4 2001'::timestamptz;\nSELECT 'Wed Jul 11 10:51:14 GMT+4 2001'::timestamptz;\nSELECT 'Wed Jul 11 10:51:14 PST-03:00 2001'::timestamptz;\nSELECT 'Wed Jul 11 10:51:14 PST+03:00 2001'::timestamptz;\n\nSELECT d1 FROM TIMESTAMPTZ_TBL;\n\n-- Check behavior at the boundaries of the timestamp range\nSELECT '4714-11-24 00:00:00+00 BC'::timestamptz;\nSELECT '4714-11-23 16:00:00-08 BC'::timestamptz;\nSELECT 'Sun Nov 23 16:00:00 4714 PST BC'::timestamptz;\nSELECT '4714-11-23 23:59:59+00 BC'::timestamptz;  -- out of range\nSELECT '294276-12-31 23:59:59+00'::timestamptz;\nSELECT '294276-12-31 15:59:59-08'::timestamptz;\nSELECT '294277-01-01 00:00:00+00'::timestamptz;  -- out of range\nSELECT '294277-12-31 16:00:00-08'::timestamptz;  -- out of range\n\n-- Demonstrate functions and operators\nSELECT d1 FROM TIMESTAMPTZ_TBL\n   WHERE d1 > timestamp with time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMPTZ_TBL\n   WHERE d1 < timestamp with time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMPTZ_TBL\n   WHERE d1 = timestamp with time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMPTZ_TBL\n   WHERE d1 != timestamp with time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMPTZ_TBL\n   WHERE d1 <= timestamp with time zone '1997-01-02';\n\nSELECT d1 FROM TIMESTAMPTZ_TBL\n   WHERE d1 >= timestamp with time zone '1997-01-02';\n\nSELECT d1 - timestamp with time zone '1997-01-02' AS diff\n   FROM TIMESTAMPTZ_TBL WHERE d1 BETWEEN '1902-01-01' AND '2038-01-01';\n\nSELECT date_trunc( 'week', timestamp with time zone '2004-02-29 15:44:17.71393' ) AS week_trunc;\nSELECT date_trunc( 'ago', timestamp with time zone 'infinity' ) AS invalid_trunc;\n\nSELECT date_trunc('day', timestamp with time zone '2001-02-16 20:38:40+00', 'Australia/Sydney') as sydney_trunc;  -- zone name\nSELECT date_trunc('day', timestamp with time zone '2001-02-16 20:38:40+00', 'GMT') as gmt_trunc;  -- fixed-offset abbreviation\nSELECT date_trunc('day', timestamp with time zone '2001-02-16 20:38:40+00', 'VET') as vet_trunc;  -- variable-offset abbreviation\nSELECT date_trunc('ago', timestamp with time zone 'infinity', 'GMT') AS invalid_zone_trunc;\n\n\n\n-- verify date_bin behaves the same as date_trunc for relevant intervals\nSELECT\n  str,\n  interval,\n  date_trunc(str, ts, 'Australia/Sydney') = date_bin(interval::interval, ts, timestamp with time zone '2001-01-01+11') AS equal\nFROM (\n  VALUES\n  ('day', '1 d'),\n  ('hour', '1 h'),\n  ('minute', '1 m'),\n  ('second', '1 s'),\n  ('millisecond', '1 ms'),\n  ('microsecond', '1 us')\n) intervals (str, interval),\n(VALUES (timestamptz '2020-02-29 15:44:17.71393+00')) ts (ts);\n\n-- bin timestamps into arbitrary intervals\nSELECT\n  interval,\n  ts,\n  origin,\n  date_bin(interval::interval, ts, origin)\nFROM (\n  VALUES\n  ('15 days'),\n  ('2 hours'),\n  ('1 hour 30 minutes'),\n  ('15 minutes'),\n  ('10 seconds'),\n  ('100 milliseconds'),\n  ('250 microseconds')\n) intervals (interval),\n(VALUES (timestamptz '2020-02-11 15:44:17.71393')) ts (ts),\n(VALUES (timestamptz '2001-01-01')) origin (origin);\n\n-- shift bins using the origin parameter:\nSELECT date_bin('5 min'::interval, timestamptz '2020-02-01 01:01:01+00', timestamptz '2020-02-01 00:02:30+00');\n\n-- test roundoff edge case when source < origin\nSELECT date_bin('30 minutes'::interval, timestamptz '2024-02-01 15:00:00', timestamptz '2024-02-01 17:00:00');\n\n-- disallow intervals with months or years\nSELECT date_bin('5 months'::interval, timestamp with time zone '2020-02-01 01:01:01+00', timestamp with time zone '2001-01-01+00');\nSELECT date_bin('5 years'::interval,  timestamp with time zone '2020-02-01 01:01:01+00', timestamp with time zone '2001-01-01+00');\n\n-- disallow zero intervals\nSELECT date_bin('0 days'::interval, timestamp with time zone '1970-01-01 01:00:00+00' , timestamp with time zone '1970-01-01 00:00:00+00');\n\n-- disallow negative intervals\nSELECT date_bin('-2 days'::interval, timestamp with time zone '1970-01-01 01:00:00+00' , timestamp with time zone '1970-01-01 00:00:00+00');\n\n-- test overflow cases\nselect date_bin('15 minutes'::interval, timestamptz '294276-12-30', timestamptz '4000-12-20 BC');\nselect date_bin('200000000 days'::interval, '2024-02-01'::timestamptz, '2024-01-01'::timestamptz);\nselect date_bin('365000 days'::interval, '4400-01-01 BC'::timestamptz, '4000-01-01 BC'::timestamptz);\n\n-- Test casting within a BETWEEN qualifier\nSELECT d1 - timestamp with time zone '1997-01-02' AS diff\n  FROM TIMESTAMPTZ_TBL\n  WHERE d1 BETWEEN timestamp with time zone '1902-01-01' AND timestamp with time zone '2038-01-01';\n\n-- DATE_PART (timestamptz_part)\nSELECT d1 as timestamptz,\n   date_part( 'year', d1) AS year, date_part( 'month', d1) AS month,\n   date_part( 'day', d1) AS day, date_part( 'hour', d1) AS hour,\n   date_part( 'minute', d1) AS minute, date_part( 'second', d1) AS second\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT d1 as timestamptz,\n   date_part( 'quarter', d1) AS quarter, date_part( 'msec', d1) AS msec,\n   date_part( 'usec', d1) AS usec\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT d1 as timestamptz,\n   date_part( 'isoyear', d1) AS isoyear, date_part( 'week', d1) AS week,\n   date_part( 'isodow', d1) AS isodow, date_part( 'dow', d1) AS dow,\n   date_part( 'doy', d1) AS doy\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT d1 as timestamptz,\n   date_part( 'decade', d1) AS decade,\n   date_part( 'century', d1) AS century,\n   date_part( 'millennium', d1) AS millennium,\n   round(date_part( 'julian', d1)) AS julian,\n   date_part( 'epoch', d1) AS epoch\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT d1 as timestamptz,\n   date_part( 'timezone', d1) AS timezone,\n   date_part( 'timezone_hour', d1) AS timezone_hour,\n   date_part( 'timezone_minute', d1) AS timezone_minute\n   FROM TIMESTAMPTZ_TBL;\n\n-- extract implementation is mostly the same as date_part, so only\n-- test a few cases for additional coverage.\nSELECT d1 as \"timestamp\",\n   extract(microseconds from d1) AS microseconds,\n   extract(milliseconds from d1) AS milliseconds,\n   extract(seconds from d1) AS seconds,\n   round(extract(julian from d1)) AS julian,\n   extract(epoch from d1) AS epoch\n   FROM TIMESTAMPTZ_TBL;\n\n-- value near upper bound uses special case in code\nSELECT date_part('epoch', '294270-01-01 00:00:00+00'::timestamptz);\nSELECT extract(epoch from '294270-01-01 00:00:00+00'::timestamptz);\n-- another internal overflow test case\nSELECT extract(epoch from '5000-01-01 00:00:00+00'::timestamptz);\n\n-- test edge-case overflow in timestamp subtraction\nSELECT timestamptz '294276-12-31 23:59:59 UTC' - timestamptz '1999-12-23 19:59:04.224193 UTC' AS ok;\nSELECT timestamptz '294276-12-31 23:59:59 UTC' - timestamptz '1999-12-23 19:59:04.224192 UTC' AS overflows;\n\n-- TO_CHAR()\nSELECT to_char(d1, 'DAY Day day DY Dy dy MONTH Month month RM MON Mon mon')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, 'FMDAY FMDay FMday FMMONTH FMMonth FMmonth FMRM')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, 'Y,YYY YYYY YYY YY Y CC Q MM WW DDD DD D J')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, 'FMY,YYY FMYYYY FMYYY FMYY FMY FMCC FMQ FMMM FMWW FMDDD FMDD FMD FMJ')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, 'HH HH12 HH24 MI SS SSSS')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, E'\"HH:MI:SS is\" HH:MI:SS \"\\\\\"text between quote marks\\\\\"\"')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, 'HH24--text--MI--text--SS')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, 'YYYYTH YYYYth Jth')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, 'YYYY A.D. YYYY a.d. YYYY bc HH:MI:SS P.M. HH:MI:SS p.m. HH:MI:SS pm')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, 'IYYY IYY IY I IW IDDD ID')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d1, 'FMIYYY FMIYY FMIY FMI FMIW FMIDDD FMID')\n   FROM TIMESTAMPTZ_TBL;\n\nSELECT to_char(d, 'FF1 FF2 FF3 FF4 FF5 FF6  ff1 ff2 ff3 ff4 ff5 ff6  MS US')\n   FROM (VALUES\n       ('2018-11-02 12:34:56'::timestamptz),\n       ('2018-11-02 12:34:56.78'),\n       ('2018-11-02 12:34:56.78901'),\n       ('2018-11-02 12:34:56.78901234')\n   ) d(d);\n\n-- Check OF, TZH, TZM with various zone offsets, particularly fractional hours\nSET timezone = '00:00';\nSELECT to_char(now(), 'OF') as \"OF\", to_char(now(), 'TZH:TZM') as \"TZH:TZM\";\nSET timezone = '+02:00';\nSELECT to_char(now(), 'OF') as \"OF\", to_char(now(), 'TZH:TZM') as \"TZH:TZM\";\nSET timezone = '-13:00';\nSELECT to_char(now(), 'OF') as \"OF\", to_char(now(), 'TZH:TZM') as \"TZH:TZM\";\nSET timezone = '-00:30';\nSELECT to_char(now(), 'OF') as \"OF\", to_char(now(), 'TZH:TZM') as \"TZH:TZM\";\nSET timezone = '00:30';\nSELECT to_char(now(), 'OF') as \"OF\", to_char(now(), 'TZH:TZM') as \"TZH:TZM\";\nSET timezone = '-04:30';\nSELECT to_char(now(), 'OF') as \"OF\", to_char(now(), 'TZH:TZM') as \"TZH:TZM\";\nSET timezone = '04:30';\nSELECT to_char(now(), 'OF') as \"OF\", to_char(now(), 'TZH:TZM') as \"TZH:TZM\";\nSET timezone = '-04:15';\nSELECT to_char(now(), 'OF') as \"OF\", to_char(now(), 'TZH:TZM') as \"TZH:TZM\";\nSET timezone = '04:15';\nSELECT to_char(now(), 'OF') as \"OF\", to_char(now(), 'TZH:TZM') as \"TZH:TZM\";\nRESET timezone;\n\n-- Check of, tzh, tzm with various zone offsets.\nSET timezone = '00:00';\nSELECT to_char(now(), 'of') as \"Of\", to_char(now(), 'tzh:tzm') as \"tzh:tzm\";\nSET timezone = '+02:00';\nSELECT to_char(now(), 'of') as \"of\", to_char(now(), 'tzh:tzm') as \"tzh:tzm\";\nSET timezone = '-13:00';\nSELECT to_char(now(), 'of') as \"of\", to_char(now(), 'tzh:tzm') as \"tzh:tzm\";\nSET timezone = '-00:30';\nSELECT to_char(now(), 'of') as \"of\", to_char(now(), 'tzh:tzm') as \"tzh:tzm\";\nSET timezone = '00:30';\nSELECT to_char(now(), 'of') as \"of\", to_char(now(), 'tzh:tzm') as \"tzh:tzm\";\nSET timezone = '-04:30';\nSELECT to_char(now(), 'of') as \"of\", to_char(now(), 'tzh:tzm') as \"tzh:tzm\";\nSET timezone = '04:30';\nSELECT to_char(now(), 'of') as \"of\", to_char(now(), 'tzh:tzm') as \"tzh:tzm\";\nSET timezone = '-04:15';\nSELECT to_char(now(), 'of') as \"of\", to_char(now(), 'tzh:tzm') as \"tzh:tzm\";\nSET timezone = '04:15';\nSELECT to_char(now(), 'of') as \"of\", to_char(now(), 'tzh:tzm') as \"tzh:tzm\";\nRESET timezone;\n\n\nCREATE TABLE TIMESTAMPTZ_TST (a int , b timestamptz);\n\n-- Test year field value with len > 4\nINSERT INTO TIMESTAMPTZ_TST VALUES(1, 'Sat Mar 12 23:58:48 1000 IST');\nINSERT INTO TIMESTAMPTZ_TST VALUES(2, 'Sat Mar 12 23:58:48 10000 IST');\nINSERT INTO TIMESTAMPTZ_TST VALUES(3, 'Sat Mar 12 23:58:48 100000 IST');\nINSERT INTO TIMESTAMPTZ_TST VALUES(3, '10000 Mar 12 23:58:48 IST');\nINSERT INTO TIMESTAMPTZ_TST VALUES(4, '100000312 23:58:48 IST');\nINSERT INTO TIMESTAMPTZ_TST VALUES(4, '1000000312 23:58:48 IST');\n--Verify data\nSELECT * FROM TIMESTAMPTZ_TST ORDER BY a;\n--Cleanup\nDROP TABLE TIMESTAMPTZ_TST;\n\n-- test timestamptz constructors\nset TimeZone to 'America/New_York';\n\n-- numeric timezone\nSELECT make_timestamptz(1973, 07, 15, 08, 15, 55.33);\nSELECT make_timestamptz(1973, 07, 15, 08, 15, 55.33, '+2');\nSELECT make_timestamptz(1973, 07, 15, 08, 15, 55.33, '-2');\nWITH tzs (tz) AS (VALUES\n    ('+1'), ('+1:'), ('+1:0'), ('+100'), ('+1:00'), ('+01:00'),\n    ('+10'), ('+1000'), ('+10:'), ('+10:0'), ('+10:00'), ('+10:00:'),\n    ('+10:00:1'), ('+10:00:01'),\n    ('+10:00:10'))\n     SELECT make_timestamptz(2010, 2, 27, 3, 45, 00, tz), tz FROM tzs;\n\n-- these should fail\nSELECT make_timestamptz(1973, 07, 15, 08, 15, 55.33, '2');\nSELECT make_timestamptz(2014, 12, 10, 10, 10, 10, '+16');\nSELECT make_timestamptz(2014, 12, 10, 10, 10, 10, '-16');\n\n-- should be true\nSELECT make_timestamptz(1973, 07, 15, 08, 15, 55.33, '+2') = '1973-07-15 08:15:55.33+02'::timestamptz;\n\n-- full timezone names\nSELECT make_timestamptz(2014, 12, 10, 0, 0, 0, 'Europe/Prague') = timestamptz '2014-12-10 00:00:00 Europe/Prague';\nSELECT make_timestamptz(2014, 12, 10, 0, 0, 0, 'Europe/Prague') AT TIME ZONE 'UTC';\nSELECT make_timestamptz(1881, 12, 10, 0, 0, 0, 'Asia/Singapore') AT TIME ZONE 'UTC';\nSELECT make_timestamptz(1881, 12, 10, 0, 0, 0, 'Pacific/Honolulu') AT TIME ZONE 'UTC';\nSELECT make_timestamptz(1881, 12, 10, 0, 0, 0, 'Europe/Paris') AT TIME ZONE 'UTC';\nSELECT make_timestamptz(1910, 12, 24, 0, 0, 0, 'Nehwon/Lankhmar');\n\n-- abbreviations\nSELECT make_timestamptz(2008, 12, 10, 10, 10, 10, 'EST');\nSELECT make_timestamptz(2008, 12, 10, 10, 10, 10, 'EDT');\nSELECT make_timestamptz(2014, 12, 10, 10, 10, 10, 'FOO8BAR');\n\n-- POSIX\nSELECT make_timestamptz(2014, 12, 10, 10, 10, 10, 'PST8PDT,M3.2.0,M11.1.0');\n\nRESET TimeZone;\n\n-- generate_series for timestamptz\nselect * from generate_series('2020-01-01 00:00'::timestamptz,\n                              '2020-01-02 03:00'::timestamptz,\n                              '1 hour'::interval);\n-- the LIMIT should allow this to terminate in a reasonable amount of time\n-- (but that unfortunately doesn't work yet for SELECT * FROM ...)\nselect generate_series('2022-01-01 00:00'::timestamptz,\n                       'infinity'::timestamptz,\n                       '1 month'::interval) limit 10;\n-- errors\nselect * from generate_series('2020-01-01 00:00'::timestamptz,\n                              '2020-01-02 03:00'::timestamptz,\n                              '0 hour'::interval);\nselect generate_series(timestamptz '1995-08-06 12:12:12', timestamptz '1996-08-06 12:12:12', interval 'infinity');\nselect generate_series(timestamptz '1995-08-06 12:12:12', timestamptz '1996-08-06 12:12:12', interval '-infinity');\n\n-- Interval crossing time shift for Europe/Warsaw timezone (with DST)\nSET TimeZone to 'UTC';\n\nSELECT date_add('2022-10-30 00:00:00+01'::timestamptz,\n                '1 day'::interval);\nSELECT date_add('2021-10-31 00:00:00+02'::timestamptz,\n                '1 day'::interval,\n                'Europe/Warsaw');\nSELECT date_subtract('2022-10-30 00:00:00+01'::timestamptz,\n                     '1 day'::interval);\nSELECT date_subtract('2021-10-31 00:00:00+02'::timestamptz,\n                     '1 day'::interval,\n                     'Europe/Warsaw');\nSELECT * FROM generate_series('2021-12-31 23:00:00+00'::timestamptz,\n                              '2020-12-31 23:00:00+00'::timestamptz,\n                              '-1 month'::interval,\n                              'Europe/Warsaw');\nRESET TimeZone;\n\n--\n-- Test behavior with a dynamic (time-varying) timezone abbreviation.\n-- These tests rely on the knowledge that MSK (Europe/Moscow standard time)\n-- moved forwards in Mar 2011 and backwards again in Oct 2014.\n--\n\nSET TimeZone to 'UTC';\n\nSELECT '2011-03-27 00:00:00 Europe/Moscow'::timestamptz;\nSELECT '2011-03-27 01:00:00 Europe/Moscow'::timestamptz;\nSELECT '2011-03-27 01:59:59 Europe/Moscow'::timestamptz;\nSELECT '2011-03-27 02:00:00 Europe/Moscow'::timestamptz;\nSELECT '2011-03-27 02:00:01 Europe/Moscow'::timestamptz;\nSELECT '2011-03-27 02:59:59 Europe/Moscow'::timestamptz;\nSELECT '2011-03-27 03:00:00 Europe/Moscow'::timestamptz;\nSELECT '2011-03-27 03:00:01 Europe/Moscow'::timestamptz;\nSELECT '2011-03-27 04:00:00 Europe/Moscow'::timestamptz;\n\nSELECT '2011-03-27 00:00:00 MSK'::timestamptz;\nSELECT '2011-03-27 01:00:00 MSK'::timestamptz;\nSELECT '2011-03-27 01:59:59 MSK'::timestamptz;\nSELECT '2011-03-27 02:00:00 MSK'::timestamptz;\nSELECT '2011-03-27 02:00:01 MSK'::timestamptz;\nSELECT '2011-03-27 02:59:59 MSK'::timestamptz;\nSELECT '2011-03-27 03:00:00 MSK'::timestamptz;\nSELECT '2011-03-27 03:00:01 MSK'::timestamptz;\nSELECT '2011-03-27 04:00:00 MSK'::timestamptz;\n\nSELECT '2014-10-26 00:00:00 Europe/Moscow'::timestamptz;\nSELECT '2014-10-26 00:59:59 Europe/Moscow'::timestamptz;\nSELECT '2014-10-26 01:00:00 Europe/Moscow'::timestamptz;\nSELECT '2014-10-26 01:00:01 Europe/Moscow'::timestamptz;\nSELECT '2014-10-26 02:00:00 Europe/Moscow'::timestamptz;\n\nSELECT '2014-10-26 00:00:00 MSK'::timestamptz;\nSELECT '2014-10-26 00:59:59 MSK'::timestamptz;\nSELECT '2014-10-26 01:00:00 MSK'::timestamptz;\nSELECT '2014-10-26 01:00:01 MSK'::timestamptz;\nSELECT '2014-10-26 02:00:00 MSK'::timestamptz;\n\nSELECT '2011-03-27 00:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-27 01:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-27 01:59:59'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-27 02:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-27 02:00:01'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-27 02:59:59'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-27 03:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-27 03:00:01'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-27 04:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';\n\nSELECT '2011-03-27 00:00:00'::timestamp AT TIME ZONE 'MSK';\nSELECT '2011-03-27 01:00:00'::timestamp AT TIME ZONE 'MSK';\nSELECT '2011-03-27 01:59:59'::timestamp AT TIME ZONE 'MSK';\nSELECT '2011-03-27 02:00:00'::timestamp AT TIME ZONE 'MSK';\nSELECT '2011-03-27 02:00:01'::timestamp AT TIME ZONE 'MSK';\nSELECT '2011-03-27 02:59:59'::timestamp AT TIME ZONE 'MSK';\nSELECT '2011-03-27 03:00:00'::timestamp AT TIME ZONE 'MSK';\nSELECT '2011-03-27 03:00:01'::timestamp AT TIME ZONE 'MSK';\nSELECT '2011-03-27 04:00:00'::timestamp AT TIME ZONE 'MSK';\n\nSELECT '2014-10-26 00:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2014-10-26 00:59:59'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2014-10-26 01:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2014-10-26 01:00:01'::timestamp AT TIME ZONE 'Europe/Moscow';\nSELECT '2014-10-26 02:00:00'::timestamp AT TIME ZONE 'Europe/Moscow';\n\nSELECT '2014-10-26 00:00:00'::timestamp AT TIME ZONE 'MSK';\nSELECT '2014-10-26 00:59:59'::timestamp AT TIME ZONE 'MSK';\nSELECT '2014-10-26 01:00:00'::timestamp AT TIME ZONE 'MSK';\nSELECT '2014-10-26 01:00:01'::timestamp AT TIME ZONE 'MSK';\nSELECT '2014-10-26 02:00:00'::timestamp AT TIME ZONE 'MSK';\n\nSELECT make_timestamptz(2014, 10, 26, 0, 0, 0, 'MSK');\nSELECT make_timestamptz(2014, 10, 26, 1, 0, 0, 'MSK');\n\nSELECT to_timestamp(         0);          -- 1970-01-01 00:00:00+00\nSELECT to_timestamp( 946684800);          -- 2000-01-01 00:00:00+00\nSELECT to_timestamp(1262349296.7890123);  -- 2010-01-01 12:34:56.789012+00\n-- edge cases\nSELECT to_timestamp(-210866803200);       --   4714-11-24 00:00:00+00 BC\n-- upper limit varies between integer and float timestamps, so hard to test\n-- nonfinite values\nSELECT to_timestamp(' Infinity'::float);\nSELECT to_timestamp('-Infinity'::float);\nSELECT to_timestamp('NaN'::float);\n\n\nSET TimeZone to 'Europe/Moscow';\n\nSELECT '2011-03-26 21:00:00 UTC'::timestamptz;\nSELECT '2011-03-26 22:00:00 UTC'::timestamptz;\nSELECT '2011-03-26 22:59:59 UTC'::timestamptz;\nSELECT '2011-03-26 23:00:00 UTC'::timestamptz;\nSELECT '2011-03-26 23:00:01 UTC'::timestamptz;\nSELECT '2011-03-26 23:59:59 UTC'::timestamptz;\nSELECT '2011-03-27 00:00:00 UTC'::timestamptz;\n\nSELECT '2014-10-25 21:00:00 UTC'::timestamptz;\nSELECT '2014-10-25 21:59:59 UTC'::timestamptz;\nSELECT '2014-10-25 22:00:00 UTC'::timestamptz;\nSELECT '2014-10-25 22:00:01 UTC'::timestamptz;\nSELECT '2014-10-25 23:00:00 UTC'::timestamptz;\n\nRESET TimeZone;\n\nSELECT '2011-03-26 21:00:00 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-26 22:00:00 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-26 22:59:59 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-26 23:00:00 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-26 23:00:01 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-26 23:59:59 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2011-03-27 00:00:00 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\n\nSELECT '2014-10-25 21:00:00 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2014-10-25 21:59:59 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2014-10-25 22:00:00 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2014-10-25 22:00:01 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\nSELECT '2014-10-25 23:00:00 UTC'::timestamptz AT TIME ZONE 'Europe/Moscow';\n\nSELECT '2011-03-26 21:00:00 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2011-03-26 22:00:00 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2011-03-26 22:59:59 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2011-03-26 23:00:00 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2011-03-26 23:00:01 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2011-03-26 23:59:59 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2011-03-27 00:00:00 UTC'::timestamptz AT TIME ZONE 'MSK';\n\nSELECT '2014-10-25 21:00:00 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2014-10-25 21:59:59 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2014-10-25 22:00:00 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2014-10-25 22:00:01 UTC'::timestamptz AT TIME ZONE 'MSK';\nSELECT '2014-10-25 23:00:00 UTC'::timestamptz AT TIME ZONE 'MSK';\n\n--\n-- Test LOCAL time zone\n--\nBEGIN;\nSET LOCAL TIME ZONE 'Europe/Paris';\nVALUES (CAST('1978-07-07 19:38 America/New_York' AS TIMESTAMP WITH TIME ZONE) AT LOCAL);\nVALUES (TIMESTAMP '1978-07-07 19:38' AT LOCAL);\nSET LOCAL TIME ZONE 'Australia/Sydney';\nVALUES (CAST('1978-07-07 19:38 America/New_York' AS TIMESTAMP WITH TIME ZONE) AT LOCAL);\nVALUES (TIMESTAMP '1978-07-07 19:38' AT LOCAL);\nSET LOCAL TimeZone TO 'UTC';\nCREATE VIEW timestamp_local_view AS\n  SELECT CAST('1978-07-07 19:38 America/New_York' AS TIMESTAMP WITH TIME ZONE) AT LOCAL AS ttz_at_local,\n         timezone(CAST('1978-07-07 19:38 America/New_York' AS TIMESTAMP WITH TIME ZONE)) AS ttz_func,\n         TIMESTAMP '1978-07-07 19:38' AT LOCAL AS t_at_local,\n         timezone(TIMESTAMP '1978-07-07 19:38') AS t_func;\nSELECT pg_get_viewdef('timestamp_local_view', true);\n\\x\nTABLE timestamp_local_view;\n\\x\nDROP VIEW timestamp_local_view;\nCOMMIT;\n\n--\n-- Test that AT TIME ZONE isn't misoptimized when using an index (bug #14504)\n--\ncreate temp table tmptz (f1 timestamptz primary key);\ninsert into tmptz values ('2017-01-18 00:00+00');\nexplain (costs off)\nselect * from tmptz where f1 at time zone 'utc' = '2017-01-18 00:00';\nselect * from tmptz where f1 at time zone 'utc' = '2017-01-18 00:00';\n\n-- test arithmetic with infinite timestamps\nSELECT timestamptz 'infinity' - timestamptz 'infinity';\nSELECT timestamptz 'infinity' - timestamptz '-infinity';\nSELECT timestamptz '-infinity' - timestamptz 'infinity';\nSELECT timestamptz '-infinity' - timestamptz '-infinity';\nSELECT timestamptz 'infinity' - timestamptz '1995-08-06 12:12:12';\nSELECT timestamptz '-infinity' - timestamptz '1995-08-06 12:12:12';\n\n-- test age() with infinite timestamps\nSELECT age(timestamptz 'infinity');\nSELECT age(timestamptz '-infinity');\nSELECT age(timestamptz 'infinity', timestamptz 'infinity');\nSELECT age(timestamptz 'infinity', timestamptz '-infinity');\nSELECT age(timestamptz '-infinity', timestamptz 'infinity');\nSELECT age(timestamptz '-infinity', timestamptz '-infinity');\n\n-- test timestamp near POSTGRES_EPOCH_JDATE\nselect timestamptz '1999-12-31 24:00:00';\nselect make_timestamptz(1999, 12, 31, 24, 0, 0);\n",
+   "--\n-- INTERVAL\n--\n\nSET DATESTYLE = 'ISO';\nSET IntervalStyle to postgres;\n\n-- check acceptance of \"time zone style\"\nSELECT INTERVAL '01:00' AS \"One hour\";\nSELECT INTERVAL '+02:00' AS \"Two hours\";\nSELECT INTERVAL '-08:00' AS \"Eight hours\";\nSELECT INTERVAL '-1 +02:03' AS \"22 hours ago...\";\nSELECT INTERVAL '-1 days +02:03' AS \"22 hours ago...\";\nSELECT INTERVAL '1.5 weeks' AS \"Ten days twelve hours\";\nSELECT INTERVAL '1.5 months' AS \"One month 15 days\";\nSELECT INTERVAL '10 years -11 month -12 days +13:14' AS \"9 years...\";\nSELECT INTERVAL 'infinity' AS \"eternity\";\nSELECT INTERVAL '-infinity' AS \"beginning of time\";\n\nCREATE TABLE INTERVAL_TBL (f1 interval);\n\nINSERT INTO INTERVAL_TBL (f1) VALUES ('@ 1 minute');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('@ 5 hour');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('@ 10 day');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('@ 34 year');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('@ 3 months');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('@ 14 seconds ago');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('1 day 2 hours 3 minutes 4 seconds');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('6 years');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('5 months');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('5 months 12 hours');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('infinity');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('-infinity');\n\n-- badly formatted interval\nINSERT INTO INTERVAL_TBL (f1) VALUES ('badly formatted interval');\nINSERT INTO INTERVAL_TBL (f1) VALUES ('@ 30 eons ago');\n\n-- Test non-error-throwing API\nSELECT pg_input_is_valid('1.5 weeks', 'interval');\nSELECT pg_input_is_valid('garbage', 'interval');\nSELECT pg_input_is_valid('@ 30 eons ago', 'interval');\nSELECT * FROM pg_input_error_info('garbage', 'interval');\nSELECT * FROM pg_input_error_info('@ 30 eons ago', 'interval');\n\n-- test interval operators\n\nSELECT * FROM INTERVAL_TBL;\n\nSELECT * FROM INTERVAL_TBL\n   WHERE INTERVAL_TBL.f1 <> interval '@ 10 days';\n\nSELECT * FROM INTERVAL_TBL\n   WHERE INTERVAL_TBL.f1 <= interval '@ 5 hours';\n\nSELECT * FROM INTERVAL_TBL\n   WHERE INTERVAL_TBL.f1 < interval '@ 1 day';\n\nSELECT * FROM INTERVAL_TBL\n   WHERE INTERVAL_TBL.f1 = interval '@ 34 years';\n\nSELECT * FROM INTERVAL_TBL\n   WHERE INTERVAL_TBL.f1 >= interval '@ 1 month';\n\nSELECT * FROM INTERVAL_TBL\n   WHERE INTERVAL_TBL.f1 > interval '@ 3 seconds ago';\n\nSELECT r1.*, r2.*\n   FROM INTERVAL_TBL r1, INTERVAL_TBL r2\n   WHERE r1.f1 > r2.f1\n   ORDER BY r1.f1, r2.f1;\n\n-- test unary minus\n\nSELECT f1, -f1 FROM INTERVAL_TBL;\nSELECT -('-2147483648 months'::interval); -- should fail\nSELECT -('-2147483647 months'::interval); -- ok\nSELECT -('-2147483648 days'::interval); -- should fail\nSELECT -('-2147483647 days'::interval); -- ok\nSELECT -('-9223372036854775808 us'::interval); -- should fail\nSELECT -('-9223372036854775807 us'::interval); -- ok\nSELECT -('-2147483647 months -2147483647 days -9223372036854775807 us'::interval); -- should fail\n\n-- Test intervals that are large enough to overflow 64 bits in comparisons\nCREATE TEMP TABLE INTERVAL_TBL_OF (f1 interval);\nINSERT INTO INTERVAL_TBL_OF (f1) VALUES\n  ('2147483647 days 2147483647 months'),\n  ('2147483647 days -2147483648 months'),\n  ('1 year'),\n  ('-2147483648 days 2147483647 months'),\n  ('-2147483648 days -2147483648 months');\n-- these should fail as out-of-range\nINSERT INTO INTERVAL_TBL_OF (f1) VALUES ('2147483648 days');\nINSERT INTO INTERVAL_TBL_OF (f1) VALUES ('-2147483649 days');\nINSERT INTO INTERVAL_TBL_OF (f1) VALUES ('2147483647 years');\nINSERT INTO INTERVAL_TBL_OF (f1) VALUES ('-2147483648 years');\n\n-- Test edge-case overflow detection in interval multiplication\nselect extract(epoch from '256 microseconds'::interval * (2^55)::float8);\n\nSELECT r1.*, r2.*\n   FROM INTERVAL_TBL_OF r1, INTERVAL_TBL_OF r2\n   WHERE r1.f1 > r2.f1\n   ORDER BY r1.f1, r2.f1;\n\nCREATE INDEX ON INTERVAL_TBL_OF USING btree (f1);\nSET enable_seqscan TO false;\nEXPLAIN (COSTS OFF)\nSELECT f1 FROM INTERVAL_TBL_OF r1 ORDER BY f1;\nSELECT f1 FROM INTERVAL_TBL_OF r1 ORDER BY f1;\nRESET enable_seqscan;\n\n-- subtracting about-to-overflow values should result in 0\nSELECT f1 - f1 FROM INTERVAL_TBL_OF;\n\nDROP TABLE INTERVAL_TBL_OF;\n\n-- Test multiplication and division with intervals.\n-- Floating point arithmetic rounding errors can lead to unexpected results,\n-- though the code attempts to do the right thing and round up to days and\n-- minutes to avoid results such as '3 days 24:00 hours' or '14:20:60'.\n-- Note that it is expected for some day components to be greater than 29 and\n-- some time components be greater than 23:59:59 due to how intervals are\n-- stored internally.\n\nCREATE TABLE INTERVAL_MULDIV_TBL (span interval);\nCOPY INTERVAL_MULDIV_TBL FROM STDIN;\n41 mon 12 days 360:00\n-41 mon -12 days +360:00\n-12 days\n9 mon -27 days 12:34:56\n-3 years 482 days 76:54:32.189\n4 mon\n14 mon\n999 mon 999 days\n\\.\n\nSELECT span * 0.3 AS product\nFROM INTERVAL_MULDIV_TBL;\n\nSELECT span * 8.2 AS product\nFROM INTERVAL_MULDIV_TBL;\n\nSELECT span / 10 AS quotient\nFROM INTERVAL_MULDIV_TBL;\n\nSELECT span / 100 AS quotient\nFROM INTERVAL_MULDIV_TBL;\n\nDROP TABLE INTERVAL_MULDIV_TBL;\n\nSET DATESTYLE = 'postgres';\nSET IntervalStyle to postgres_verbose;\n\nSELECT * FROM INTERVAL_TBL;\n\n-- multiplication and division overflow test cases\nSELECT '3000000 months'::interval * 1000;\nSELECT '3000000 months'::interval / 0.001;\nSELECT '3000000 days'::interval * 1000;\nSELECT '3000000 days'::interval / 0.001;\nSELECT '1 month 2146410 days'::interval * 1000.5002;\nSELECT '4611686018427387904 usec'::interval / 0.1;\n\n-- test avg(interval), which is somewhat fragile since people have been\n-- known to change the allowed input syntax for type interval without\n-- updating pg_aggregate.agginitval\n\nselect avg(f1) from interval_tbl where isfinite(f1);\n\n-- test long interval input\nselect '4 millenniums 5 centuries 4 decades 1 year 4 months 4 days 17 minutes 31 seconds'::interval;\n\n-- test long interval output\n-- Note: the actual maximum length of the interval output is longer,\n-- but we need the test to work for both integer and floating-point\n-- timestamps.\nselect '100000000y 10mon -1000000000d -100000h -10min -10.000001s ago'::interval;\n\n-- test justify_hours() and justify_days()\n\nSELECT justify_hours(interval '6 months 3 days 52 hours 3 minutes 2 seconds') as \"6 mons 5 days 4 hours 3 mins 2 seconds\";\nSELECT justify_days(interval '6 months 36 days 5 hours 4 minutes 3 seconds') as \"7 mons 6 days 5 hours 4 mins 3 seconds\";\n\nSELECT justify_hours(interval '2147483647 days 24 hrs');\nSELECT justify_days(interval '2147483647 months 30 days');\n\n-- test justify_interval()\n\nSELECT justify_interval(interval '1 month -1 hour') as \"1 month -1 hour\";\n\nSELECT justify_interval(interval '2147483647 days 24 hrs');\nSELECT justify_interval(interval '-2147483648 days -24 hrs');\nSELECT justify_interval(interval '2147483647 months 30 days');\nSELECT justify_interval(interval '-2147483648 months -30 days');\nSELECT justify_interval(interval '2147483647 months 30 days -24 hrs');\nSELECT justify_interval(interval '-2147483648 months -30 days 24 hrs');\nSELECT justify_interval(interval '2147483647 months -30 days 1440 hrs');\nSELECT justify_interval(interval '-2147483648 months 30 days -1440 hrs');\n\n-- test fractional second input, and detection of duplicate units\nSET DATESTYLE = 'ISO';\nSET IntervalStyle TO postgres;\n\nSELECT '1 millisecond'::interval, '1 microsecond'::interval,\n       '500 seconds 99 milliseconds 51 microseconds'::interval;\nSELECT '3 days 5 milliseconds'::interval;\n\nSELECT '1 second 2 seconds'::interval;              -- error\nSELECT '10 milliseconds 20 milliseconds'::interval; -- error\nSELECT '5.5 seconds 3 milliseconds'::interval;      -- error\nSELECT '1:20:05 5 microseconds'::interval;          -- error\nSELECT '1 day 1 day'::interval;                     -- error\nSELECT interval '1-2';  -- SQL year-month literal\nSELECT interval '999' second;  -- oversize leading field is ok\nSELECT interval '999' minute;\nSELECT interval '999' hour;\nSELECT interval '999' day;\nSELECT interval '999' month;\n\n-- test SQL-spec syntaxes for restricted field sets\nSELECT interval '1' year;\nSELECT interval '2' month;\nSELECT interval '3' day;\nSELECT interval '4' hour;\nSELECT interval '5' minute;\nSELECT interval '6' second;\nSELECT interval '1' year to month;\nSELECT interval '1-2' year to month;\nSELECT interval '1 2' day to hour;\nSELECT interval '1 2:03' day to hour;\nSELECT interval '1 2:03:04' day to hour;\nSELECT interval '1 2' day to minute;\nSELECT interval '1 2:03' day to minute;\nSELECT interval '1 2:03:04' day to minute;\nSELECT interval '1 2' day to second;\nSELECT interval '1 2:03' day to second;\nSELECT interval '1 2:03:04' day to second;\nSELECT interval '1 2' hour to minute;\nSELECT interval '1 2:03' hour to minute;\nSELECT interval '1 2:03:04' hour to minute;\nSELECT interval '1 2' hour to second;\nSELECT interval '1 2:03' hour to second;\nSELECT interval '1 2:03:04' hour to second;\nSELECT interval '1 2' minute to second;\nSELECT interval '1 2:03' minute to second;\nSELECT interval '1 2:03:04' minute to second;\nSELECT interval '1 +2:03' minute to second;\nSELECT interval '1 +2:03:04' minute to second;\nSELECT interval '1 -2:03' minute to second;\nSELECT interval '1 -2:03:04' minute to second;\nSELECT interval '123 11' day to hour; -- ok\nSELECT interval '123 11' day; -- not ok\nSELECT interval '123 11'; -- not ok, too ambiguous\nSELECT interval '123 2:03 -2:04'; -- not ok, redundant hh:mm fields\n\n-- test syntaxes for restricted precision\nSELECT interval(0) '1 day 01:23:45.6789';\nSELECT interval(2) '1 day 01:23:45.6789';\nSELECT interval '12:34.5678' minute to second(2);  -- per SQL spec\nSELECT interval '1.234' second;\nSELECT interval '1.234' second(2);\nSELECT interval '1 2.345' day to second(2);\nSELECT interval '1 2:03' day to second(2);\nSELECT interval '1 2:03.4567' day to second(2);\nSELECT interval '1 2:03:04.5678' day to second(2);\nSELECT interval '1 2.345' hour to second(2);\nSELECT interval '1 2:03.45678' hour to second(2);\nSELECT interval '1 2:03:04.5678' hour to second(2);\nSELECT interval '1 2.3456' minute to second(2);\nSELECT interval '1 2:03.5678' minute to second(2);\nSELECT interval '1 2:03:04.5678' minute to second(2);\nSELECT interval '2562047788:00:54.775807' second(2);  -- out of range\nSELECT interval '-2562047788:00:54.775807' second(2);  -- out of range\n\n-- test casting to restricted precision (bug #14479)\nSELECT f1, f1::INTERVAL DAY TO MINUTE AS \"minutes\",\n  (f1 + INTERVAL '1 month')::INTERVAL MONTH::INTERVAL YEAR AS \"years\"\n  FROM interval_tbl;\n\n-- test inputting and outputting SQL standard interval literals\nSET IntervalStyle TO sql_standard;\nSELECT  interval '0'                       AS \"zero\",\n        interval '1-2' year to month       AS \"year-month\",\n        interval '1 2:03:04' day to second AS \"day-time\",\n        - interval '1-2'                   AS \"negative year-month\",\n        - interval '1 2:03:04'             AS \"negative day-time\";\n\n-- test input of some not-quite-standard interval values in the sql style\nSET IntervalStyle TO postgres;\nSELECT  interval '+1 -1:00:00',\n        interval '-1 +1:00:00',\n        interval '+1-2 -3 +4:05:06.789',\n        interval '-1-2 +3 -4:05:06.789';\n\n-- cases that trigger sign-matching rules in the sql style\nSELECT  interval '-23 hours 45 min 12.34 sec',\n        interval '-1 day 23 hours 45 min 12.34 sec',\n        interval '-1 year 2 months 1 day 23 hours 45 min 12.34 sec',\n        interval '-1 year 2 months 1 day 23 hours 45 min +12.34 sec';\n\n-- test output of couple non-standard interval values in the sql style\nSET IntervalStyle TO sql_standard;\nSELECT  interval '1 day -1 hours',\n        interval '-1 days +1 hours',\n        interval '1 years 2 months -3 days 4 hours 5 minutes 6.789 seconds',\n        - interval '1 years 2 months -3 days 4 hours 5 minutes 6.789 seconds';\n\n-- cases that trigger sign-matching rules in the sql style\nSELECT  interval '-23 hours 45 min 12.34 sec',\n        interval '-1 day 23 hours 45 min 12.34 sec',\n        interval '-1 year 2 months 1 day 23 hours 45 min 12.34 sec',\n        interval '-1 year 2 months 1 day 23 hours 45 min +12.34 sec';\n\n-- edge case for sign-matching rules\nSELECT  interval '';  -- error\n\n-- test outputting iso8601 intervals\nSET IntervalStyle to iso_8601;\nselect  interval '0'                                AS \"zero\",\n        interval '1-2'                              AS \"a year 2 months\",\n        interval '1 2:03:04'                        AS \"a bit over a day\",\n        interval '2:03:04.45679'                    AS \"a bit over 2 hours\",\n        (interval '1-2' + interval '3 4:05:06.7')   AS \"all fields\",\n        (interval '1-2' - interval '3 4:05:06.7')   AS \"mixed sign\",\n        (- interval '1-2' + interval '3 4:05:06.7') AS \"negative\";\n\n-- test inputting ISO 8601 4.4.2.1 \"Format With Time Unit Designators\"\nSET IntervalStyle to sql_standard;\nselect  interval 'P0Y'                    AS \"zero\",\n        interval 'P1Y2M'                  AS \"a year 2 months\",\n        interval 'P1W'                    AS \"a week\",\n        interval 'P1DT2H3M4S'             AS \"a bit over a day\",\n        interval 'P1Y2M3DT4H5M6.7S'       AS \"all fields\",\n        interval 'P-1Y-2M-3DT-4H-5M-6.7S' AS \"negative\",\n        interval 'PT-0.1S'                AS \"fractional second\";\n\n-- test inputting ISO 8601 4.4.2.2 \"Alternative Format\"\nSET IntervalStyle to postgres;\nselect  interval 'P00021015T103020'       AS \"ISO8601 Basic Format\",\n        interval 'P0002-10-15T10:30:20'   AS \"ISO8601 Extended Format\";\n\n-- Make sure optional ISO8601 alternative format fields are optional.\nselect  interval 'P0002'                  AS \"year only\",\n        interval 'P0002-10'               AS \"year month\",\n        interval 'P0002-10-15'            AS \"year month day\",\n        interval 'P0002T1S'               AS \"year only plus time\",\n        interval 'P0002-10T1S'            AS \"year month plus time\",\n        interval 'P0002-10-15T1S'         AS \"year month day plus time\",\n        interval 'PT10'                   AS \"hour only\",\n        interval 'PT10:30'                AS \"hour minute\";\n\n-- Check handling of fractional fields in ISO8601 format.\nselect interval 'P1Y0M3DT4H5M6S';\nselect interval 'P1.0Y0M3DT4H5M6S';\nselect interval 'P1.1Y0M3DT4H5M6S';\nselect interval 'P1.Y0M3DT4H5M6S';\nselect interval 'P.1Y0M3DT4H5M6S';\nselect interval 'P10.5e4Y';  -- not per spec, but we've historically taken it\nselect interval 'P.Y0M3DT4H5M6S';  -- error\n\n-- test a couple rounding cases that changed since 8.3 w/ HAVE_INT64_TIMESTAMP.\nSET IntervalStyle to postgres_verbose;\nselect interval '-10 mons -3 days +03:55:06.70';\nselect interval '1 year 2 mons 3 days 04:05:06.699999';\nselect interval '0:0:0.7', interval '@ 0.70 secs', interval '0.7 seconds';\n\n-- test time fields using entire 64 bit microseconds range\nselect interval '2562047788.01521550194 hours';\nselect interval '-2562047788.01521550222 hours';\nselect interval '153722867280.912930117 minutes';\nselect interval '-153722867280.912930133 minutes';\nselect interval '9223372036854.775807 seconds';\nselect interval '-9223372036854.775808 seconds';\nselect interval '9223372036854775.807 milliseconds';\nselect interval '-9223372036854775.808 milliseconds';\nselect interval '9223372036854775807 microseconds';\nselect interval '-9223372036854775808 microseconds';\n\nselect interval 'PT2562047788H54.775807S';\nselect interval 'PT-2562047788H-54.775808S';\n\nselect interval 'PT2562047788:00:54.775807';\n\nselect interval 'PT2562047788.0152155019444';\nselect interval 'PT-2562047788.0152155022222';\n\n-- overflow each date/time field\nselect interval '2147483648 years';\nselect interval '-2147483649 years';\nselect interval '2147483648 months';\nselect interval '-2147483649 months';\nselect interval '2147483648 days';\nselect interval '-2147483649 days';\nselect interval '2562047789 hours';\nselect interval '-2562047789 hours';\nselect interval '153722867281 minutes';\nselect interval '-153722867281 minutes';\nselect interval '9223372036855 seconds';\nselect interval '-9223372036855 seconds';\nselect interval '9223372036854777 millisecond';\nselect interval '-9223372036854777 millisecond';\nselect interval '9223372036854775808 microsecond';\nselect interval '-9223372036854775809 microsecond';\n\nselect interval 'P2147483648';\nselect interval 'P-2147483649';\nselect interval 'P1-2147483647-2147483647';\nselect interval 'PT2562047789';\nselect interval 'PT-2562047789';\n\n-- overflow with date/time unit aliases\nselect interval '2147483647 weeks';\nselect interval '-2147483648 weeks';\nselect interval '2147483647 decades';\nselect interval '-2147483648 decades';\nselect interval '2147483647 centuries';\nselect interval '-2147483648 centuries';\nselect interval '2147483647 millennium';\nselect interval '-2147483648 millennium';\n\nselect interval '1 week 2147483647 days';\nselect interval '-1 week -2147483648 days';\nselect interval '2147483647 days 1 week';\nselect interval '-2147483648 days -1 week';\n\nselect interval 'P1W2147483647D';\nselect interval 'P-1W-2147483648D';\nselect interval 'P2147483647D1W';\nselect interval 'P-2147483648D-1W';\n\nselect interval '1 decade 2147483647 years';\nselect interval '1 century 2147483647 years';\nselect interval '1 millennium 2147483647 years';\nselect interval '-1 decade -2147483648 years';\nselect interval '-1 century -2147483648 years';\nselect interval '-1 millennium -2147483648 years';\n\nselect interval '2147483647 years 1 decade';\nselect interval '2147483647 years 1 century';\nselect interval '2147483647 years 1 millennium';\nselect interval '-2147483648 years -1 decade';\nselect interval '-2147483648 years -1 century';\nselect interval '-2147483648 years -1 millennium';\n\n-- overflowing with fractional fields - postgres format\nselect interval '0.1 millennium 2147483647 months';\nselect interval '0.1 centuries 2147483647 months';\nselect interval '0.1 decades 2147483647 months';\nselect interval '0.1 yrs 2147483647 months';\nselect interval '-0.1 millennium -2147483648 months';\nselect interval '-0.1 centuries -2147483648 months';\nselect interval '-0.1 decades -2147483648 months';\nselect interval '-0.1 yrs -2147483648 months';\n\nselect interval '2147483647 months 0.1 millennium';\nselect interval '2147483647 months 0.1 centuries';\nselect interval '2147483647 months 0.1 decades';\nselect interval '2147483647 months 0.1 yrs';\nselect interval '-2147483648 months -0.1 millennium';\nselect interval '-2147483648 months -0.1 centuries';\nselect interval '-2147483648 months -0.1 decades';\nselect interval '-2147483648 months -0.1 yrs';\n\nselect interval '0.1 months 2147483647 days';\nselect interval '-0.1 months -2147483648 days';\nselect interval '2147483647 days 0.1 months';\nselect interval '-2147483648 days -0.1 months';\n\nselect interval '0.5 weeks 2147483647 days';\nselect interval '-0.5 weeks -2147483648 days';\nselect interval '2147483647 days 0.5 weeks';\nselect interval '-2147483648 days -0.5 weeks';\n\nselect interval '0.01 months 9223372036854775807 microseconds';\nselect interval '-0.01 months -9223372036854775808 microseconds';\nselect interval '9223372036854775807 microseconds 0.01 months';\nselect interval '-9223372036854775808 microseconds -0.01 months';\n\nselect interval '0.1 weeks 9223372036854775807 microseconds';\nselect interval '-0.1 weeks -9223372036854775808 microseconds';\nselect interval '9223372036854775807 microseconds 0.1 weeks';\nselect interval '-9223372036854775808 microseconds -0.1 weeks';\n\nselect interval '0.1 days 9223372036854775807 microseconds';\nselect interval '-0.1 days -9223372036854775808 microseconds';\nselect interval '9223372036854775807 microseconds 0.1 days';\nselect interval '-9223372036854775808 microseconds -0.1 days';\n\n-- overflowing with fractional fields - ISO8601 format\nselect interval 'P0.1Y2147483647M';\nselect interval 'P-0.1Y-2147483648M';\nselect interval 'P2147483647M0.1Y';\nselect interval 'P-2147483648M-0.1Y';\n\nselect interval 'P0.1M2147483647D';\nselect interval 'P-0.1M-2147483648D';\nselect interval 'P2147483647D0.1M';\nselect interval 'P-2147483648D-0.1M';\n\nselect interval 'P0.5W2147483647D';\nselect interval 'P-0.5W-2147483648D';\nselect interval 'P2147483647D0.5W';\nselect interval 'P-2147483648D-0.5W';\n\nselect interval 'P0.01MT2562047788H54.775807S';\nselect interval 'P-0.01MT-2562047788H-54.775808S';\n\nselect interval 'P0.1DT2562047788H54.775807S';\nselect interval 'P-0.1DT-2562047788H-54.775808S';\n\nselect interval 'PT2562047788.1H54.775807S';\nselect interval 'PT-2562047788.1H-54.775808S';\n\nselect interval 'PT2562047788H0.1M54.775807S';\nselect interval 'PT-2562047788H-0.1M-54.775808S';\n\n-- overflowing with fractional fields - ISO8601 alternative format\nselect interval 'P0.1-2147483647-00';\nselect interval 'P00-0.1-2147483647';\nselect interval 'P00-0.01-00T2562047788:00:54.775807';\nselect interval 'P00-00-0.1T2562047788:00:54.775807';\nselect interval 'PT2562047788.1:00:54.775807';\nselect interval 'PT2562047788:01.:54.775807';\n\n-- overflowing with fractional fields - SQL standard format\nselect interval '0.1 2562047788:0:54.775807';\nselect interval '0.1 2562047788:0:54.775808 ago';\n\nselect interval '2562047788.1:0:54.775807';\nselect interval '2562047788.1:0:54.775808 ago';\n\nselect interval '2562047788:0.1:54.775807';\nselect interval '2562047788:0.1:54.775808 ago';\n\n-- overflowing using AGO with INT_MIN\nselect interval '-2147483648 months ago';\nselect interval '-2147483648 days ago';\nselect interval '-9223372036854775808 microseconds ago';\nselect interval '-2147483648 months -2147483648 days -9223372036854775808 microseconds ago';\n\n-- overflowing using make_interval\nselect make_interval(years := 178956971);\nselect make_interval(years := -178956971);\nselect make_interval(years := 1, months := 2147483647);\nselect make_interval(years := -1, months := -2147483648);\nselect make_interval(weeks := 306783379);\nselect make_interval(weeks := -306783379);\nselect make_interval(weeks := 1, days := 2147483647);\nselect make_interval(weeks := -1, days := -2147483648);\nselect make_interval(secs := 1e308);\nselect make_interval(secs := 1e18);\nselect make_interval(secs := -1e18);\nselect make_interval(mins := 1, secs := 9223372036800.0);\nselect make_interval(mins := -1, secs := -9223372036800.0);\n\n-- test that INT_MIN number is formatted properly\nSET IntervalStyle to postgres;\nselect interval '-2147483647 months -2147483648 days -9223372036854775808 us';\nSET IntervalStyle to sql_standard;\nselect interval '-2147483647 months -2147483648 days -9223372036854775808 us';\nSET IntervalStyle to iso_8601;\nselect interval '-2147483647 months -2147483648 days -9223372036854775808 us';\nSET IntervalStyle to postgres_verbose;\nselect interval '-2147483647 months -2147483648 days -9223372036854775808 us';\n\n-- check that '30 days' equals '1 month' according to the hash function\nselect '30 days'::interval = '1 month'::interval as t;\nselect interval_hash('30 days'::interval) = interval_hash('1 month'::interval) as t;\n\n-- numeric constructor\nselect make_interval(years := 2);\nselect make_interval(years := 1, months := 6);\nselect make_interval(years := 1, months := -1, weeks := 5, days := -7, hours := 25, mins := -180);\n\nselect make_interval() = make_interval(years := 0, months := 0, weeks := 0, days := 0, mins := 0, secs := 0.0);\nselect make_interval(hours := -2, mins := -10, secs := -25.3);\n\nselect make_interval(years := 'inf'::float::int);\nselect make_interval(months := 'NaN'::float::int);\nselect make_interval(secs := 'inf');\nselect make_interval(secs := 'NaN');\nselect make_interval(secs := 7e12);\n\n--\n-- test EXTRACT\n--\nSELECT f1,\n    EXTRACT(MICROSECOND FROM f1) AS MICROSECOND,\n    EXTRACT(MILLISECOND FROM f1) AS MILLISECOND,\n    EXTRACT(SECOND FROM f1) AS SECOND,\n    EXTRACT(MINUTE FROM f1) AS MINUTE,\n    EXTRACT(HOUR FROM f1) AS HOUR,\n    EXTRACT(DAY FROM f1) AS DAY,\n    EXTRACT(WEEK FROM f1) AS WEEK,\n    EXTRACT(MONTH FROM f1) AS MONTH,\n    EXTRACT(QUARTER FROM f1) AS QUARTER,\n    EXTRACT(YEAR FROM f1) AS YEAR,\n    EXTRACT(DECADE FROM f1) AS DECADE,\n    EXTRACT(CENTURY FROM f1) AS CENTURY,\n    EXTRACT(MILLENNIUM FROM f1) AS MILLENNIUM,\n    EXTRACT(EPOCH FROM f1) AS EPOCH\n    FROM INTERVAL_TBL;\n\nSELECT -f1,\n    EXTRACT(MICROSECOND FROM -f1) AS MICROSECOND,\n    EXTRACT(MILLISECOND FROM -f1) AS MILLISECOND,\n    EXTRACT(SECOND FROM -f1) AS SECOND,\n    EXTRACT(MINUTE FROM -f1) AS MINUTE,\n    EXTRACT(HOUR FROM -f1) AS HOUR,\n    EXTRACT(DAY FROM -f1) AS DAY,\n    EXTRACT(WEEK FROM -f1) AS WEEK,\n    EXTRACT(MONTH FROM -f1) AS MONTH,\n    EXTRACT(QUARTER FROM -f1) AS QUARTER,\n    EXTRACT(YEAR FROM -f1) AS YEAR,\n    EXTRACT(DECADE FROM -f1) AS DECADE,\n    EXTRACT(CENTURY FROM -f1) AS CENTURY,\n    EXTRACT(MILLENNIUM FROM -f1) AS MILLENNIUM,\n    EXTRACT(EPOCH FROM -f1) AS EPOCH\n    FROM INTERVAL_TBL;\n\nSELECT EXTRACT(FORTNIGHT FROM INTERVAL '2 days');  -- error\nSELECT EXTRACT(TIMEZONE FROM INTERVAL '2 days');  -- error\n\nSELECT EXTRACT(DECADE FROM INTERVAL '100 y');\nSELECT EXTRACT(DECADE FROM INTERVAL '99 y');\nSELECT EXTRACT(DECADE FROM INTERVAL '-99 y');\nSELECT EXTRACT(DECADE FROM INTERVAL '-100 y');\n\nSELECT EXTRACT(CENTURY FROM INTERVAL '100 y');\nSELECT EXTRACT(CENTURY FROM INTERVAL '99 y');\nSELECT EXTRACT(CENTURY FROM INTERVAL '-99 y');\nSELECT EXTRACT(CENTURY FROM INTERVAL '-100 y');\n\n-- date_part implementation is mostly the same as extract, so only\n-- test a few cases for additional coverage.\nSELECT f1,\n    date_part('microsecond', f1) AS microsecond,\n    date_part('millisecond', f1) AS millisecond,\n    date_part('second', f1) AS second,\n    date_part('epoch', f1) AS epoch\n    FROM INTERVAL_TBL;\n\n-- internal overflow test case\nSELECT extract(epoch from interval '1000000000 days');\n\n--\n-- test infinite intervals\n--\n\n-- largest finite intervals\nSELECT interval '-2147483648 months -2147483648 days -9223372036854775807 us';\nSELECT interval '2147483647 months 2147483647 days 9223372036854775806 us';\n\n-- infinite intervals\nSELECT interval '-2147483648 months -2147483648 days -9223372036854775808 us';\nSELECT interval '2147483647 months 2147483647 days 9223372036854775807 us';\n\nCREATE TABLE INFINITE_INTERVAL_TBL (i interval);\nINSERT INTO INFINITE_INTERVAL_TBL VALUES ('infinity'), ('-infinity'), ('1 year 2 days 3 hours');\n\nSELECT i, isfinite(i) FROM INFINITE_INTERVAL_TBL;\n\n-- test basic arithmetic\nCREATE FUNCTION eval(expr text)\nRETURNS text AS\n$$\nDECLARE\n  result text;\nBEGIN\n  EXECUTE 'select '||expr INTO result;\n  RETURN result;\nEXCEPTION WHEN OTHERS THEN\n  RETURN SQLERRM;\nEND\n$$\nLANGUAGE plpgsql;\n\nSELECT d AS date, i AS interval,\n       eval(format('date %L + interval %L', d, i)) AS plus,\n       eval(format('date %L - interval %L', d, i)) AS minus\nFROM (VALUES (date '-infinity'),\n             (date '1995-08-06'),\n             (date 'infinity')) AS t1(d),\n     (VALUES (interval '-infinity'),\n             (interval 'infinity')) AS t2(i);\n\nSELECT i1 AS interval1, i2 AS interval2,\n       eval(format('interval %L + interval %L', i1, i2)) AS plus,\n       eval(format('interval %L - interval %L', i1, i2)) AS minus\nFROM (VALUES (interval '-infinity'),\n             (interval '2 months'),\n             (interval 'infinity')) AS t1(i1),\n     (VALUES (interval '-infinity'),\n             (interval '10 days'),\n             (interval 'infinity')) AS t2(i2);\n\nSELECT interval '2147483646 months 2147483646 days 9223372036854775806 us' + interval '1 month 1 day 1 us';\nSELECT interval '-2147483647 months -2147483647 days -9223372036854775807 us' + interval '-1 month -1 day -1 us';\nSELECT interval '2147483646 months 2147483646 days 9223372036854775806 us' - interval '-1 month -1 day -1 us';\nSELECT interval '-2147483647 months -2147483647 days -9223372036854775807 us' - interval '1 month 1 day 1 us';\n\nSELECT t AS timestamp, i AS interval,\n       eval(format('timestamp %L + interval %L', t, i)) AS plus,\n       eval(format('timestamp %L - interval %L', t, i)) AS minus\nFROM (VALUES (timestamp '-infinity'),\n             (timestamp '1995-08-06 12:30:15'),\n             (timestamp 'infinity')) AS t1(t),\n     (VALUES (interval '-infinity'),\n             (interval 'infinity')) AS t2(i);\n\nSELECT t AT TIME ZONE 'GMT' AS timestamptz, i AS interval,\n       eval(format('timestamptz %L + interval %L', t, i)) AS plus,\n       eval(format('timestamptz %L - interval %L', t, i)) AS minus\nFROM (VALUES (timestamptz '-infinity'),\n             (timestamptz '1995-08-06 12:30:15 GMT'),\n             (timestamptz 'infinity')) AS t1(t),\n     (VALUES (interval '-infinity'),\n             (interval 'infinity')) AS t2(i);\n\n-- time +/- infinite interval not supported\nSELECT time '11:27:42' + interval 'infinity';\nSELECT time '11:27:42' + interval '-infinity';\nSELECT time '11:27:42' - interval 'infinity';\nSELECT time '11:27:42' - interval '-infinity';\nSELECT timetz '11:27:42' + interval 'infinity';\nSELECT timetz '11:27:42' + interval '-infinity';\nSELECT timetz '11:27:42' - interval 'infinity';\nSELECT timetz '11:27:42' - interval '-infinity';\n\nSELECT lhst.i lhs,\n    rhst.i rhs,\n    lhst.i < rhst.i AS lt,\n    lhst.i <= rhst.i AS le,\n    lhst.i = rhst.i AS eq,\n    lhst.i > rhst.i AS gt,\n    lhst.i >= rhst.i AS ge,\n    lhst.i <> rhst.i AS ne\n    FROM INFINITE_INTERVAL_TBL lhst CROSS JOIN INFINITE_INTERVAL_TBL rhst\n    WHERE NOT isfinite(lhst.i);\n\nSELECT i AS interval,\n    -i AS um,\n    i * 2.0 AS mul,\n    i * -2.0 AS mul_neg,\n    i * 'infinity' AS mul_inf,\n    i * '-infinity' AS mul_inf_neg,\n    i / 3.0 AS div,\n    i / -3.0 AS div_neg\n    FROM INFINITE_INTERVAL_TBL\n    WHERE NOT isfinite(i);\n\nSELECT -interval '-2147483647 months -2147483647 days -9223372036854775807 us';\nSELECT interval 'infinity' * 'nan';\nSELECT interval '-infinity' * 'nan';\nSELECT interval '-1073741824 months -1073741824 days -4611686018427387904 us' * 2;\nSELECT interval 'infinity' * 0;\nSELECT interval '-infinity' * 0;\nSELECT interval '0 days' * 'infinity'::float;\nSELECT interval '0 days' * '-infinity'::float;\nSELECT interval '5 days' * 'infinity'::float;\nSELECT interval '5 days' * '-infinity'::float;\n\nSELECT interval 'infinity' / 'infinity';\nSELECT interval 'infinity' / '-infinity';\nSELECT interval 'infinity' / 'nan';\nSELECT interval '-infinity' / 'infinity';\nSELECT interval '-infinity' / '-infinity';\nSELECT interval '-infinity' / 'nan';\nSELECT interval '-1073741824 months -1073741824 days -4611686018427387904 us' / 0.5;\n\nSELECT date_bin('infinity', timestamp '2001-02-16 20:38:40', timestamp '2001-02-16 20:05:00');\nSELECT date_bin('-infinity', timestamp '2001-02-16 20:38:40', timestamp '2001-02-16 20:05:00');\n\nSELECT i AS interval, date_trunc('hour', i)\n    FROM INFINITE_INTERVAL_TBL\n    WHERE NOT isfinite(i);\n\nSELECT i AS interval, date_trunc('week', i)\n    FROM INFINITE_INTERVAL_TBL\n    WHERE NOT isfinite(i);\n\nSELECT i AS interval, date_trunc('ago', i)\n    FROM INFINITE_INTERVAL_TBL\n    WHERE NOT isfinite(i);\n\nSELECT i AS interval, justify_days(i), justify_hours(i), justify_interval(i)\n    FROM INFINITE_INTERVAL_TBL\n    WHERE NOT isfinite(i);\n\nSELECT timezone('infinity'::interval, '1995-08-06 12:12:12'::timestamp);\nSELECT timezone('-infinity'::interval, '1995-08-06 12:12:12'::timestamp);\nSELECT timezone('infinity'::interval, '1995-08-06 12:12:12'::timestamptz);\nSELECT timezone('-infinity'::interval, '1995-08-06 12:12:12'::timestamptz);\nSELECT timezone('infinity'::interval, '12:12:12'::time);\nSELECT timezone('-infinity'::interval, '12:12:12'::time);\nSELECT timezone('infinity'::interval, '12:12:12'::timetz);\nSELECT timezone('-infinity'::interval, '12:12:12'::timetz);\n\nSELECT 'infinity'::interval::time;\nSELECT '-infinity'::interval::time;\n\nSELECT to_char('infinity'::interval, 'YYYY');\nSELECT to_char('-infinity'::interval, 'YYYY');\n\n-- \"ago\" can only appear once at the end of an interval.\nSELECT INTERVAL '42 days 2 seconds ago ago';\nSELECT INTERVAL '2 minutes ago 5 days';\n\n-- consecutive and dangling units are not allowed.\nSELECT INTERVAL 'hour 5 months';\nSELECT INTERVAL '1 year months days 5 hours';\n\n-- unacceptable reserved words in interval. Only \"infinity\", \"+infinity\" and\n-- \"-infinity\" are allowed.\nSELECT INTERVAL 'now';\nSELECT INTERVAL 'today';\nSELECT INTERVAL 'tomorrow';\nSELECT INTERVAL 'allballs';\nSELECT INTERVAL 'epoch';\nSELECT INTERVAL 'yesterday';\n\n-- infinity specification should be the only thing\nSELECT INTERVAL 'infinity years';\nSELECT INTERVAL 'infinity ago';\nSELECT INTERVAL '+infinity -infinity';\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- HOROLOGY\n--\n\nSHOW TimeZone;  -- Many of these tests depend on the prevailing settings\n",
+   "SHOW DateStyle;\n",
+   "\n--\n-- Test various input formats\n--\nSELECT timestamp with time zone '20011227 040506+08';\n",
+   "SELECT timestamp with time zone '20011227 040506-08';\n",
+   "SELECT timestamp with time zone '20011227 040506.789+08';\n",
+   "SELECT timestamp with time zone '20011227 040506.789-08';\n",
+   "SELECT timestamp with time zone '20011227T040506+08';\n",
+   "SELECT timestamp with time zone '20011227T040506-08';\n",
+   "SELECT timestamp with time zone '20011227T040506.789+08';\n",
+   "SELECT timestamp with time zone '20011227T040506.789-08';\n",
+   "SELECT timestamp with time zone '2001-12-27 04:05:06.789-08';\n",
+   "SELECT timestamp with time zone '2001.12.27 04:05:06.789-08';\n",
+   "SELECT timestamp with time zone '2001/12/27 04:05:06.789-08';\n",
+   "SELECT timestamp with time zone '12/27/2001 04:05:06.789-08';\n",
+   "SELECT timestamp with time zone '2001-12-27 04:05:06.789 MET DST';\n",
+   "SELECT timestamp with time zone '2001-12-27 allballs';\n",
+   "-- should fail in mdy mode:\nSELECT timestamp with time zone '27/12/2001 04:05:06.789-08';\n",
+   "set datestyle to dmy;\n",
+   "SELECT timestamp with time zone '27/12/2001 04:05:06.789-08';\n",
+   "reset datestyle;\n",
+   "SELECT timestamp with time zone 'J2452271+08';\n",
+   "SELECT timestamp with time zone 'J2452271-08';\n",
+   "SELECT timestamp with time zone 'J2452271.5+08';\n",
+   "SELECT timestamp with time zone 'J2452271.5-08';\n",
+   "SELECT timestamp with time zone 'J2452271 04:05:06+08';\n",
+   "SELECT timestamp with time zone 'J2452271 04:05:06-08';\n",
+   "SELECT timestamp with time zone 'J2452271T040506+08';\n",
+   "SELECT timestamp with time zone 'J2452271T040506-08';\n",
+   "SELECT timestamp with time zone 'J2452271T040506.789+08';\n",
+   "SELECT timestamp with time zone 'J2452271T040506.789-08';\n",
+   "-- German/European-style dates with periods as delimiters\nSELECT timestamp with time zone '12.27.2001 04:05:06.789+08';\n",
+   "SELECT timestamp with time zone '12.27.2001 04:05:06.789-08';\n",
+   "SET DateStyle = 'German';\n",
+   "SELECT timestamp with time zone '27.12.2001 04:05:06.789+08';\n",
+   "SELECT timestamp with time zone '27.12.2001 04:05:06.789-08';\n",
+   "SET DateStyle = 'ISO';\n",
+   "-- As of 7.4, allow time without time zone having a time zone specified\nSELECT time without time zone '040506.789+08';\n",
+   "SELECT time without time zone '040506.789-08';\n",
+   "SELECT time without time zone 'T040506.789+08';\n",
+   "SELECT time without time zone 'T040506.789-08';\n",
+   "SELECT time with time zone '040506.789+08';\n",
+   "SELECT time with time zone '040506.789-08';\n",
+   "SELECT time with time zone 'T040506.789+08';\n",
+   "SELECT time with time zone 'T040506.789-08';\n",
+   "SELECT time with time zone 'T040506.789 +08';\n",
+   "SELECT time with time zone 'T040506.789 -08';\n",
+   "-- time with time zone should accept a date for DST resolution purposes\nSELECT time with time zone 'T040506.789 America/Los_Angeles';\n",
+   "SELECT time with time zone '2001-12-27 T040506.789 America/Los_Angeles';\n",
+   "SELECT time with time zone 'J2452271 T040506.789 America/Los_Angeles';\n",
+   "-- Check time formats required by ISO 8601\nSELECT time without time zone '040506.07';\n",
+   "SELECT time without time zone '04:05:06.07';\n",
+   "SELECT time without time zone '040506';\n",
+   "SELECT time without time zone '04:05:06';\n",
+   "SELECT time without time zone '0405';\n",
+   "SELECT time without time zone '04:05';\n",
+   "SELECT time without time zone 'T040506.07';\n",
+   "SELECT time without time zone 'T04:05:06.07';\n",
+   "SELECT time without time zone 'T040506';\n",
+   "SELECT time without time zone 'T04:05:06';\n",
+   "SELECT time without time zone 'T0405';\n",
+   "SELECT time without time zone 'T04:05';\n",
+   "-- 8601 says \"Thh\" is allowed, but we intentionally reject it as too vague\nSELECT time without time zone 'T04';\n",
+   "SELECT time with time zone '040506.07+08';\n",
+   "SELECT time with time zone '04:05:06.07+08';\n",
+   "SELECT time with time zone '040506+08';\n",
+   "SELECT time with time zone '04:05:06+08';\n",
+   "SELECT time with time zone '0405+08';\n",
+   "SELECT time with time zone '04:05+08';\n",
+   "SELECT time with time zone 'T040506.07+08';\n",
+   "SELECT time with time zone 'T04:05:06.07+08';\n",
+   "SELECT time with time zone 'T040506+08';\n",
+   "SELECT time with time zone 'T04:05:06+08';\n",
+   "SELECT time with time zone 'T0405+08';\n",
+   "SELECT time with time zone 'T04:05+08';\n",
+   "-- 8601 says \"Thh\" is allowed, but we intentionally reject it as too vague\nSELECT time with time zone 'T04+08';\n",
+   "SET DateStyle = 'Postgres, MDY';\n",
+   "-- Check Julian dates BC\nSELECT date 'J1520447' AS \"Confucius' Birthday\";\n",
+   "SELECT date 'J0' AS \"Julian Epoch\";\n",
+   "\n-- test error on dangling Julian units\nSELECT date '1995-08-06  J J J';\n",
+   "SELECT date 'J J 1520447';\n",
+   "\n-- We used to accept this input style, but it was based on a misreading\n-- of ISO8601, and it was never documented anyway\nSELECT timestamp with time zone 'Y2001M12D27H04M05S06.789+08';\n",
+   "SELECT timestamp with time zone 'Y2001M12D27H04MM05S06.789-08';\n",
+   "\n-- More examples we used to accept and should not\nSELECT timestamp with time zone 'J2452271 T X03456-08';\n",
+   "SELECT timestamp with time zone 'J2452271 T X03456.001e6-08';\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- HOROLOGY\n--\nSHOW TimeZone;  -- Many of these tests depend on the prevailing settings\n      TimeZone       \n---------------------\n America/Los_Angeles\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "SHOW DateStyle;\n   DateStyle   \n---------------\n Postgres, MDY\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "--\n-- Test various input formats\n--\nSELECT timestamp with time zone '20011227 040506+08';\n         timestamptz          \n------------------------------\n Wed Dec 26 12:05:06 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT timestamp with time zone '20011227 040506-08';\n         timestamptz          \n------------------------------\n Thu Dec 27 04:05:06 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SELECT timestamp with time zone '20011227 040506.789+08';\n           timestamptz            \n----------------------------------\n Wed Dec 26 12:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT timestamp with time zone '20011227 040506.789-08';\n           timestamptz            \n----------------------------------\n Thu Dec 27 04:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT timestamp with time zone '20011227T040506+08';\n         timestamptz          \n------------------------------\n Wed Dec 26 12:05:06 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT timestamp with time zone '20011227T040506-08';\n         timestamptz          \n------------------------------\n Thu Dec 27 04:05:06 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT timestamp with time zone '20011227T040506.789+08';\n           timestamptz            \n----------------------------------\n Wed Dec 26 12:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SELECT timestamp with time zone '20011227T040506.789-08';\n           timestamptz            \n----------------------------------\n Thu Dec 27 04:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT timestamp with time zone '2001-12-27 04:05:06.789-08';\n           timestamptz            \n----------------------------------\n Thu Dec 27 04:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT timestamp with time zone '2001.12.27 04:05:06.789-08';\n           timestamptz            \n----------------------------------\n Thu Dec 27 04:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT timestamp with time zone '2001/12/27 04:05:06.789-08';\n           timestamptz            \n----------------------------------\n Thu Dec 27 04:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT timestamp with time zone '12/27/2001 04:05:06.789-08';\n           timestamptz            \n----------------------------------\n Thu Dec 27 04:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT timestamp with time zone '2001-12-27 04:05:06.789 MET DST';\n           timestamptz            \n----------------------------------\n Wed Dec 26 18:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT timestamp with time zone '2001-12-27 allballs';\n         timestamptz          \n------------------------------\n Wed Dec 26 16:00:00 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- should fail in mdy mode:\nSELECT timestamp with time zone '27/12/2001 04:05:06.789-08';\nERROR:  date/time field value out of range: \"27/12/2001 04:05:06.789-08\"\nLINE 1: SELECT timestamp with time zone '27/12/2001 04:05:06.789-08'...\n                                        ^\nHINT:  Perhaps you need a different \"DateStyle\" setting.\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "set datestyle to dmy;\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT timestamp with time zone '27/12/2001 04:05:06.789-08';\n           timestamptz            \n----------------------------------\n Thu 27 Dec 04:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "reset datestyle;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT timestamp with time zone 'J2452271+08';\n         timestamptz          \n------------------------------\n Wed Dec 26 08:00:00 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT timestamp with time zone 'J2452271-08';\n         timestamptz          \n------------------------------\n Thu Dec 27 00:00:00 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT timestamp with time zone 'J2452271.5+08';\n         timestamptz          \n------------------------------\n Wed Dec 26 20:00:00 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT timestamp with time zone 'J2452271.5-08';\n         timestamptz          \n------------------------------\n Thu Dec 27 12:00:00 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT timestamp with time zone 'J2452271 04:05:06+08';\n         timestamptz          \n------------------------------\n Wed Dec 26 12:05:06 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "SELECT timestamp with time zone 'J2452271 04:05:06-08';\n         timestamptz          \n------------------------------\n Thu Dec 27 04:05:06 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT timestamp with time zone 'J2452271T040506+08';\n         timestamptz          \n------------------------------\n Wed Dec 26 12:05:06 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT timestamp with time zone 'J2452271T040506-08';\n         timestamptz          \n------------------------------\n Thu Dec 27 04:05:06 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT timestamp with time zone 'J2452271T040506.789+08';\n           timestamptz            \n----------------------------------\n Wed Dec 26 12:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT timestamp with time zone 'J2452271T040506.789-08';\n           timestamptz            \n----------------------------------\n Thu Dec 27 04:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- German/European-style dates with periods as delimiters\nSELECT timestamp with time zone '12.27.2001 04:05:06.789+08';\n           timestamptz            \n----------------------------------\n Wed Dec 26 12:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT timestamp with time zone '12.27.2001 04:05:06.789-08';\n           timestamptz            \n----------------------------------\n Thu Dec 27 04:05:06.789 2001 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SET DateStyle = 'German';\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT timestamp with time zone '27.12.2001 04:05:06.789+08';\n         timestamptz         \n-----------------------------\n 26.12.2001 12:05:06.789 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT timestamp with time zone '27.12.2001 04:05:06.789-08';\n         timestamptz         \n-----------------------------\n 27.12.2001 04:05:06.789 PST\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "SET DateStyle = 'ISO';\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- As of 7.4, allow time without time zone having a time zone specified\nSELECT time without time zone '040506.789+08';\n     time     \n--------------\n 04:05:06.789\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT time without time zone '040506.789-08';\n     time     \n--------------\n 04:05:06.789\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT time without time zone 'T040506.789+08';\n     time     \n--------------\n 04:05:06.789\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT time without time zone 'T040506.789-08';\n     time     \n--------------\n 04:05:06.789\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT time with time zone '040506.789+08';\n     timetz      \n-----------------\n 04:05:06.789+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "SELECT time with time zone '040506.789-08';\n     timetz      \n-----------------\n 04:05:06.789-08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SELECT time with time zone 'T040506.789+08';\n     timetz      \n-----------------\n 04:05:06.789+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "SELECT time with time zone 'T040506.789-08';\n     timetz      \n-----------------\n 04:05:06.789-08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "SELECT time with time zone 'T040506.789 +08';\n     timetz      \n-----------------\n 04:05:06.789+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "SELECT time with time zone 'T040506.789 -08';\n     timetz      \n-----------------\n 04:05:06.789-08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "-- time with time zone should accept a date for DST resolution purposes\nSELECT time with time zone 'T040506.789 America/Los_Angeles';\nERROR:  invalid input syntax for type time with time zone: \"T040506.789 America/Los_Angeles\"\nLINE 1: SELECT time with time zone 'T040506.789 America/Los_Angeles'...\n                                   ^\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT time with time zone '2001-12-27 T040506.789 America/Los_Angeles';\n     timetz      \n-----------------\n 04:05:06.789-08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SELECT time with time zone 'J2452271 T040506.789 America/Los_Angeles';\n     timetz      \n-----------------\n 04:05:06.789-08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- Check time formats required by ISO 8601\nSELECT time without time zone '040506.07';\n    time     \n-------------\n 04:05:06.07\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT time without time zone '04:05:06.07';\n    time     \n-------------\n 04:05:06.07\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT time without time zone '040506';\n   time   \n----------\n 04:05:06\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "SELECT time without time zone '04:05:06';\n   time   \n----------\n 04:05:06\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT time without time zone '0405';\n   time   \n----------\n 04:05:00\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SELECT time without time zone '04:05';\n   time   \n----------\n 04:05:00\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "SELECT time without time zone 'T040506.07';\n    time     \n-------------\n 04:05:06.07\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "SELECT time without time zone 'T04:05:06.07';\n    time     \n-------------\n 04:05:06.07\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "SELECT time without time zone 'T040506';\n   time   \n----------\n 04:05:06\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "SELECT time without time zone 'T04:05:06';\n   time   \n----------\n 04:05:06\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "SELECT time without time zone 'T0405';\n   time   \n----------\n 04:05:00\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "SELECT time without time zone 'T04:05';\n   time   \n----------\n 04:05:00\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- 8601 says \"Thh\" is allowed, but we intentionally reject it as too vague\nSELECT time without time zone 'T04';\nERROR:  invalid input syntax for type time: \"T04\"\nLINE 1: SELECT time without time zone 'T04';\n                                      ^\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SELECT time with time zone '040506.07+08';\n     timetz     \n----------------\n 04:05:06.07+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "SELECT time with time zone '04:05:06.07+08';\n     timetz     \n----------------\n 04:05:06.07+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "SELECT time with time zone '040506+08';\n   timetz    \n-------------\n 04:05:06+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "SELECT time with time zone '04:05:06+08';\n   timetz    \n-------------\n 04:05:06+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "SELECT time with time zone '0405+08';\n   timetz    \n-------------\n 04:05:00+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "SELECT time with time zone '04:05+08';\n   timetz    \n-------------\n 04:05:00+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "SELECT time with time zone 'T040506.07+08';\n     timetz     \n----------------\n 04:05:06.07+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "SELECT time with time zone 'T04:05:06.07+08';\n     timetz     \n----------------\n 04:05:06.07+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "SELECT time with time zone 'T040506+08';\n   timetz    \n-------------\n 04:05:06+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "SELECT time with time zone 'T04:05:06+08';\n   timetz    \n-------------\n 04:05:06+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "SELECT time with time zone 'T0405+08';\n   timetz    \n-------------\n 04:05:00+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "SELECT time with time zone 'T04:05+08';\n   timetz    \n-------------\n 04:05:00+08\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "-- 8601 says \"Thh\" is allowed, but we intentionally reject it as too vague\nSELECT time with time zone 'T04+08';\nERROR:  invalid input syntax for type time with time zone: \"T04+08\"\nLINE 1: SELECT time with time zone 'T04+08';\n                                   ^\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "SET DateStyle = 'Postgres, MDY';\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "-- Check Julian dates BC\nSELECT date 'J1520447' AS \"Confucius' Birthday\";\n Confucius' Birthday \n---------------------\n 09-28-0551 BC\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "SELECT date 'J0' AS \"Julian Epoch\";\n Julian Epoch  \n---------------\n 11-24-4714 BC\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "-- test error on dangling Julian units\nSELECT date '1995-08-06  J J J';\nERROR:  invalid input syntax for type date: \"1995-08-06  J J J\"\nLINE 1: SELECT date '1995-08-06  J J J';\n                    ^\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "SELECT date 'J J 1520447';\nERROR:  invalid input syntax for type date: \"J J 1520447\"\nLINE 1: SELECT date 'J J 1520447';\n                    ^\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "-- We used to accept this input style, but it was based on a misreading\n-- of ISO8601, and it was never documented anyway\nSELECT timestamp with time zone 'Y2001M12D27H04M05S06.789+08';\nERROR:  invalid input syntax for type timestamp with time zone: \"Y2001M12D27H04M05S06.789+08\"\nLINE 1: SELECT timestamp with time zone 'Y2001M12D27H04M05S06.789+08...\n                                        ^\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "SELECT timestamp with time zone 'Y2001M12D27H04MM05S06.789-08';\nERROR:  invalid input syntax for type timestamp with time zone: \"Y2001M12D27H04MM05S06.789-08\"\nLINE 1: SELECT timestamp with time zone 'Y2001M12D27H04MM05S06.789-0...\n                                        ^\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "-- More examples we used to accept and should not\nSELECT timestamp with time zone 'J2452271 T X03456-08';\nERROR:  invalid input syntax for type timestamp with time zone: \"J2452271 T X03456-08\"\nLINE 1: SELECT timestamp with time zone 'J2452271 T X03456-08';\n                                        ^\n",
+    "judged": true
+   },
+   {
+    "step": 83,
+    "expected": "SELECT timestamp with time zone 'J2452271 T X03456.001e6-08';\nERROR:  invalid input syntax for type timestamp with time zone: \"J2452271 T X03456.001e6-08\"\nLINE 1: SELECT timestamp with time zone 'J2452271 T X03456.001e6-08'...\n                                        ^\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "e5d64fd6545d1339b58e604b812f1a1200b48839",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/test_setup.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "setup",
+   "index": 1,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/date.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "setup",
+   "index": 2,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/time.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "setup",
+   "index": 3,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/timetz.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "setup",
+   "index": 4,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/timestamp.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "setup",
+   "index": 5,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/timestamptz.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "setup",
+   "index": 6,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/interval.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- HOROLOGY\n--\n\nSHOW TimeZone;  -- Many of these tests depend on the prevailing settings\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "SHOW DateStyle;\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n--\n-- Test various input formats\n--\nSELECT timestamp with time zone '20011227 040506+08';\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "SELECT timestamp with time zone '20011227 040506-08';\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "SELECT timestamp with time zone '20011227 040506.789+08';\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT timestamp with time zone '20011227 040506.789-08';\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "SELECT timestamp with time zone '20011227T040506+08';\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SELECT timestamp with time zone '20011227T040506-08';\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "SELECT timestamp with time zone '20011227T040506.789+08';\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SELECT timestamp with time zone '20011227T040506.789-08';\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT timestamp with time zone '2001-12-27 04:05:06.789-08';\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "SELECT timestamp with time zone '2001.12.27 04:05:06.789-08';\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT timestamp with time zone '2001/12/27 04:05:06.789-08';\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT timestamp with time zone '12/27/2001 04:05:06.789-08';\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT timestamp with time zone '2001-12-27 04:05:06.789 MET DST';\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT timestamp with time zone '2001-12-27 allballs';\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "-- should fail in mdy mode:\nSELECT timestamp with time zone '27/12/2001 04:05:06.789-08';\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "set datestyle to dmy;\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT timestamp with time zone '27/12/2001 04:05:06.789-08';\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "reset datestyle;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT timestamp with time zone 'J2452271+08';\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT timestamp with time zone 'J2452271-08';\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT timestamp with time zone 'J2452271.5+08';\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "SELECT timestamp with time zone 'J2452271.5-08';\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT timestamp with time zone 'J2452271 04:05:06+08';\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT timestamp with time zone 'J2452271 04:05:06-08';\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT timestamp with time zone 'J2452271T040506+08';\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT timestamp with time zone 'J2452271T040506-08';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT timestamp with time zone 'J2452271T040506.789+08';\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT timestamp with time zone 'J2452271T040506.789-08';\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "-- German/European-style dates with periods as delimiters\nSELECT timestamp with time zone '12.27.2001 04:05:06.789+08';\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT timestamp with time zone '12.27.2001 04:05:06.789-08';\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SET DateStyle = 'German';\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT timestamp with time zone '27.12.2001 04:05:06.789+08';\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT timestamp with time zone '27.12.2001 04:05:06.789-08';\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SET DateStyle = 'ISO';\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "-- As of 7.4, allow time without time zone having a time zone specified\nSELECT time without time zone '040506.789+08';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SELECT time without time zone '040506.789-08';\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SELECT time without time zone 'T040506.789+08';\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT time without time zone 'T040506.789-08';\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SELECT time with time zone '040506.789+08';\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SELECT time with time zone '040506.789-08';\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT time with time zone 'T040506.789+08';\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT time with time zone 'T040506.789-08';\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT time with time zone 'T040506.789 +08';\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT time with time zone 'T040506.789 -08';\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "-- time with time zone should accept a date for DST resolution purposes\nSELECT time with time zone 'T040506.789 America/Los_Angeles';\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT time with time zone '2001-12-27 T040506.789 America/Los_Angeles';\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT time with time zone 'J2452271 T040506.789 America/Los_Angeles';\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "-- Check time formats required by ISO 8601\nSELECT time without time zone '040506.07';\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT time without time zone '04:05:06.07';\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT time without time zone '040506';\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SELECT time without time zone '04:05:06';\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT time without time zone '0405';\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT time without time zone '04:05';\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT time without time zone 'T040506.07';\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT time without time zone 'T04:05:06.07';\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT time without time zone 'T040506';\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT time without time zone 'T04:05:06';\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT time without time zone 'T0405';\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SELECT time without time zone 'T04:05';\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "-- 8601 says \"Thh\" is allowed, but we intentionally reject it as too vague\nSELECT time without time zone 'T04';\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT time with time zone '040506.07+08';\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "SELECT time with time zone '04:05:06.07+08';\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SELECT time with time zone '040506+08';\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "SELECT time with time zone '04:05:06+08';\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SELECT time with time zone '0405+08';\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "SELECT time with time zone '04:05+08';\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "SELECT time with time zone 'T040506.07+08';\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT time with time zone 'T04:05:06.07+08';\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "SELECT time with time zone 'T040506+08';\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT time with time zone 'T04:05:06+08';\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT time with time zone 'T0405+08';\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "SELECT time with time zone 'T04:05+08';\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "-- 8601 says \"Thh\" is allowed, but we intentionally reject it as too vague\nSELECT time with time zone 'T04+08';\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SET DateStyle = 'Postgres, MDY';\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "-- Check Julian dates BC\nSELECT date 'J1520447' AS \"Confucius' Birthday\";\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT date 'J0' AS \"Julian Epoch\";\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- test error on dangling Julian units\nSELECT date '1995-08-06  J J J';\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "SELECT date 'J J 1520447';\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n-- We used to accept this input style, but it was based on a misreading\n-- of ISO8601, and it was never documented anyway\nSELECT timestamp with time zone 'Y2001M12D27H04M05S06.789+08';\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "SELECT timestamp with time zone 'Y2001M12D27H04MM05S06.789-08';\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\n-- More examples we used to accept and should not\nSELECT timestamp with time zone 'J2452271 T X03456-08';\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT timestamp with time zone 'J2452271 T X03456.001e6-08';\n",
+   "offset": 107
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v2\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/horology.out\", \"first_judged_line\": 104, \"judged_steps\": [82, 83], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"set\"], \"setup_files\": [\"src/test/regress/sql/test_setup.sql\", \"src/test/regress/sql/date.sql\", \"src/test/regress/sql/time.sql\", \"src/test/regress/sql/timetz.sql\", \"src/test/regress/sql/timestamp.sql\", \"src/test/regress/sql/timestamptz.sql\", \"src/test/regress/sql/interval.sql\"], \"steps_lines\": [1, 107], \"test_file\": \"src/test/regress/sql/horology.sql\", \"unechoed_steps\": []}"
+}

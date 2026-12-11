@@ -1,0 +1,831 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-0eeffd31bf9b",
+ "source": {
+  "kind": "git",
+  "commit": "0eeffd31bf9bb73446387cd7eebbbf43148aa281",
+  "date": "2026-02-21T12:22:08+01:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Avoid name collision with NOT NULL constraints",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- CREATE_TABLE\n--\n\n-- Error cases\nCREATE TABLE unknowntab (\n\tu unknown    -- fail\n);\n",
+   "\nCREATE TYPE unknown_comptype AS (\n\tu unknown    -- fail\n);\n",
+   "\n-- invalid: non-lowercase quoted reloptions identifiers\nCREATE TABLE tas_case WITH (\"Fillfactor\" = 10) AS SELECT 1 a;\n",
+   "\nCREATE UNLOGGED TABLE unlogged1 (a int primary key);\t\t\t-- OK\n",
+   "CREATE TEMPORARY TABLE unlogged2 (a int primary key);\t\t\t-- OK\n",
+   "SELECT relname, relkind, relpersistence FROM pg_class WHERE relname ~ '^unlogged\\d' ORDER BY relname;\n",
+   "REINDEX INDEX unlogged1_pkey;\n",
+   "REINDEX INDEX unlogged2_pkey;\n",
+   "SELECT relname, relkind, relpersistence FROM pg_class WHERE relname ~ '^unlogged\\d' ORDER BY relname;\n",
+   "DROP TABLE unlogged2;\n",
+   "INSERT INTO unlogged1 VALUES (42);\n",
+   "CREATE UNLOGGED TABLE public.unlogged2 (a int primary key);\t\t-- also OK\n",
+   "CREATE UNLOGGED TABLE pg_temp.unlogged3 (a int primary key);\t-- not OK\n",
+   "CREATE TABLE pg_temp.implicitly_temp (a int primary key);\t\t-- OK\n",
+   "CREATE TEMP TABLE explicitly_temp (a int primary key);\t\t\t-- also OK\n",
+   "CREATE TEMP TABLE pg_temp.doubly_temp (a int primary key);\t\t-- also OK\n",
+   "CREATE TEMP TABLE public.temp_to_perm (a int primary key);\t\t-- not OK\n",
+   "DROP TABLE unlogged1, public.unlogged2;\n",
+   "\nCREATE UNLOGGED TABLE unlogged1 (a int) PARTITION BY RANGE (a); -- fail\n",
+   "CREATE TABLE unlogged1 (a int) PARTITION BY RANGE (a); -- ok\n",
+   "ALTER TABLE unlogged1 SET LOGGED; -- fails\n",
+   "ALTER TABLE unlogged1 SET UNLOGGED; -- fails\n",
+   "DROP TABLE unlogged1;\n",
+   "\nCREATE TABLE as_select1 AS SELECT * FROM pg_class WHERE relkind = 'r';\n",
+   "CREATE TABLE as_select1 AS SELECT * FROM pg_class WHERE relkind = 'r';\n",
+   "CREATE TABLE IF NOT EXISTS as_select1 AS SELECT * FROM pg_class WHERE relkind = 'r';\n",
+   "DROP TABLE as_select1;\n",
+   "\nPREPARE select1 AS SELECT 1 as a;\n",
+   "CREATE TABLE as_select1 AS EXECUTE select1;\n",
+   "CREATE TABLE as_select1 AS EXECUTE select1;\n",
+   "SELECT * FROM as_select1;\n",
+   "CREATE TABLE IF NOT EXISTS as_select1 AS EXECUTE select1;\n",
+   "DROP TABLE as_select1;\n",
+   "DEALLOCATE select1;\n",
+   "\n-- create an extra wide table to test for issues related to that\n-- (temporarily hide query, to avoid the long CREATE TABLE stmt)\n\\set ECHO none\n",
+   "SELECT 'CREATE TABLE extra_wide_table(firstc text, '|| array_to_string(array_agg('c'||i||' bool'),',')||', lastc text);'\nFROM generate_series(1, 1100) g(i)\n\\gexec\n",
+   "\\set ECHO all\n",
+   "INSERT INTO extra_wide_table(firstc, lastc) VALUES('first col', 'last col');\n",
+   "SELECT firstc, lastc FROM extra_wide_table;\n",
+   "\n-- check that tables with oids cannot be created anymore\nCREATE TABLE withoid() WITH OIDS;\n",
+   "CREATE TABLE withoid() WITH (oids);\n",
+   "CREATE TABLE withoid() WITH (oids = true);\n",
+   "\n-- but explicitly not adding oids is still supported\nCREATE TEMP TABLE withoutoid() WITHOUT OIDS; DROP TABLE withoutoid;\n",
+   "CREATE TEMP TABLE withoutoid() WITH (oids = false); DROP TABLE withoutoid;\n",
+   "\n-- temporary tables are ignored by pg_filenode_relation().\nCREATE TEMP TABLE relation_filenode_check(c1 int);\n",
+   "SELECT relpersistence,\n  pg_filenode_relation (reltablespace, pg_relation_filenode(oid))\n  FROM pg_class\n  WHERE relname = 'relation_filenode_check';\n",
+   "DROP TABLE relation_filenode_check;\n",
+   "\n-- check restriction with default expressions\n-- invalid use of column reference in default expressions\nCREATE TABLE default_expr_column (id int DEFAULT (id));\n",
+   "CREATE TABLE default_expr_column (id int DEFAULT (bar.id));\n",
+   "CREATE TABLE default_expr_agg_column (id int DEFAULT (avg(id)));\n",
+   "-- invalid column definition\nCREATE TABLE default_expr_non_column (a int DEFAULT (avg(non_existent)));\n",
+   "-- invalid use of aggregate\nCREATE TABLE default_expr_agg (a int DEFAULT (avg(1)));\n",
+   "-- invalid use of subquery\nCREATE TABLE default_expr_agg (a int DEFAULT (select 1));\n",
+   "-- invalid use of set-returning function\nCREATE TABLE default_expr_agg (a int DEFAULT (generate_series(1,3)));\n",
+   "\n-- Verify that subtransaction rollback restores rd_createSubid.\nBEGIN;\n",
+   "CREATE TABLE remember_create_subid (c int);\n",
+   "SAVEPOINT q; DROP TABLE remember_create_subid; ROLLBACK TO q;\n",
+   "COMMIT;\n",
+   "DROP TABLE remember_create_subid;\n",
+   "\n-- Verify that subtransaction rollback restores rd_firstRelfilenodeSubid.\nCREATE TABLE remember_node_subid (c int);\n",
+   "BEGIN;\n",
+   "ALTER TABLE remember_node_subid ALTER c TYPE bigint;\n",
+   "SAVEPOINT q; DROP TABLE remember_node_subid; ROLLBACK TO q;\n",
+   "COMMIT;\n",
+   "DROP TABLE remember_node_subid;\n",
+   "\n-- generated NOT NULL constraint names must not collide with explicitly named constraints\nCREATE TABLE two_not_null_constraints (\n   col integer NOT NULL,\n   CONSTRAINT two_not_null_constraints_col_not_null CHECK (col IS NOT NULL)\n);\n",
+   "DROP TABLE two_not_null_constraints;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "create_table"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- CREATE_TABLE\n--\n-- Error cases\nCREATE TABLE unknowntab (\n\tu unknown    -- fail\n);\nERROR:  column \"u\" has pseudo-type unknown\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE TYPE unknown_comptype AS (\n\tu unknown    -- fail\n);\nERROR:  column \"u\" has pseudo-type unknown\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- invalid: non-lowercase quoted reloptions identifiers\nCREATE TABLE tas_case WITH (\"Fillfactor\" = 10) AS SELECT 1 a;\nERROR:  unrecognized parameter \"Fillfactor\"\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE UNLOGGED TABLE unlogged1 (a int primary key);\t\t\t-- OK\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TEMPORARY TABLE unlogged2 (a int primary key);\t\t\t-- OK\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT relname, relkind, relpersistence FROM pg_class WHERE relname ~ '^unlogged\\d' ORDER BY relname;\n    relname     | relkind | relpersistence \n----------------+---------+----------------\n unlogged1      | r       | u\n unlogged1_pkey | i       | u\n unlogged2      | r       | t\n unlogged2_pkey | i       | t\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "REINDEX INDEX unlogged1_pkey;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "REINDEX INDEX unlogged2_pkey;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT relname, relkind, relpersistence FROM pg_class WHERE relname ~ '^unlogged\\d' ORDER BY relname;\n    relname     | relkind | relpersistence \n----------------+---------+----------------\n unlogged1      | r       | u\n unlogged1_pkey | i       | u\n unlogged2      | r       | t\n unlogged2_pkey | i       | t\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "DROP TABLE unlogged2;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "INSERT INTO unlogged1 VALUES (42);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "CREATE UNLOGGED TABLE public.unlogged2 (a int primary key);\t\t-- also OK\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "CREATE UNLOGGED TABLE pg_temp.unlogged3 (a int primary key);\t-- not OK\nERROR:  only temporary relations may be created in temporary schemas\nLINE 1: CREATE UNLOGGED TABLE pg_temp.unlogged3 (a int primary key);\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "CREATE TABLE pg_temp.implicitly_temp (a int primary key);\t\t-- OK\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "CREATE TEMP TABLE explicitly_temp (a int primary key);\t\t\t-- also OK\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "CREATE TEMP TABLE pg_temp.doubly_temp (a int primary key);\t\t-- also OK\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "CREATE TEMP TABLE public.temp_to_perm (a int primary key);\t\t-- not OK\nERROR:  cannot create temporary relation in non-temporary schema\nLINE 1: CREATE TEMP TABLE public.temp_to_perm (a int primary key);\n                          ^\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "DROP TABLE unlogged1, public.unlogged2;\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "CREATE UNLOGGED TABLE unlogged1 (a int) PARTITION BY RANGE (a); -- fail\nERROR:  partitioned tables cannot be unlogged\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "CREATE TABLE unlogged1 (a int) PARTITION BY RANGE (a); -- ok\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "ALTER TABLE unlogged1 SET LOGGED; -- fails\nERROR:  ALTER action SET LOGGED cannot be performed on relation \"unlogged1\"\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "ALTER TABLE unlogged1 SET UNLOGGED; -- fails\nERROR:  ALTER action SET UNLOGGED cannot be performed on relation \"unlogged1\"\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "DROP TABLE unlogged1;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "CREATE TABLE as_select1 AS SELECT * FROM pg_class WHERE relkind = 'r';\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "CREATE TABLE as_select1 AS SELECT * FROM pg_class WHERE relkind = 'r';\nERROR:  relation \"as_select1\" already exists\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "CREATE TABLE IF NOT EXISTS as_select1 AS SELECT * FROM pg_class WHERE relkind = 'r';\nNOTICE:  relation \"as_select1\" already exists, skipping\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "DROP TABLE as_select1;\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "PREPARE select1 AS SELECT 1 as a;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "CREATE TABLE as_select1 AS EXECUTE select1;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "CREATE TABLE as_select1 AS EXECUTE select1;\nERROR:  relation \"as_select1\" already exists\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT * FROM as_select1;\n a \n---\n 1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "CREATE TABLE IF NOT EXISTS as_select1 AS EXECUTE select1;\nNOTICE:  relation \"as_select1\" already exists, skipping\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "DROP TABLE as_select1;\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "DEALLOCATE select1;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- create an extra wide table to test for issues related to that\n-- (temporarily hide query, to avoid the long CREATE TABLE stmt)\n\\set ECHO none\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "INSERT INTO extra_wide_table(firstc, lastc) VALUES('first col', 'last col');\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT firstc, lastc FROM extra_wide_table;\n  firstc   |  lastc   \n-----------+----------\n first col | last col\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- check that tables with oids cannot be created anymore\nCREATE TABLE withoid() WITH OIDS;\nERROR:  syntax error at or near \"OIDS\"\nLINE 1: CREATE TABLE withoid() WITH OIDS;\n                                    ^\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "CREATE TABLE withoid() WITH (oids);\nERROR:  tables declared WITH OIDS are not supported\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "CREATE TABLE withoid() WITH (oids = true);\nERROR:  tables declared WITH OIDS are not supported\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "-- but explicitly not adding oids is still supported\nCREATE TEMP TABLE withoutoid() WITHOUT OIDS; DROP TABLE withoutoid;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "CREATE TEMP TABLE withoutoid() WITH (oids = false); DROP TABLE withoutoid;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- temporary tables are ignored by pg_filenode_relation().\nCREATE TEMP TABLE relation_filenode_check(c1 int);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "SELECT relpersistence,\n  pg_filenode_relation (reltablespace, pg_relation_filenode(oid))\n  FROM pg_class\n  WHERE relname = 'relation_filenode_check';\n relpersistence | pg_filenode_relation \n----------------+----------------------\n t              | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "DROP TABLE relation_filenode_check;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "-- check restriction with default expressions\n-- invalid use of column reference in default expressions\nCREATE TABLE default_expr_column (id int DEFAULT (id));\nERROR:  cannot use column reference in DEFAULT expression\nLINE 1: CREATE TABLE default_expr_column (id int DEFAULT (id));\n                                                          ^\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "CREATE TABLE default_expr_column (id int DEFAULT (bar.id));\nERROR:  cannot use column reference in DEFAULT expression\nLINE 1: CREATE TABLE default_expr_column (id int DEFAULT (bar.id));\n                                                          ^\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "CREATE TABLE default_expr_agg_column (id int DEFAULT (avg(id)));\nERROR:  cannot use column reference in DEFAULT expression\nLINE 1: ...TE TABLE default_expr_agg_column (id int DEFAULT (avg(id)));\n                                                                 ^\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- invalid column definition\nCREATE TABLE default_expr_non_column (a int DEFAULT (avg(non_existent)));\nERROR:  cannot use column reference in DEFAULT expression\nLINE 1: ...TABLE default_expr_non_column (a int DEFAULT (avg(non_existe...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "-- invalid use of aggregate\nCREATE TABLE default_expr_agg (a int DEFAULT (avg(1)));\nERROR:  aggregate functions are not allowed in DEFAULT expressions\nLINE 1: CREATE TABLE default_expr_agg (a int DEFAULT (avg(1)));\n                                                      ^\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- invalid use of subquery\nCREATE TABLE default_expr_agg (a int DEFAULT (select 1));\nERROR:  cannot use subquery in DEFAULT expression\nLINE 1: CREATE TABLE default_expr_agg (a int DEFAULT (select 1));\n                                                     ^\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "-- invalid use of set-returning function\nCREATE TABLE default_expr_agg (a int DEFAULT (generate_series(1,3)));\nERROR:  set-returning functions are not allowed in DEFAULT expressions\nLINE 1: CREATE TABLE default_expr_agg (a int DEFAULT (generate_serie...\n                                                      ^\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- Verify that subtransaction rollback restores rd_createSubid.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "CREATE TABLE remember_create_subid (c int);\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "SAVEPOINT q; DROP TABLE remember_create_subid; ROLLBACK TO q;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "DROP TABLE remember_create_subid;\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "-- Verify that subtransaction rollback restores rd_firstRelfilenodeSubid.\nCREATE TABLE remember_node_subid (c int);\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "ALTER TABLE remember_node_subid ALTER c TYPE bigint;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SAVEPOINT q; DROP TABLE remember_node_subid; ROLLBACK TO q;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "DROP TABLE remember_node_subid;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- generated NOT NULL constraint names must not collide with explicitly named constraints\nCREATE TABLE two_not_null_constraints (\n   col integer NOT NULL,\n   CONSTRAINT two_not_null_constraints_col_not_null CHECK (col IS NOT NULL)\n);\n",
+    "judged": true
+   },
+   {
+    "step": 66,
+    "expected": "DROP TABLE two_not_null_constraints;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "0eeffd31bf9bb73446387cd7eebbbf43148aa281",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- CREATE_TABLE\n--\n\n-- Error cases\nCREATE TABLE unknowntab (\n\tu unknown    -- fail\n);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE TYPE unknown_comptype AS (\n\tu unknown    -- fail\n);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- invalid: non-lowercase quoted reloptions identifiers\nCREATE TABLE tas_case WITH (\"Fillfactor\" = 10) AS SELECT 1 a;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE UNLOGGED TABLE unlogged1 (a int primary key);\t\t\t-- OK\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE TEMPORARY TABLE unlogged2 (a int primary key);\t\t\t-- OK\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT relname, relkind, relpersistence FROM pg_class WHERE relname ~ '^unlogged\\d' ORDER BY relname;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "REINDEX INDEX unlogged1_pkey;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "REINDEX INDEX unlogged2_pkey;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "SELECT relname, relkind, relpersistence FROM pg_class WHERE relname ~ '^unlogged\\d' ORDER BY relname;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "DROP TABLE unlogged2;\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "INSERT INTO unlogged1 VALUES (42);\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "CREATE UNLOGGED TABLE public.unlogged2 (a int primary key);\t\t-- also OK\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE UNLOGGED TABLE pg_temp.unlogged3 (a int primary key);\t-- not OK\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "CREATE TABLE pg_temp.implicitly_temp (a int primary key);\t\t-- OK\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "CREATE TEMP TABLE explicitly_temp (a int primary key);\t\t\t-- also OK\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "CREATE TEMP TABLE pg_temp.doubly_temp (a int primary key);\t\t-- also OK\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "CREATE TEMP TABLE public.temp_to_perm (a int primary key);\t\t-- not OK\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "DROP TABLE unlogged1, public.unlogged2;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nCREATE UNLOGGED TABLE unlogged1 (a int) PARTITION BY RANGE (a); -- fail\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "CREATE TABLE unlogged1 (a int) PARTITION BY RANGE (a); -- ok\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "ALTER TABLE unlogged1 SET LOGGED; -- fails\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "ALTER TABLE unlogged1 SET UNLOGGED; -- fails\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "DROP TABLE unlogged1;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nCREATE TABLE as_select1 AS SELECT * FROM pg_class WHERE relkind = 'r';\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "CREATE TABLE as_select1 AS SELECT * FROM pg_class WHERE relkind = 'r';\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "CREATE TABLE IF NOT EXISTS as_select1 AS SELECT * FROM pg_class WHERE relkind = 'r';\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "DROP TABLE as_select1;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nPREPARE select1 AS SELECT 1 as a;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "CREATE TABLE as_select1 AS EXECUTE select1;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "CREATE TABLE as_select1 AS EXECUTE select1;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT * FROM as_select1;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "CREATE TABLE IF NOT EXISTS as_select1 AS EXECUTE select1;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "DROP TABLE as_select1;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "DEALLOCATE select1;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\n-- create an extra wide table to test for issues related to that\n-- (temporarily hide query, to avoid the long CREATE TABLE stmt)\n\\set ECHO none\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT 'CREATE TABLE extra_wide_table(firstc text, '|| array_to_string(array_agg('c'||i||' bool'),',')||', lastc text);'\nFROM generate_series(1, 1100) g(i)\n\\gexec\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\\set ECHO all\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "INSERT INTO extra_wide_table(firstc, lastc) VALUES('first col', 'last col');\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SELECT firstc, lastc FROM extra_wide_table;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- check that tables with oids cannot be created anymore\nCREATE TABLE withoid() WITH OIDS;\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "CREATE TABLE withoid() WITH (oids);\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "CREATE TABLE withoid() WITH (oids = true);\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n-- but explicitly not adding oids is still supported\nCREATE TEMP TABLE withoutoid() WITHOUT OIDS; DROP TABLE withoutoid;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "CREATE TEMP TABLE withoutoid() WITH (oids = false); DROP TABLE withoutoid;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- temporary tables are ignored by pg_filenode_relation().\nCREATE TEMP TABLE relation_filenode_check(c1 int);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT relpersistence,\n  pg_filenode_relation (reltablespace, pg_relation_filenode(oid))\n  FROM pg_class\n  WHERE relname = 'relation_filenode_check';\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "DROP TABLE relation_filenode_check;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\n-- check restriction with default expressions\n-- invalid use of column reference in default expressions\nCREATE TABLE default_expr_column (id int DEFAULT (id));\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "CREATE TABLE default_expr_column (id int DEFAULT (bar.id));\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "CREATE TABLE default_expr_agg_column (id int DEFAULT (avg(id)));\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "-- invalid column definition\nCREATE TABLE default_expr_non_column (a int DEFAULT (avg(non_existent)));\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "-- invalid use of aggregate\nCREATE TABLE default_expr_agg (a int DEFAULT (avg(1)));\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "-- invalid use of subquery\nCREATE TABLE default_expr_agg (a int DEFAULT (select 1));\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "-- invalid use of set-returning function\nCREATE TABLE default_expr_agg (a int DEFAULT (generate_series(1,3)));\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- Verify that subtransaction rollback restores rd_createSubid.\nBEGIN;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "CREATE TABLE remember_create_subid (c int);\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SAVEPOINT q; DROP TABLE remember_create_subid; ROLLBACK TO q;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "COMMIT;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "DROP TABLE remember_create_subid;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- Verify that subtransaction rollback restores rd_firstRelfilenodeSubid.\nCREATE TABLE remember_node_subid (c int);\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "BEGIN;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "ALTER TABLE remember_node_subid ALTER c TYPE bigint;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SAVEPOINT q; DROP TABLE remember_node_subid; ROLLBACK TO q;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "COMMIT;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "DROP TABLE remember_node_subid;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- generated NOT NULL constraint names must not collide with explicitly named constraints\nCREATE TABLE two_not_null_constraints (\n   col integer NOT NULL,\n   CONSTRAINT two_not_null_constraints_col_not_null CHECK (col IS NOT NULL)\n);\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "DROP TABLE two_not_null_constraints;\n",
+   "offset": 113
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/create_table.out\", \"first_judged_line\": 107, \"judged_steps\": [65, 66], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [\"prepare\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 113], \"test_file\": \"src/test/regress/sql/create_table.sql\", \"unechoed_steps\": [35, 36]}"
+}

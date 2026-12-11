@@ -1,0 +1,802 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kerror-b4dfae2ffac2",
+ "source": {
+  "kind": "git",
+  "commit": "b4dfae2ffac25ea6caf116091b5ed15e140ddfc0",
+  "date": "2026-08-04T17:59:13+12:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "error_absent 22003: Fix missing money overflow checks for INT64_MIN / -1",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- MONEY\n--\n-- Note that we assume lc_monetary has been set to C.\n--\n\nCREATE TABLE money_data (m money);\n",
+   "\nINSERT INTO money_data VALUES ('123');\n",
+   "SELECT * FROM money_data;\n",
+   "SELECT m + '123' FROM money_data;\n",
+   "SELECT m + '123.45' FROM money_data;\n",
+   "SELECT m - '123.45' FROM money_data;\n",
+   "SELECT m / '2'::money FROM money_data;\n",
+   "SELECT m * 2 FROM money_data;\n",
+   "SELECT 2 * m FROM money_data;\n",
+   "SELECT m / 2 FROM money_data;\n",
+   "SELECT m * 2::int2 FROM money_data;\n",
+   "SELECT 2::int2 * m FROM money_data;\n",
+   "SELECT m / 2::int2 FROM money_data;\n",
+   "SELECT m * 2::int8 FROM money_data;\n",
+   "SELECT 2::int8 * m FROM money_data;\n",
+   "SELECT m / 2::int8 FROM money_data;\n",
+   "SELECT m * 2::float8 FROM money_data;\n",
+   "SELECT 2::float8 * m FROM money_data;\n",
+   "SELECT m / 2::float8 FROM money_data;\n",
+   "SELECT m * 2::float4 FROM money_data;\n",
+   "SELECT 2::float4 * m FROM money_data;\n",
+   "SELECT m / 2::float4 FROM money_data;\n",
+   "\n-- All true\nSELECT m = '$123.00' FROM money_data;\n",
+   "SELECT m != '$124.00' FROM money_data;\n",
+   "SELECT m <= '$123.00' FROM money_data;\n",
+   "SELECT m >= '$123.00' FROM money_data;\n",
+   "SELECT m < '$124.00' FROM money_data;\n",
+   "SELECT m > '$122.00' FROM money_data;\n",
+   "\n-- All false\nSELECT m = '$123.01' FROM money_data;\n",
+   "SELECT m != '$123.00' FROM money_data;\n",
+   "SELECT m <= '$122.99' FROM money_data;\n",
+   "SELECT m >= '$123.01' FROM money_data;\n",
+   "SELECT m > '$124.00' FROM money_data;\n",
+   "SELECT m < '$122.00' FROM money_data;\n",
+   "\nSELECT cashlarger(m, '$124.00') FROM money_data;\n",
+   "SELECT cashsmaller(m, '$124.00') FROM money_data;\n",
+   "SELECT cash_words(m) FROM money_data;\n",
+   "SELECT cash_words(m + '1.23') FROM money_data;\n",
+   "\nDELETE FROM money_data;\n",
+   "INSERT INTO money_data VALUES ('$123.45');\n",
+   "SELECT * FROM money_data;\n",
+   "\nDELETE FROM money_data;\n",
+   "INSERT INTO money_data VALUES ('$123.451');\n",
+   "SELECT * FROM money_data;\n",
+   "\nDELETE FROM money_data;\n",
+   "INSERT INTO money_data VALUES ('$123.454');\n",
+   "SELECT * FROM money_data;\n",
+   "\nDELETE FROM money_data;\n",
+   "INSERT INTO money_data VALUES ('$123.455');\n",
+   "SELECT * FROM money_data;\n",
+   "\nDELETE FROM money_data;\n",
+   "INSERT INTO money_data VALUES ('$123.456');\n",
+   "SELECT * FROM money_data;\n",
+   "\nDELETE FROM money_data;\n",
+   "INSERT INTO money_data VALUES ('$123.459');\n",
+   "SELECT * FROM money_data;\n",
+   "\n-- input checks\nSELECT '1234567890'::money;\n",
+   "SELECT '12345678901234567'::money;\n",
+   "SELECT '123456789012345678'::money;\n",
+   "SELECT '9223372036854775807'::money;\n",
+   "SELECT '-12345'::money;\n",
+   "SELECT '-1234567890'::money;\n",
+   "SELECT '-12345678901234567'::money;\n",
+   "SELECT '-123456789012345678'::money;\n",
+   "SELECT '-9223372036854775808'::money;\n",
+   "\n-- special characters\nSELECT '(1)'::money;\n",
+   "SELECT '($123,456.78)'::money;\n",
+   "\n-- test non-error-throwing API\nSELECT pg_input_is_valid('\\x0001', 'money');\n",
+   "SELECT * FROM pg_input_error_info('\\x0001', 'money');\n",
+   "SELECT pg_input_is_valid('192233720368547758.07', 'money');\n",
+   "SELECT * FROM pg_input_error_info('192233720368547758.07', 'money');\n",
+   "\n-- documented minimums and maximums\nSELECT '-92233720368547758.08'::money;\n",
+   "SELECT '92233720368547758.07'::money;\n",
+   "\nSELECT '-92233720368547758.09'::money;\n",
+   "SELECT '92233720368547758.08'::money;\n",
+   "\n-- rounding\nSELECT '-92233720368547758.085'::money;\n",
+   "SELECT '92233720368547758.075'::money;\n",
+   "\n-- rounding vs. truncation in division\nSELECT '878.08'::money / 11::float8;\n",
+   "SELECT '878.08'::money / 11::float4;\n",
+   "SELECT '878.08'::money / 11::bigint;\n",
+   "SELECT '878.08'::money / 11::int;\n",
+   "SELECT '878.08'::money / 11::smallint;\n",
+   "\n-- check for precision loss in division\nSELECT '90000000000000099.00'::money / 10::bigint;\n",
+   "SELECT '90000000000000099.00'::money / 10::int;\n",
+   "SELECT '90000000000000099.00'::money / 10::smallint;\n",
+   "\n-- Cast int4/int8/numeric to money\nSELECT 1234567890::money;\n",
+   "SELECT 12345678901234567::money;\n",
+   "SELECT (-12345)::money;\n",
+   "SELECT (-1234567890)::money;\n",
+   "SELECT (-12345678901234567)::money;\n",
+   "SELECT 1234567890::int4::money;\n",
+   "SELECT 12345678901234567::int8::money;\n",
+   "SELECT 12345678901234567::numeric::money;\n",
+   "SELECT (-1234567890)::int4::money;\n",
+   "SELECT (-12345678901234567)::int8::money;\n",
+   "SELECT (-12345678901234567)::numeric::money;\n",
+   "\n-- Cast from money to numeric\nSELECT '12345678901234567'::money::numeric;\n",
+   "SELECT '-12345678901234567'::money::numeric;\n",
+   "SELECT '92233720368547758.07'::money::numeric;\n",
+   "SELECT '-92233720368547758.08'::money::numeric;\n",
+   "\n-- overflow checks\nSELECT '92233720368547758.07'::money + '0.01'::money;\n",
+   "SELECT '-92233720368547758.08'::money - '0.01'::money;\n",
+   "SELECT '92233720368547758.07'::money * 2::float8;\n",
+   "SELECT '-1'::money / 1.175494e-38::float4;\n",
+   "SELECT '92233720368547758.07'::money * 2::int4;\n",
+   "SELECT '-92233720368547758.08'::money * -1::int8;\n",
+   "SELECT '-92233720368547758.08'::money / -1::int8;\n",
+   "SELECT '-92233720368547758.08'::money / -1::int4;\n",
+   "SELECT '-92233720368547758.08'::money / -1::int2;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "error_absent",
+  "step": 105,
+  "sqlstate": "22003"
+ },
+ "claimed": {
+  "fixed_by": "b4dfae2ffac25ea6caf116091b5ed15e140ddfc0",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- MONEY\n--\n-- Note that we assume lc_monetary has been set to C.\n--\n\nCREATE TABLE money_data (m money);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nINSERT INTO money_data VALUES ('123');\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SELECT * FROM money_data;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "SELECT m + '123' FROM money_data;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "SELECT m + '123.45' FROM money_data;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT m - '123.45' FROM money_data;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "SELECT m / '2'::money FROM money_data;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SELECT m * 2 FROM money_data;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "SELECT 2 * m FROM money_data;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SELECT m / 2 FROM money_data;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT m * 2::int2 FROM money_data;\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "SELECT 2::int2 * m FROM money_data;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT m / 2::int2 FROM money_data;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT m * 2::int8 FROM money_data;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT 2::int8 * m FROM money_data;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT m / 2::int8 FROM money_data;\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT m * 2::float8 FROM money_data;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT 2::float8 * m FROM money_data;\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT m / 2::float8 FROM money_data;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT m * 2::float4 FROM money_data;\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT 2::float4 * m FROM money_data;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT m / 2::float4 FROM money_data;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- All true\nSELECT m = '$123.00' FROM money_data;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "SELECT m != '$124.00' FROM money_data;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT m <= '$123.00' FROM money_data;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT m >= '$123.00' FROM money_data;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT m < '$124.00' FROM money_data;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT m > '$122.00' FROM money_data;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\n-- All false\nSELECT m = '$123.01' FROM money_data;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT m != '$123.00' FROM money_data;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT m <= '$122.99' FROM money_data;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT m >= '$123.01' FROM money_data;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT m > '$124.00' FROM money_data;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT m < '$122.00' FROM money_data;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nSELECT cashlarger(m, '$124.00') FROM money_data;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT cashsmaller(m, '$124.00') FROM money_data;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "SELECT cash_words(m) FROM money_data;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SELECT cash_words(m + '1.23') FROM money_data;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nDELETE FROM money_data;\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "INSERT INTO money_data VALUES ('$123.45');\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SELECT * FROM money_data;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nDELETE FROM money_data;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "INSERT INTO money_data VALUES ('$123.451');\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT * FROM money_data;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nDELETE FROM money_data;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "INSERT INTO money_data VALUES ('$123.454');\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SELECT * FROM money_data;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nDELETE FROM money_data;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "INSERT INTO money_data VALUES ('$123.455');\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT * FROM money_data;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nDELETE FROM money_data;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "INSERT INTO money_data VALUES ('$123.456');\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SELECT * FROM money_data;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nDELETE FROM money_data;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "INSERT INTO money_data VALUES ('$123.459');\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT * FROM money_data;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- input checks\nSELECT '1234567890'::money;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT '12345678901234567'::money;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT '123456789012345678'::money;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT '9223372036854775807'::money;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SELECT '-12345'::money;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT '-1234567890'::money;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT '-12345678901234567'::money;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "SELECT '-123456789012345678'::money;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SELECT '-9223372036854775808'::money;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- special characters\nSELECT '(1)'::money;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SELECT '($123,456.78)'::money;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\n-- test non-error-throwing API\nSELECT pg_input_is_valid('\\x0001', 'money');\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "SELECT * FROM pg_input_error_info('\\x0001', 'money');\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT pg_input_is_valid('192233720368547758.07', 'money');\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "SELECT * FROM pg_input_error_info('192233720368547758.07', 'money');\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- documented minimums and maximums\nSELECT '-92233720368547758.08'::money;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT '92233720368547758.07'::money;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nSELECT '-92233720368547758.09'::money;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "SELECT '92233720368547758.08'::money;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\n-- rounding\nSELECT '-92233720368547758.085'::money;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "SELECT '92233720368547758.075'::money;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n-- rounding vs. truncation in division\nSELECT '878.08'::money / 11::float8;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "SELECT '878.08'::money / 11::float4;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "SELECT '878.08'::money / 11::bigint;\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "SELECT '878.08'::money / 11::int;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "SELECT '878.08'::money / 11::smallint;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\n-- check for precision loss in division\nSELECT '90000000000000099.00'::money / 10::bigint;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT '90000000000000099.00'::money / 10::int;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "SELECT '90000000000000099.00'::money / 10::smallint;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\n-- Cast int4/int8/numeric to money\nSELECT 1234567890::money;\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "SELECT 12345678901234567::money;\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "SELECT (-12345)::money;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "SELECT (-1234567890)::money;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SELECT (-12345678901234567)::money;\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SELECT 1234567890::int4::money;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "SELECT 12345678901234567::int8::money;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "SELECT 12345678901234567::numeric::money;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "SELECT (-1234567890)::int4::money;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "SELECT (-12345678901234567)::int8::money;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "SELECT (-12345678901234567)::numeric::money;\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\n-- Cast from money to numeric\nSELECT '12345678901234567'::money::numeric;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "SELECT '-12345678901234567'::money::numeric;\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "SELECT '92233720368547758.07'::money::numeric;\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "SELECT '-92233720368547758.08'::money::numeric;\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\n-- overflow checks\nSELECT '92233720368547758.07'::money + '0.01'::money;\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "SELECT '-92233720368547758.08'::money - '0.01'::money;\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "SELECT '92233720368547758.07'::money * 2::float8;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "SELECT '-1'::money / 1.175494e-38::float4;\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "SELECT '92233720368547758.07'::money * 2::int4;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "SELECT '-92233720368547758.08'::money * -1::int8;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "SELECT '-92233720368547758.08'::money / -1::int8;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "SELECT '-92233720368547758.08'::money / -1::int4;\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "SELECT '-92233720368547758.08'::money / -1::int2;\n",
+   "offset": 148
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/money.out\", \"first_judged_line\": 145, \"judged_steps\": [105, 106, 107, 108], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [], \"set\": \"kerror\", \"steps_lines\": [1, 148], \"test_file\": \"src/test/regress/sql/money.sql\", \"unechoed_steps\": []}"
+}

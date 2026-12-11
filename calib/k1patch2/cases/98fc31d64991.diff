@@ -1,0 +1,138 @@
+diff --git a/doc/src/sgml/ref/drop_owned.sgml b/doc/src/sgml/ref/drop_owned.sgml
+index efda01a39e88bc7a008d4f0df7e826f377b6a91f..46e1c229ec0fb762686f0c36b6c4522e135248f3 100644
+--- a/doc/src/sgml/ref/drop_owned.sgml
++++ b/doc/src/sgml/ref/drop_owned.sgml
+@@ -33,7 +33,7 @@ DROP OWNED BY { <replaceable class="parameter">name</replaceable> | CURRENT_ROLE
+    database that are owned by one of the specified roles. Any
+    privileges granted to the given roles on objects in the current
+    database or on shared objects (databases, tablespaces, configuration
+-   parameters) will also be revoked.
++   parameters, or other roles) will also be revoked.
+   </para>
+  </refsect1>
+ 
+diff --git a/src/backend/commands/user.c b/src/backend/commands/user.c
+index 0db174e6f1065dd96a7d90dd28ccd46988479589..8ae510c623b9d2c8387cb0060ba74717c5dc1933 100644
+--- a/src/backend/commands/user.c
++++ b/src/backend/commands/user.c
+@@ -30,6 +30,7 @@
+ #include "commands/defrem.h"
+ #include "commands/seclabel.h"
+ #include "commands/user.h"
++#include "lib/qunique.h"
+ #include "libpq/crypt.h"
+ #include "miscadmin.h"
+ #include "storage/lmgr.h"
+@@ -489,8 +490,7 @@ CreateRole(ParseState *pstate, CreateRoleStmt *stmt)
+ 	 * Advance command counter so we can see new record; else tests in
+ 	 * AddRoleMems may fail.
+ 	 */
+-	if (addroleto || adminmembers || rolemembers)
+-		CommandCounterIncrement();
++	CommandCounterIncrement();
+ 
+ 	/* Default grant. */
+ 	InitGrantRoleOptions(&popt);
+@@ -1904,7 +1904,8 @@ AddRoleMems(Oid currentUserId, const char *rolename, Oid roleid,
+ 		else
+ 		{
+ 			Oid			objectId;
+-			Oid		   *newmembers = palloc(sizeof(Oid));
++			Oid		   *newmembers = (Oid *) palloc(3 * sizeof(Oid));
++			int			nnewmembers;
+ 
+ 			/*
+ 			 * The values for these options can be taken directly from 'popt'.
+@@ -1946,12 +1947,22 @@ AddRoleMems(Oid currentUserId, const char *rolename, Oid roleid,
+ 									new_record, new_record_nulls);
+ 			CatalogTupleInsert(pg_authmem_rel, tuple);
+ 
+-			/* updateAclDependencies wants to pfree array inputs */
+-			newmembers[0] = grantorId;
++			/*
++			 * Record dependencies on the roleid, member, and grantor, as if a
++			 * pg_auth_members entry were an object ACL.
++			 * updateAclDependencies() requires an input array that is
++			 * palloc'd (it will free it), sorted, and de-duped.
++			 */
++			newmembers[0] = roleid;
++			newmembers[1] = memberid;
++			newmembers[2] = grantorId;
++			qsort(newmembers, 3, sizeof(Oid), oid_cmp);
++			nnewmembers = qunique(newmembers, 3, sizeof(Oid), oid_cmp);
++
+ 			updateAclDependencies(AuthMemRelationId, objectId,
+ 								  0, InvalidOid,
+ 								  0, NULL,
+-								  1, newmembers);
++								  nnewmembers, newmembers);
+ 		}
+ 
+ 		/* CCI after each change, in case there are duplicates in list */
+diff --git a/src/test/regress/expected/privileges.out b/src/test/regress/expected/privileges.out
+index 6b01313101b69b154d8583566167fd5339d6266c..a76256405fe27c73924fbd14315670f41df7f122 100644
+--- a/src/test/regress/expected/privileges.out
++++ b/src/test/regress/expected/privileges.out
+@@ -113,6 +113,36 @@ CREATE USER regress_priv_user2;
+ CREATE USER regress_priv_user3;
+ CREATE USER regress_priv_user4;
+ CREATE USER regress_priv_user5;
++-- DROP OWNED should also act on granted and granted-to roles
++GRANT regress_priv_user1 TO regress_priv_user2;
++GRANT regress_priv_user2 TO regress_priv_user3;
++SELECT roleid::regrole, member::regrole FROM pg_auth_members
++  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)
++  ORDER BY roleid::regrole::text;
++       roleid       |       member       
++--------------------+--------------------
++ regress_priv_user1 | regress_priv_user2
++ regress_priv_user2 | regress_priv_user3
++(2 rows)
++
++REASSIGN OWNED BY regress_priv_user2 TO regress_priv_user4;  -- no effect
++SELECT roleid::regrole, member::regrole FROM pg_auth_members
++  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)
++  ORDER BY roleid::regrole::text;
++       roleid       |       member       
++--------------------+--------------------
++ regress_priv_user1 | regress_priv_user2
++ regress_priv_user2 | regress_priv_user3
++(2 rows)
++
++DROP OWNED BY regress_priv_user2;  -- removes both grants
++SELECT roleid::regrole, member::regrole FROM pg_auth_members
++  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)
++  ORDER BY roleid::regrole::text;
++ roleid | member 
++--------+--------
++(0 rows)
++
+ GRANT pg_read_all_data TO regress_priv_user6;
+ GRANT pg_write_all_data TO regress_priv_user7;
+ GRANT pg_read_all_settings TO regress_priv_user8 WITH ADMIN OPTION;
+diff --git a/src/test/regress/sql/privileges.sql b/src/test/regress/sql/privileges.sql
+index 60e7443bf5927db08d2fe9c34aa7f5329e782b04..d195aaf137741ff26503741f3e752e37e06aa728 100644
+--- a/src/test/regress/sql/privileges.sql
++++ b/src/test/regress/sql/privileges.sql
+@@ -90,6 +90,21 @@ CREATE USER regress_priv_user3;
+ CREATE USER regress_priv_user4;
+ CREATE USER regress_priv_user5;
+ 
++-- DROP OWNED should also act on granted and granted-to roles
++GRANT regress_priv_user1 TO regress_priv_user2;
++GRANT regress_priv_user2 TO regress_priv_user3;
++SELECT roleid::regrole, member::regrole FROM pg_auth_members
++  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)
++  ORDER BY roleid::regrole::text;
++REASSIGN OWNED BY regress_priv_user2 TO regress_priv_user4;  -- no effect
++SELECT roleid::regrole, member::regrole FROM pg_auth_members
++  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)
++  ORDER BY roleid::regrole::text;
++DROP OWNED BY regress_priv_user2;  -- removes both grants
++SELECT roleid::regrole, member::regrole FROM pg_auth_members
++  WHERE roleid IN ('regress_priv_user1'::regrole,'regress_priv_user2'::regrole)
++  ORDER BY roleid::regrole::text;
++
+ GRANT pg_read_all_data TO regress_priv_user6;
+ GRANT pg_write_all_data TO regress_priv_user7;
+ GRANT pg_read_all_settings TO regress_priv_user8 WITH ADMIN OPTION;

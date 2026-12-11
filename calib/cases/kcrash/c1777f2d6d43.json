@@ -1,0 +1,268 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kcrash-c1777f2d6d43",
+ "source": {
+  "kind": "git",
+  "commit": "c1777f2d6d43adf9bc65da3e44a3a5ad2cbfa86d",
+  "date": "2025-11-05T18:09:21+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "crash: Fix assertion failure in generate_orderedappend_paths()",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- PARTITION_AGGREGATE\n-- Test partitionwise aggregation on partitioned tables\n--\n-- Note: to ensure plan stability, it's a good idea to make the partitions of\n-- any one partitioned table in this test all have different numbers of rows.\n--\n\n-- Enable partitionwise aggregate, which by default is disabled.\nSET enable_partitionwise_aggregate TO true;\n",
+   "-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join TO true;\n",
+   "-- Disable parallel plans.\nSET max_parallel_workers_per_gather TO 0;\n",
+   "-- Disable incremental sort, which can influence selected plans due to fuzz factor.\nSET enable_incremental_sort TO off;\n",
+   "-- Disable eager aggregation, which can interfere with the generation of partitionwise aggregation.\nSET enable_eager_aggregate TO off;\n",
+   "\n--\n-- Tests for list partitioned tables.\n--\nCREATE TABLE pagg_tab (a int, b int, c text, d int) PARTITION BY LIST(c);\n",
+   "CREATE TABLE pagg_tab_p1 PARTITION OF pagg_tab FOR VALUES IN ('0000', '0001', '0002', '0003', '0004');\n",
+   "CREATE TABLE pagg_tab_p2 PARTITION OF pagg_tab FOR VALUES IN ('0005', '0006', '0007', '0008');\n",
+   "CREATE TABLE pagg_tab_p3 PARTITION OF pagg_tab FOR VALUES IN ('0009', '0010', '0011');\n",
+   "INSERT INTO pagg_tab SELECT i % 20, i % 30, to_char(i % 12, 'FM0000'), i % 30 FROM generate_series(0, 2999) i;\n",
+   "ANALYZE pagg_tab;\n",
+   "\n-- When GROUP BY clause matches; full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "SELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "\n-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "SELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "\n-- Check with multiple columns in GROUP BY\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY a, c;\n",
+   "-- Check with multiple columns in GROUP BY, order in GROUP BY is reversed\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY c, a;\n",
+   "-- Check with multiple columns in GROUP BY, order in target-list is reversed\nEXPLAIN (COSTS OFF)\nSELECT c, a, count(*) FROM pagg_tab GROUP BY a, c;\n",
+   "\n-- Test when input relation for grouping is dummy\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n",
+   "SELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n",
+   "EXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n",
+   "SELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n",
+   "\n-- Test GroupAggregate paths by disabling hash aggregates.\nSET enable_hashagg TO false;\n",
+   "\n-- When GROUP BY clause matches full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "SELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "\n-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "SELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "\n-- Test partitionwise grouping without any aggregates\nEXPLAIN (COSTS OFF)\nSELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n",
+   "SELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n",
+   "EXPLAIN (COSTS OFF)\nSELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n",
+   "SELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n",
+   "\n-- Test partitionwise aggregation with ordered append path built from fractional paths\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n",
+   "SELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "crash"
+ },
+ "claimed": {
+  "fixed_by": "c1777f2d6d43adf9bc65da3e44a3a5ad2cbfa86d",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- PARTITION_AGGREGATE\n-- Test partitionwise aggregation on partitioned tables\n--\n-- Note: to ensure plan stability, it's a good idea to make the partitions of\n-- any one partitioned table in this test all have different numbers of rows.\n--\n\n-- Enable partitionwise aggregate, which by default is disabled.\nSET enable_partitionwise_aggregate TO true;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join TO true;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "-- Disable parallel plans.\nSET max_parallel_workers_per_gather TO 0;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "-- Disable incremental sort, which can influence selected plans due to fuzz factor.\nSET enable_incremental_sort TO off;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "-- Disable eager aggregation, which can interfere with the generation of partitionwise aggregation.\nSET enable_eager_aggregate TO off;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n--\n-- Tests for list partitioned tables.\n--\nCREATE TABLE pagg_tab (a int, b int, c text, d int) PARTITION BY LIST(c);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE TABLE pagg_tab_p1 PARTITION OF pagg_tab FOR VALUES IN ('0000', '0001', '0002', '0003', '0004');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "CREATE TABLE pagg_tab_p2 PARTITION OF pagg_tab FOR VALUES IN ('0005', '0006', '0007', '0008');\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE TABLE pagg_tab_p3 PARTITION OF pagg_tab FOR VALUES IN ('0009', '0010', '0011');\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "INSERT INTO pagg_tab SELECT i % 20, i % 30, to_char(i % 12, 'FM0000'), i % 30 FROM generate_series(0, 2999) i;\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "ANALYZE pagg_tab;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- When GROUP BY clause matches; full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT c, sum(a), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY c HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT a, sum(b), avg(b), count(*), min(a), max(b) FROM pagg_tab GROUP BY a HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- Check with multiple columns in GROUP BY\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY a, c;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "-- Check with multiple columns in GROUP BY, order in GROUP BY is reversed\nEXPLAIN (COSTS OFF)\nSELECT a, c, count(*) FROM pagg_tab GROUP BY c, a;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "-- Check with multiple columns in GROUP BY, order in target-list is reversed\nEXPLAIN (COSTS OFF)\nSELECT c, a, count(*) FROM pagg_tab GROUP BY a, c;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- Test when input relation for grouping is dummy\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT c, sum(a) FROM pagg_tab WHERE 1 = 2 GROUP BY c;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT c, sum(a) FROM pagg_tab WHERE c = 'x' GROUP BY c;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- Test GroupAggregate paths by disabling hash aggregates.\nSET enable_hashagg TO false;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- When GROUP BY clause matches full aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT c, sum(a), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- When GROUP BY clause does not match; partial aggregation is performed for each partition.\nEXPLAIN (COSTS OFF)\nSELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT a, sum(b), avg(b), count(*) FROM pagg_tab GROUP BY 1 HAVING avg(d) < 15 ORDER BY 1, 2, 3;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n-- Test partitionwise grouping without any aggregates\nEXPLAIN (COSTS OFF)\nSELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT c FROM pagg_tab GROUP BY c ORDER BY 1;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT a FROM pagg_tab WHERE a < 3 GROUP BY a ORDER BY 1;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- Test partitionwise aggregation with ordered append path built from fractional paths\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT count(*) FROM pagg_tab GROUP BY c ORDER BY c LIMIT 1;\n",
+   "offset": 82
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/partition_aggregate.out\", \"first_judged_line\": 78, \"judged_steps\": [31, 32], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"set\"], \"set\": \"kcrash\", \"steps_lines\": [1, 82], \"test_file\": \"src/test/regress/sql/partition_aggregate.sql\", \"unechoed_steps\": []}"
+}

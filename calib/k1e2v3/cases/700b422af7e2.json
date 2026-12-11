@@ -1,0 +1,1849 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-700b422af7e2",
+ "source": {
+  "kind": "git",
+  "commit": "700b422af7e26cf310caf3fb76d78f4c8ca39c1f",
+  "date": "2026-10-27T19:46:12+13:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Disallow NOT NULL NO INHERIT constraints on partitioned tables",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "/* Test inheritance of structure (LIKE) */\nCREATE TABLE inhx (xx text DEFAULT 'text');\n",
+   "\n/*\n * Test double inheritance\n *\n * Ensure that defaults are NOT included unless\n * INCLUDING DEFAULTS is specified\n */\nCREATE TABLE ctla (aa TEXT);\n",
+   "CREATE TABLE ctlb (bb TEXT) INHERITS (ctla);\n",
+   "\nCREATE TABLE foo (LIKE nonexistent);\n",
+   "\nCREATE TABLE inhe (ee text, LIKE inhx) inherits (ctlb);\n",
+   "INSERT INTO inhe VALUES ('ee-col1', 'ee-col2', DEFAULT, 'ee-col4');\n",
+   "SELECT * FROM inhe; /* Columns aa, bb, xx value NULL, ee */\nSELECT * FROM inhx; /* Empty set since LIKE inherits structure only */\nSELECT * FROM ctlb; /* Has ee entry */\nSELECT * FROM ctla; /* Has ee entry */\n\nCREATE TABLE inhf (LIKE inhx, LIKE inhx); /* Throw error */\n\nCREATE TABLE inhf (LIKE inhx INCLUDING DEFAULTS INCLUDING CONSTRAINTS);\n",
+   "INSERT INTO inhf DEFAULT VALUES;\n",
+   "SELECT * FROM inhf; /* Single entry with value 'text' */\n\nALTER TABLE inhx add constraint foo CHECK (xx = 'text');\n",
+   "ALTER TABLE inhx ADD PRIMARY KEY (xx);\n",
+   "CREATE TABLE inhg (LIKE inhx); /* Doesn't copy constraint */\nINSERT INTO inhg VALUES ('foo');\n",
+   "DROP TABLE inhg;\n",
+   "CREATE TABLE inhg (x text, LIKE inhx INCLUDING CONSTRAINTS, y text); /* Copies constraints */\nINSERT INTO inhg VALUES ('x', 'text', 'y'); /* Succeeds */\nINSERT INTO inhg VALUES ('x', 'text', 'y'); /* Succeeds -- Unique constraints not copied */\nINSERT INTO inhg VALUES ('x', 'foo',  'y');  /* fails due to constraint */\nSELECT * FROM inhg; /* Two records with three columns in order x=x, xx=text, y=y */\nDROP TABLE inhg;\n",
+   "\nCREATE TABLE test_like_id_1 (a bigint GENERATED ALWAYS AS IDENTITY, b text);\n",
+   "\\d test_like_id_1\n",
+   "INSERT INTO test_like_id_1 (b) VALUES ('b1');\n",
+   "SELECT * FROM test_like_id_1;\n",
+   "CREATE TABLE test_like_id_2 (LIKE test_like_id_1);\n",
+   "\\d test_like_id_2\n",
+   "INSERT INTO test_like_id_2 (b) VALUES ('b2');\n",
+   "SELECT * FROM test_like_id_2;  -- identity was not copied\n",
+   "CREATE TABLE test_like_id_3 (LIKE test_like_id_1 INCLUDING IDENTITY);\n",
+   "\\d test_like_id_3\n",
+   "INSERT INTO test_like_id_3 (b) VALUES ('b3');\n",
+   "SELECT * FROM test_like_id_3;  -- identity was copied and applied\n",
+   "DROP TABLE test_like_id_1, test_like_id_2, test_like_id_3;\n",
+   "\nCREATE TABLE test_like_gen_1 (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (a * 3) VIRTUAL);\n",
+   "\\d test_like_gen_1\n",
+   "INSERT INTO test_like_gen_1 (a) VALUES (1);\n",
+   "SELECT * FROM test_like_gen_1;\n",
+   "CREATE TABLE test_like_gen_2 (LIKE test_like_gen_1);\n",
+   "\\d test_like_gen_2\n",
+   "INSERT INTO test_like_gen_2 (a) VALUES (1);\n",
+   "SELECT * FROM test_like_gen_2;\n",
+   "CREATE TABLE test_like_gen_3 (LIKE test_like_gen_1 INCLUDING GENERATED);\n",
+   "\\d test_like_gen_3\n",
+   "INSERT INTO test_like_gen_3 (a) VALUES (1);\n",
+   "SELECT * FROM test_like_gen_3;\n",
+   "DROP TABLE test_like_gen_1, test_like_gen_2, test_like_gen_3;\n",
+   "\n-- also test generated column with a \"forward\" reference (bug #16342)\nCREATE TABLE test_like_4 (b int DEFAULT 42,\n  c int GENERATED ALWAYS AS (a * 2) STORED,\n  a int CHECK (a > 0));\n",
+   "\\d test_like_4\n",
+   "CREATE TABLE test_like_4a (LIKE test_like_4);\n",
+   "CREATE TABLE test_like_4b (LIKE test_like_4 INCLUDING DEFAULTS);\n",
+   "CREATE TABLE test_like_4c (LIKE test_like_4 INCLUDING GENERATED);\n",
+   "CREATE TABLE test_like_4d (LIKE test_like_4 INCLUDING DEFAULTS INCLUDING GENERATED);\n",
+   "\\d test_like_4a\n",
+   "INSERT INTO test_like_4a (a) VALUES(11);\n",
+   "SELECT a, b, c FROM test_like_4a;\n",
+   "\\d test_like_4b\n",
+   "INSERT INTO test_like_4b (a) VALUES(11);\n",
+   "SELECT a, b, c FROM test_like_4b;\n",
+   "\\d test_like_4c\n",
+   "INSERT INTO test_like_4c (a) VALUES(11);\n",
+   "SELECT a, b, c FROM test_like_4c;\n",
+   "\\d test_like_4d\n",
+   "INSERT INTO test_like_4d (a) VALUES(11);\n",
+   "SELECT a, b, c FROM test_like_4d;\n",
+   "\n-- Test renumbering of Vars when combining LIKE with inheritance\nCREATE TABLE test_like_5 (x point, y point, z point);\n",
+   "CREATE TABLE test_like_5x (p int CHECK (p > 0),\n   q int GENERATED ALWAYS AS (p * 2) STORED);\n",
+   "CREATE TABLE test_like_5c (LIKE test_like_4 INCLUDING ALL)\n  INHERITS (test_like_5, test_like_5x);\n",
+   "\\d test_like_5c\n",
+   "\n-- Test updating of column numbers in statistics expressions (bug #18468)\nCREATE TABLE test_like_6 (a int, c text, b text);\n",
+   "CREATE STATISTICS ext_stat ON (a || b) FROM test_like_6;\n",
+   "ALTER TABLE test_like_6 DROP COLUMN c;\n",
+   "CREATE TABLE test_like_6c (LIKE test_like_6 INCLUDING ALL);\n",
+   "\\d+ test_like_6c\n",
+   "\nDROP TABLE test_like_4, test_like_4a, test_like_4b, test_like_4c, test_like_4d;\n",
+   "DROP TABLE test_like_5, test_like_5x, test_like_5c;\n",
+   "DROP TABLE test_like_6, test_like_6c;\n",
+   "\nCREATE TABLE inhg (x text, LIKE inhx INCLUDING INDEXES, y text); /* copies indexes */\nINSERT INTO inhg VALUES (5, 10);\n",
+   "INSERT INTO inhg VALUES (20, 10); -- should fail\n",
+   "DROP TABLE inhg;\n",
+   "/* Multiple primary keys creation should fail */\nCREATE TABLE inhg (x text, LIKE inhx INCLUDING INDEXES, PRIMARY KEY(x)); /* fails */\nCREATE TABLE inhz (xx text DEFAULT 'text', yy int UNIQUE);\n",
+   "CREATE UNIQUE INDEX inhz_xx_idx on inhz (xx) WHERE xx <> 'test';\n",
+   "/* Ok to create multiple unique indexes */\nCREATE TABLE inhg (x text UNIQUE, LIKE inhz INCLUDING INDEXES);\n",
+   "INSERT INTO inhg (xx, yy, x) VALUES ('test', 5, 10);\n",
+   "INSERT INTO inhg (xx, yy, x) VALUES ('test', 10, 15);\n",
+   "INSERT INTO inhg (xx, yy, x) VALUES ('foo', 10, 15); -- should fail\n",
+   "DROP TABLE inhg;\n",
+   "DROP TABLE inhz;\n",
+   "\n/* Use primary key imported by LIKE for self-referential FK constraint */\nCREATE TABLE inhz (x text REFERENCES inhz, LIKE inhx INCLUDING INDEXES);\n",
+   "\\d inhz\n",
+   "DROP TABLE inhz;\n",
+   "\n-- including storage and comments\nCREATE TABLE ctlt1 (a text CHECK (length(a) > 2) ENFORCED PRIMARY KEY,\n\tb text CHECK (length(b) > 100) NOT ENFORCED);\n",
+   "ALTER TABLE ctlt1 ADD CONSTRAINT cc CHECK (length(b) > 100) NOT VALID;\n",
+   "CREATE INDEX ctlt1_b_key ON ctlt1 (b);\n",
+   "CREATE INDEX ctlt1_fnidx ON ctlt1 ((a || b));\n",
+   "CREATE STATISTICS ctlt1_a_b_stat ON a,b FROM ctlt1;\n",
+   "CREATE STATISTICS ctlt1_expr_stat ON (a || b) FROM ctlt1;\n",
+   "COMMENT ON STATISTICS ctlt1_a_b_stat IS 'ab stats';\n",
+   "COMMENT ON STATISTICS ctlt1_expr_stat IS 'ab expr stats';\n",
+   "COMMENT ON COLUMN ctlt1.a IS 'A';\n",
+   "COMMENT ON COLUMN ctlt1.b IS 'B';\n",
+   "COMMENT ON CONSTRAINT ctlt1_a_check ON ctlt1 IS 't1_a_check';\n",
+   "COMMENT ON INDEX ctlt1_pkey IS 'index pkey';\n",
+   "COMMENT ON INDEX ctlt1_b_key IS 'index b_key';\n",
+   "ALTER TABLE ctlt1 ALTER COLUMN a SET STORAGE MAIN;\n",
+   "\nCREATE TABLE ctlt2 (c text NOT NULL);\n",
+   "ALTER TABLE ctlt2 ALTER COLUMN c SET STORAGE EXTERNAL;\n",
+   "COMMENT ON COLUMN ctlt2.c IS 'C';\n",
+   "COMMENT ON CONSTRAINT ctlt2_c_not_null ON ctlt2 IS 't2_c_not_null';\n",
+   "\nCREATE TABLE ctlt3 (a text CHECK (length(a) < 5), c text CHECK (length(c) < 7));\n",
+   "ALTER TABLE ctlt3 ALTER COLUMN c SET STORAGE EXTERNAL;\n",
+   "ALTER TABLE ctlt3 ALTER COLUMN a SET STORAGE MAIN;\n",
+   "CREATE INDEX ctlt3_fnidx ON ctlt3 ((a || c));\n",
+   "COMMENT ON COLUMN ctlt3.a IS 'A3';\n",
+   "COMMENT ON COLUMN ctlt3.c IS 'C';\n",
+   "COMMENT ON CONSTRAINT ctlt3_a_check ON ctlt3 IS 't3_a_check';\n",
+   "\nCREATE TABLE ctlt4 (a text, c text);\n",
+   "ALTER TABLE ctlt4 ALTER COLUMN c SET STORAGE EXTERNAL;\n",
+   "\nCREATE TABLE ctlt12_storage (LIKE ctlt1 INCLUDING STORAGE, LIKE ctlt2 INCLUDING STORAGE);\n",
+   "\\d+ ctlt12_storage\n",
+   "CREATE TABLE ctlt12_comments (LIKE ctlt1 INCLUDING COMMENTS, LIKE ctlt2 INCLUDING COMMENTS);\n",
+   "\\d+ ctlt12_comments\n",
+   "SELECT conname, description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt12_comments'::regclass;\n",
+   "CREATE TABLE ctlt1_inh (LIKE ctlt1 INCLUDING CONSTRAINTS INCLUDING COMMENTS) INHERITS (ctlt1);\n",
+   "\\d+ ctlt1_inh\n",
+   "SELECT description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt1_inh'::regclass;\n",
+   "CREATE TABLE ctlt13_inh () INHERITS (ctlt1, ctlt3);\n",
+   "\\d+ ctlt13_inh\n",
+   "CREATE TABLE ctlt13_like (LIKE ctlt3 INCLUDING CONSTRAINTS INCLUDING INDEXES INCLUDING COMMENTS INCLUDING STORAGE) INHERITS (ctlt1);\n",
+   "\\d+ ctlt13_like\n",
+   "SELECT description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt13_like'::regclass;\n",
+   "\nCREATE TABLE ctlt_all (LIKE ctlt1 INCLUDING ALL);\n",
+   "\\d+ ctlt_all\n",
+   "SELECT c.relname, objsubid, description FROM pg_description, pg_index i, pg_class c WHERE classoid = 'pg_class'::regclass AND objoid = i.indexrelid AND c.oid = i.indexrelid AND i.indrelid = 'ctlt_all'::regclass ORDER BY c.relname, objsubid;\n",
+   "SELECT s.stxname, objsubid, description FROM pg_description, pg_statistic_ext s WHERE classoid = 'pg_statistic_ext'::regclass AND objoid = s.oid AND s.stxrelid = 'ctlt_all'::regclass ORDER BY s.stxname, objsubid;\n",
+   "\nCREATE TABLE inh_error1 () INHERITS (ctlt1, ctlt4);\n",
+   "CREATE TABLE inh_error2 (LIKE ctlt4 INCLUDING STORAGE) INHERITS (ctlt1);\n",
+   "\n-- Check that LIKE isn't confused by a system catalog of the same name\nCREATE TABLE pg_attrdef (LIKE ctlt1 INCLUDING ALL);\n",
+   "\\d+ public.pg_attrdef\n",
+   "DROP TABLE public.pg_attrdef;\n",
+   "\n-- Check that LIKE isn't confused when new table masks the old, either\nBEGIN;\n",
+   "CREATE SCHEMA ctl_schema;\n",
+   "SET LOCAL search_path = ctl_schema, public;\n",
+   "CREATE TABLE ctlt1 (LIKE ctlt1 INCLUDING ALL);\n",
+   "\\d+ ctlt1\n",
+   "ROLLBACK;\n",
+   "\nDROP TABLE ctlt1, ctlt2, ctlt3, ctlt4, ctlt12_storage, ctlt12_comments, ctlt1_inh, ctlt13_inh, ctlt13_like, ctlt_all, ctla, ctlb CASCADE;\n",
+   "\n-- LIKE must respect NO INHERIT property of constraints\nCREATE TABLE noinh_con_copy (\n\ta int CONSTRAINT noinh_con_copy_a_check CHECK (a > 0) NO INHERIT,\n\tb int not null,\n\tc int not null no inherit\n);\n",
+   "\nCOMMENT ON CONSTRAINT noinh_con_copy_b_not_null ON noinh_con_copy IS 'not null b';\n",
+   "COMMENT ON CONSTRAINT noinh_con_copy_c_not_null ON noinh_con_copy IS 'not null c no inherit';\n",
+   "\nCREATE TABLE noinh_con_copy1 (LIKE noinh_con_copy INCLUDING CONSTRAINTS INCLUDING COMMENTS);\n",
+   "\\d+ noinh_con_copy1\n",
+   "\nSELECT conname, description\nFROM  pg_description, pg_constraint c\nWHERE classoid = 'pg_constraint'::regclass\nAND   objoid = c.oid AND c.conrelid = 'noinh_con_copy1'::regclass\nORDER BY conname COLLATE \"C\";\n",
+   "\n-- ensure this fails due to the NOT NULL NO INHERIT constraint\nCREATE TABLE noinh_con_copy1_parted (LIKE noinh_con_copy INCLUDING ALL)\n  PARTITION BY LIST (a);\n",
+   "\nALTER TABLE noinh_con_copy ALTER COLUMN c DROP NOT NULL;\n",
+   "\n-- ensure this fails due to the NO INHERIT CHECK constraint\nCREATE TABLE noinh_con_copy1_parted (LIKE noinh_con_copy INCLUDING ALL)\n  PARTITION BY LIST (a);\n",
+   "\n-- drop the CHECK constraint and try again\nALTER TABLE noinh_con_copy DROP CONSTRAINT noinh_con_copy_a_check;\n",
+   "\n-- Ensure this creates the table\nCREATE TABLE noinh_con_copy1_parted (LIKE noinh_con_copy INCLUDING ALL)\n  PARTITION BY LIST (a);\n",
+   "\nDROP TABLE noinh_con_copy, noinh_con_copy1, noinh_con_copy1_parted;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "create_table_like"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "/* Test inheritance of structure (LIKE) */\nCREATE TABLE inhx (xx text DEFAULT 'text');\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "/*\n * Test double inheritance\n *\n * Ensure that defaults are NOT included unless\n * INCLUDING DEFAULTS is specified\n */\nCREATE TABLE ctla (aa TEXT);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE ctlb (bb TEXT) INHERITS (ctla);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE TABLE foo (LIKE nonexistent);\nERROR:  relation \"nonexistent\" does not exist\nLINE 1: CREATE TABLE foo (LIKE nonexistent);\n                               ^\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE inhe (ee text, LIKE inhx) inherits (ctlb);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "INSERT INTO inhe VALUES ('ee-col1', 'ee-col2', DEFAULT, 'ee-col4');\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT * FROM inhe; /* Columns aa, bb, xx value NULL, ee */\n   aa    |   bb    | ee |   xx    \n---------+---------+----+---------\n ee-col1 | ee-col2 |    | ee-col4\n(1 row)\n\nSELECT * FROM inhx; /* Empty set since LIKE inherits structure only */\n xx \n----\n(0 rows)\n\nSELECT * FROM ctlb; /* Has ee entry */\n   aa    |   bb    \n---------+---------\n ee-col1 | ee-col2\n(1 row)\n\nSELECT * FROM ctla; /* Has ee entry */\n   aa    \n---------\n ee-col1\n(1 row)\n\nCREATE TABLE inhf (LIKE inhx, LIKE inhx); /* Throw error */\nERROR:  column \"xx\" specified more than once\nCREATE TABLE inhf (LIKE inhx INCLUDING DEFAULTS INCLUDING CONSTRAINTS);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "INSERT INTO inhf DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT * FROM inhf; /* Single entry with value 'text' */\n  xx  \n------\n text\n(1 row)\n\nALTER TABLE inhx add constraint foo CHECK (xx = 'text');\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "ALTER TABLE inhx ADD PRIMARY KEY (xx);\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE TABLE inhg (LIKE inhx); /* Doesn't copy constraint */\nINSERT INTO inhg VALUES ('foo');\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "DROP TABLE inhg;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "CREATE TABLE inhg (x text, LIKE inhx INCLUDING CONSTRAINTS, y text); /* Copies constraints */\nINSERT INTO inhg VALUES ('x', 'text', 'y'); /* Succeeds */\nINSERT INTO inhg VALUES ('x', 'text', 'y'); /* Succeeds -- Unique constraints not copied */\nINSERT INTO inhg VALUES ('x', 'foo',  'y');  /* fails due to constraint */\nERROR:  new row for relation \"inhg\" violates check constraint \"foo\"\nDETAIL:  Failing row contains (x, foo, y).\nSELECT * FROM inhg; /* Two records with three columns in order x=x, xx=text, y=y */\n x |  xx  | y \n---+------+---\n x | text | y\n x | text | y\n(2 rows)\n\nDROP TABLE inhg;\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "CREATE TABLE test_like_id_1 (a bigint GENERATED ALWAYS AS IDENTITY, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "\\d test_like_id_1\n                     Table \"public.test_like_id_1\"\n Column |  Type  | Collation | Nullable |           Default            \n--------+--------+-----------+----------+------------------------------\n a      | bigint |           | not null | generated always as identity\n b      | text   |           |          | \n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "INSERT INTO test_like_id_1 (b) VALUES ('b1');\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT * FROM test_like_id_1;\n a | b  \n---+----\n 1 | b1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "CREATE TABLE test_like_id_2 (LIKE test_like_id_1);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "\\d test_like_id_2\n          Table \"public.test_like_id_2\"\n Column |  Type  | Collation | Nullable | Default \n--------+--------+-----------+----------+---------\n a      | bigint |           | not null | \n b      | text   |           |          | \n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "INSERT INTO test_like_id_2 (b) VALUES ('b2');\nERROR:  null value in column \"a\" of relation \"test_like_id_2\" violates not-null constraint\nDETAIL:  Failing row contains (null, b2).\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT * FROM test_like_id_2;  -- identity was not copied\n a | b \n---+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "CREATE TABLE test_like_id_3 (LIKE test_like_id_1 INCLUDING IDENTITY);\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "\\d test_like_id_3\n                     Table \"public.test_like_id_3\"\n Column |  Type  | Collation | Nullable |           Default            \n--------+--------+-----------+----------+------------------------------\n a      | bigint |           | not null | generated always as identity\n b      | text   |           |          | \n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "INSERT INTO test_like_id_3 (b) VALUES ('b3');\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT * FROM test_like_id_3;  -- identity was copied and applied\n a | b  \n---+----\n 1 | b3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "DROP TABLE test_like_id_1, test_like_id_2, test_like_id_3;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "CREATE TABLE test_like_gen_1 (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (a * 3) VIRTUAL);\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "\\d test_like_gen_1\n                        Table \"public.test_like_gen_1\"\n Column |  Type   | Collation | Nullable |              Default               \n--------+---------+-----------+----------+------------------------------------\n a      | integer |           |          | \n b      | integer |           |          | generated always as (a * 2) stored\n c      | integer |           |          | generated always as (a * 3)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "INSERT INTO test_like_gen_1 (a) VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT * FROM test_like_gen_1;\n a | b | c \n---+---+---\n 1 | 2 | 3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "CREATE TABLE test_like_gen_2 (LIKE test_like_gen_1);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "\\d test_like_gen_2\n          Table \"public.test_like_gen_2\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n a      | integer |           |          | \n b      | integer |           |          | \n c      | integer |           |          | \n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "INSERT INTO test_like_gen_2 (a) VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT * FROM test_like_gen_2;\n a | b | c \n---+---+---\n 1 |   |  \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "CREATE TABLE test_like_gen_3 (LIKE test_like_gen_1 INCLUDING GENERATED);\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "\\d test_like_gen_3\n                        Table \"public.test_like_gen_3\"\n Column |  Type   | Collation | Nullable |              Default               \n--------+---------+-----------+----------+------------------------------------\n a      | integer |           |          | \n b      | integer |           |          | generated always as (a * 2) stored\n c      | integer |           |          | generated always as (a * 3)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "INSERT INTO test_like_gen_3 (a) VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT * FROM test_like_gen_3;\n a | b | c \n---+---+---\n 1 | 2 | 3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "DROP TABLE test_like_gen_1, test_like_gen_2, test_like_gen_3;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- also test generated column with a \"forward\" reference (bug #16342)\nCREATE TABLE test_like_4 (b int DEFAULT 42,\n  c int GENERATED ALWAYS AS (a * 2) STORED,\n  a int CHECK (a > 0));\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "\\d test_like_4\n                          Table \"public.test_like_4\"\n Column |  Type   | Collation | Nullable |              Default               \n--------+---------+-----------+----------+------------------------------------\n b      | integer |           |          | 42\n c      | integer |           |          | generated always as (a * 2) stored\n a      | integer |           |          | \nCheck constraints:\n    \"test_like_4_a_check\" CHECK (a > 0)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "CREATE TABLE test_like_4a (LIKE test_like_4);\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "CREATE TABLE test_like_4b (LIKE test_like_4 INCLUDING DEFAULTS);\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "CREATE TABLE test_like_4c (LIKE test_like_4 INCLUDING GENERATED);\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "CREATE TABLE test_like_4d (LIKE test_like_4 INCLUDING DEFAULTS INCLUDING GENERATED);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "\\d test_like_4a\n            Table \"public.test_like_4a\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n b      | integer |           |          | \n c      | integer |           |          | \n a      | integer |           |          | \n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "INSERT INTO test_like_4a (a) VALUES(11);\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT a, b, c FROM test_like_4a;\n a  | b | c \n----+---+---\n 11 |   |  \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "\\d test_like_4b\n            Table \"public.test_like_4b\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n b      | integer |           |          | 42\n c      | integer |           |          | \n a      | integer |           |          | \n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "INSERT INTO test_like_4b (a) VALUES(11);\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT a, b, c FROM test_like_4b;\n a  | b  | c \n----+----+---\n 11 | 42 |  \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "\\d test_like_4c\n                         Table \"public.test_like_4c\"\n Column |  Type   | Collation | Nullable |              Default               \n--------+---------+-----------+----------+------------------------------------\n b      | integer |           |          | \n c      | integer |           |          | generated always as (a * 2) stored\n a      | integer |           |          | \n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "INSERT INTO test_like_4c (a) VALUES(11);\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT a, b, c FROM test_like_4c;\n a  | b | c  \n----+---+----\n 11 |   | 22\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "\\d test_like_4d\n                         Table \"public.test_like_4d\"\n Column |  Type   | Collation | Nullable |              Default               \n--------+---------+-----------+----------+------------------------------------\n b      | integer |           |          | 42\n c      | integer |           |          | generated always as (a * 2) stored\n a      | integer |           |          | \n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "INSERT INTO test_like_4d (a) VALUES(11);\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "SELECT a, b, c FROM test_like_4d;\n a  | b  | c  \n----+----+----\n 11 | 42 | 22\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "-- Test renumbering of Vars when combining LIKE with inheritance\nCREATE TABLE test_like_5 (x point, y point, z point);\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "CREATE TABLE test_like_5x (p int CHECK (p > 0),\n   q int GENERATED ALWAYS AS (p * 2) STORED);\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "CREATE TABLE test_like_5c (LIKE test_like_4 INCLUDING ALL)\n  INHERITS (test_like_5, test_like_5x);\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "\\d test_like_5c\n                         Table \"public.test_like_5c\"\n Column |  Type   | Collation | Nullable |              Default               \n--------+---------+-----------+----------+------------------------------------\n x      | point   |           |          | \n y      | point   |           |          | \n z      | point   |           |          | \n p      | integer |           |          | \n q      | integer |           |          | generated always as (p * 2) stored\n b      | integer |           |          | 42\n c      | integer |           |          | generated always as (a * 2) stored\n a      | integer |           |          | \nCheck constraints:\n    \"test_like_4_a_check\" CHECK (a > 0)\n    \"test_like_5x_p_check\" CHECK (p > 0)\nInherits:\n    test_like_5\n    test_like_5x\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- Test updating of column numbers in statistics expressions (bug #18468)\nCREATE TABLE test_like_6 (a int, c text, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "CREATE STATISTICS ext_stat ON (a || b) FROM test_like_6;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "ALTER TABLE test_like_6 DROP COLUMN c;\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "CREATE TABLE test_like_6c (LIKE test_like_6 INCLUDING ALL);\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "\\d+ test_like_6c\n                                Table \"public.test_like_6c\"\n Column |  Type   | Collation | Nullable | Default | Storage  | Stats target | Description \n--------+---------+-----------+----------+---------+----------+--------------+-------------\n a      | integer |           |          |         | plain    |              | \n b      | text    |           |          |         | extended |              | \nStatistics objects:\n    \"public.test_like_6c_expr_stat\" ON (a || b) FROM test_like_6c\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "DROP TABLE test_like_4, test_like_4a, test_like_4b, test_like_4c, test_like_4d;\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "DROP TABLE test_like_5, test_like_5x, test_like_5c;\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "DROP TABLE test_like_6, test_like_6c;\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "CREATE TABLE inhg (x text, LIKE inhx INCLUDING INDEXES, y text); /* copies indexes */\nINSERT INTO inhg VALUES (5, 10);\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "INSERT INTO inhg VALUES (20, 10); -- should fail\nERROR:  duplicate key value violates unique constraint \"inhg_pkey\"\nDETAIL:  Key (xx)=(10) already exists.\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "DROP TABLE inhg;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "/* Multiple primary keys creation should fail */\nCREATE TABLE inhg (x text, LIKE inhx INCLUDING INDEXES, PRIMARY KEY(x)); /* fails */\nERROR:  multiple primary keys for table \"inhg\" are not allowed\nCREATE TABLE inhz (xx text DEFAULT 'text', yy int UNIQUE);\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "CREATE UNIQUE INDEX inhz_xx_idx on inhz (xx) WHERE xx <> 'test';\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "/* Ok to create multiple unique indexes */\nCREATE TABLE inhg (x text UNIQUE, LIKE inhz INCLUDING INDEXES);\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "INSERT INTO inhg (xx, yy, x) VALUES ('test', 5, 10);\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "INSERT INTO inhg (xx, yy, x) VALUES ('test', 10, 15);\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "INSERT INTO inhg (xx, yy, x) VALUES ('foo', 10, 15); -- should fail\nERROR:  duplicate key value violates unique constraint \"inhg_x_key\"\nDETAIL:  Key (x)=(15) already exists.\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "DROP TABLE inhg;\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "DROP TABLE inhz;\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "/* Use primary key imported by LIKE for self-referential FK constraint */\nCREATE TABLE inhz (x text REFERENCES inhz, LIKE inhx INCLUDING INDEXES);\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "\\d inhz\n              Table \"public.inhz\"\n Column | Type | Collation | Nullable | Default \n--------+------+-----------+----------+---------\n x      | text |           |          | \n xx     | text |           | not null | \nIndexes:\n    \"inhz_pkey\" PRIMARY KEY, btree (xx)\nForeign-key constraints:\n    \"inhz_x_fkey\" FOREIGN KEY (x) REFERENCES inhz(xx)\nReferenced by:\n    TABLE \"inhz\" CONSTRAINT \"inhz_x_fkey\" FOREIGN KEY (x) REFERENCES inhz(xx)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "DROP TABLE inhz;\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "-- including storage and comments\nCREATE TABLE ctlt1 (a text CHECK (length(a) > 2) ENFORCED PRIMARY KEY,\n\tb text CHECK (length(b) > 100) NOT ENFORCED);\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "ALTER TABLE ctlt1 ADD CONSTRAINT cc CHECK (length(b) > 100) NOT VALID;\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "CREATE INDEX ctlt1_b_key ON ctlt1 (b);\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "CREATE INDEX ctlt1_fnidx ON ctlt1 ((a || b));\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "CREATE STATISTICS ctlt1_a_b_stat ON a,b FROM ctlt1;\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "CREATE STATISTICS ctlt1_expr_stat ON (a || b) FROM ctlt1;\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "COMMENT ON STATISTICS ctlt1_a_b_stat IS 'ab stats';\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "COMMENT ON STATISTICS ctlt1_expr_stat IS 'ab expr stats';\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "COMMENT ON COLUMN ctlt1.a IS 'A';\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "COMMENT ON COLUMN ctlt1.b IS 'B';\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "COMMENT ON CONSTRAINT ctlt1_a_check ON ctlt1 IS 't1_a_check';\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "COMMENT ON INDEX ctlt1_pkey IS 'index pkey';\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "COMMENT ON INDEX ctlt1_b_key IS 'index b_key';\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "ALTER TABLE ctlt1 ALTER COLUMN a SET STORAGE MAIN;\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "CREATE TABLE ctlt2 (c text NOT NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "ALTER TABLE ctlt2 ALTER COLUMN c SET STORAGE EXTERNAL;\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "COMMENT ON COLUMN ctlt2.c IS 'C';\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "COMMENT ON CONSTRAINT ctlt2_c_not_null ON ctlt2 IS 't2_c_not_null';\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "CREATE TABLE ctlt3 (a text CHECK (length(a) < 5), c text CHECK (length(c) < 7));\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "ALTER TABLE ctlt3 ALTER COLUMN c SET STORAGE EXTERNAL;\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "ALTER TABLE ctlt3 ALTER COLUMN a SET STORAGE MAIN;\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "CREATE INDEX ctlt3_fnidx ON ctlt3 ((a || c));\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "COMMENT ON COLUMN ctlt3.a IS 'A3';\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "COMMENT ON COLUMN ctlt3.c IS 'C';\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "COMMENT ON CONSTRAINT ctlt3_a_check ON ctlt3 IS 't3_a_check';\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "CREATE TABLE ctlt4 (a text, c text);\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "ALTER TABLE ctlt4 ALTER COLUMN c SET STORAGE EXTERNAL;\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "CREATE TABLE ctlt12_storage (LIKE ctlt1 INCLUDING STORAGE, LIKE ctlt2 INCLUDING STORAGE);\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "\\d+ ctlt12_storage\n                             Table \"public.ctlt12_storage\"\n Column | Type | Collation | Nullable | Default | Storage  | Stats target | Description \n--------+------+-----------+----------+---------+----------+--------------+-------------\n a      | text |           | not null |         | main     |              | \n b      | text |           |          |         | extended |              | \n c      | text |           | not null |         | external |              | \nNot-null constraints:\n    \"ctlt1_a_not_null\" NOT NULL \"a\"\n    \"ctlt2_c_not_null\" NOT NULL \"c\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "CREATE TABLE ctlt12_comments (LIKE ctlt1 INCLUDING COMMENTS, LIKE ctlt2 INCLUDING COMMENTS);\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "\\d+ ctlt12_comments\n                             Table \"public.ctlt12_comments\"\n Column | Type | Collation | Nullable | Default | Storage  | Stats target | Description \n--------+------+-----------+----------+---------+----------+--------------+-------------\n a      | text |           | not null |         | extended |              | A\n b      | text |           |          |         | extended |              | B\n c      | text |           | not null |         | extended |              | C\nNot-null constraints:\n    \"ctlt1_a_not_null\" NOT NULL \"a\"\n    \"ctlt2_c_not_null\" NOT NULL \"c\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "SELECT conname, description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt12_comments'::regclass;\n     conname      |  description  \n------------------+---------------\n ctlt2_c_not_null | t2_c_not_null\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "CREATE TABLE ctlt1_inh (LIKE ctlt1 INCLUDING CONSTRAINTS INCLUDING COMMENTS) INHERITS (ctlt1);\nNOTICE:  merging column \"a\" with inherited definition\nNOTICE:  merging column \"b\" with inherited definition\nNOTICE:  merging constraint \"cc\" with inherited definition\nNOTICE:  merging constraint \"ctlt1_a_check\" with inherited definition\nNOTICE:  merging constraint \"ctlt1_b_check\" with inherited definition\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "\\d+ ctlt1_inh\n                                Table \"public.ctlt1_inh\"\n Column | Type | Collation | Nullable | Default | Storage  | Stats target | Description \n--------+------+-----------+----------+---------+----------+--------------+-------------\n a      | text |           | not null |         | main     |              | A\n b      | text |           |          |         | extended |              | B\nCheck constraints:\n    \"cc\" CHECK (length(b) > 100)\n    \"ctlt1_a_check\" CHECK (length(a) > 2)\n    \"ctlt1_b_check\" CHECK (length(b) > 100) NOT ENFORCED\nNot-null constraints:\n    \"ctlt1_a_not_null\" NOT NULL \"a\" (local, inherited)\nInherits:\n    ctlt1\n\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "SELECT description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt1_inh'::regclass;\n description \n-------------\n t1_a_check\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "CREATE TABLE ctlt13_inh () INHERITS (ctlt1, ctlt3);\nNOTICE:  merging multiple inherited definitions of column \"a\"\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "\\d+ ctlt13_inh\n                               Table \"public.ctlt13_inh\"\n Column | Type | Collation | Nullable | Default | Storage  | Stats target | Description \n--------+------+-----------+----------+---------+----------+--------------+-------------\n a      | text |           | not null |         | main     |              | \n b      | text |           |          |         | extended |              | \n c      | text |           |          |         | external |              | \nCheck constraints:\n    \"cc\" CHECK (length(b) > 100)\n    \"ctlt1_a_check\" CHECK (length(a) > 2)\n    \"ctlt1_b_check\" CHECK (length(b) > 100) NOT ENFORCED\n    \"ctlt3_a_check\" CHECK (length(a) < 5)\n    \"ctlt3_c_check\" CHECK (length(c) < 7)\nNot-null constraints:\n    \"ctlt1_a_not_null\" NOT NULL \"a\" (inherited)\nInherits:\n    ctlt1\n    ctlt3\n\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "CREATE TABLE ctlt13_like (LIKE ctlt3 INCLUDING CONSTRAINTS INCLUDING INDEXES INCLUDING COMMENTS INCLUDING STORAGE) INHERITS (ctlt1);\nNOTICE:  merging column \"a\" with inherited definition\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "\\d+ ctlt13_like\n                               Table \"public.ctlt13_like\"\n Column | Type | Collation | Nullable | Default | Storage  | Stats target | Description \n--------+------+-----------+----------+---------+----------+--------------+-------------\n a      | text |           | not null |         | main     |              | A3\n b      | text |           |          |         | extended |              | \n c      | text |           |          |         | external |              | C\nIndexes:\n    \"ctlt13_like_a_c_idx\" btree ((a || c))\nCheck constraints:\n    \"cc\" CHECK (length(b) > 100)\n    \"ctlt1_a_check\" CHECK (length(a) > 2)\n    \"ctlt1_b_check\" CHECK (length(b) > 100) NOT ENFORCED\n    \"ctlt3_a_check\" CHECK (length(a) < 5)\n    \"ctlt3_c_check\" CHECK (length(c) < 7)\nNot-null constraints:\n    \"ctlt1_a_not_null\" NOT NULL \"a\" (inherited)\nInherits:\n    ctlt1\n\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "SELECT description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt13_like'::regclass;\n description \n-------------\n t3_a_check\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "CREATE TABLE ctlt_all (LIKE ctlt1 INCLUDING ALL);\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "\\d+ ctlt_all\n                                Table \"public.ctlt_all\"\n Column | Type | Collation | Nullable | Default | Storage  | Stats target | Description \n--------+------+-----------+----------+---------+----------+--------------+-------------\n a      | text |           | not null |         | main     |              | A\n b      | text |           |          |         | extended |              | B\nIndexes:\n    \"ctlt_all_pkey\" PRIMARY KEY, btree (a)\n    \"ctlt_all_a_b_idx\" btree ((a || b))\n    \"ctlt_all_b_idx\" btree (b)\nCheck constraints:\n    \"cc\" CHECK (length(b) > 100)\n    \"ctlt1_a_check\" CHECK (length(a) > 2)\n    \"ctlt1_b_check\" CHECK (length(b) > 100) NOT ENFORCED\nStatistics objects:\n    \"public.ctlt_all_a_b_stat\" ON a, b FROM ctlt_all\n    \"public.ctlt_all_expr_stat\" ON (a || b) FROM ctlt_all\nNot-null constraints:\n    \"ctlt1_a_not_null\" NOT NULL \"a\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "SELECT c.relname, objsubid, description FROM pg_description, pg_index i, pg_class c WHERE classoid = 'pg_class'::regclass AND objoid = i.indexrelid AND c.oid = i.indexrelid AND i.indrelid = 'ctlt_all'::regclass ORDER BY c.relname, objsubid;\n    relname     | objsubid | description \n----------------+----------+-------------\n ctlt_all_b_idx |        0 | index b_key\n ctlt_all_pkey  |        0 | index pkey\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "SELECT s.stxname, objsubid, description FROM pg_description, pg_statistic_ext s WHERE classoid = 'pg_statistic_ext'::regclass AND objoid = s.oid AND s.stxrelid = 'ctlt_all'::regclass ORDER BY s.stxname, objsubid;\n      stxname       | objsubid |  description  \n--------------------+----------+---------------\n ctlt_all_a_b_stat  |        0 | ab stats\n ctlt_all_expr_stat |        0 | ab expr stats\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "CREATE TABLE inh_error1 () INHERITS (ctlt1, ctlt4);\nNOTICE:  merging multiple inherited definitions of column \"a\"\nERROR:  inherited column \"a\" has a storage parameter conflict\nDETAIL:  MAIN versus EXTENDED\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "CREATE TABLE inh_error2 (LIKE ctlt4 INCLUDING STORAGE) INHERITS (ctlt1);\nNOTICE:  merging column \"a\" with inherited definition\nERROR:  column \"a\" has a storage parameter conflict\nDETAIL:  MAIN versus EXTENDED\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "-- Check that LIKE isn't confused by a system catalog of the same name\nCREATE TABLE pg_attrdef (LIKE ctlt1 INCLUDING ALL);\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "\\d+ public.pg_attrdef\n                               Table \"public.pg_attrdef\"\n Column | Type | Collation | Nullable | Default | Storage  | Stats target | Description \n--------+------+-----------+----------+---------+----------+--------------+-------------\n a      | text |           | not null |         | main     |              | A\n b      | text |           |          |         | extended |              | B\nIndexes:\n    \"pg_attrdef_pkey\" PRIMARY KEY, btree (a)\n    \"pg_attrdef_a_b_idx\" btree ((a || b))\n    \"pg_attrdef_b_idx\" btree (b)\nCheck constraints:\n    \"cc\" CHECK (length(b) > 100)\n    \"ctlt1_a_check\" CHECK (length(a) > 2)\n    \"ctlt1_b_check\" CHECK (length(b) > 100) NOT ENFORCED\nStatistics objects:\n    \"public.pg_attrdef_a_b_stat\" ON a, b FROM public.pg_attrdef\n    \"public.pg_attrdef_expr_stat\" ON (a || b) FROM public.pg_attrdef\nNot-null constraints:\n    \"ctlt1_a_not_null\" NOT NULL \"a\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "DROP TABLE public.pg_attrdef;\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "-- Check that LIKE isn't confused when new table masks the old, either\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "CREATE SCHEMA ctl_schema;\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "SET LOCAL search_path = ctl_schema, public;\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "CREATE TABLE ctlt1 (LIKE ctlt1 INCLUDING ALL);\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "\\d+ ctlt1\n                                Table \"ctl_schema.ctlt1\"\n Column | Type | Collation | Nullable | Default | Storage  | Stats target | Description \n--------+------+-----------+----------+---------+----------+--------------+-------------\n a      | text |           | not null |         | main     |              | A\n b      | text |           |          |         | extended |              | B\nIndexes:\n    \"ctlt1_pkey\" PRIMARY KEY, btree (a)\n    \"ctlt1_a_b_idx\" btree ((a || b))\n    \"ctlt1_b_idx\" btree (b)\nCheck constraints:\n    \"cc\" CHECK (length(b) > 100)\n    \"ctlt1_a_check\" CHECK (length(a) > 2)\n    \"ctlt1_b_check\" CHECK (length(b) > 100) NOT ENFORCED\nStatistics objects:\n    \"ctl_schema.ctlt1_a_b_stat\" ON a, b FROM ctlt1\n    \"ctl_schema.ctlt1_expr_stat\" ON (a || b) FROM ctlt1\nNot-null constraints:\n    \"ctlt1_a_not_null\" NOT NULL \"a\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "DROP TABLE ctlt1, ctlt2, ctlt3, ctlt4, ctlt12_storage, ctlt12_comments, ctlt1_inh, ctlt13_inh, ctlt13_like, ctlt_all, ctla, ctlb CASCADE;\nNOTICE:  drop cascades to table inhe\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "-- LIKE must respect NO INHERIT property of constraints\nCREATE TABLE noinh_con_copy (\n\ta int CONSTRAINT noinh_con_copy_a_check CHECK (a > 0) NO INHERIT,\n\tb int not null,\n\tc int not null no inherit\n);\n",
+    "judged": true
+   },
+   {
+    "step": 140,
+    "expected": "COMMENT ON CONSTRAINT noinh_con_copy_b_not_null ON noinh_con_copy IS 'not null b';\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "COMMENT ON CONSTRAINT noinh_con_copy_c_not_null ON noinh_con_copy IS 'not null c no inherit';\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "CREATE TABLE noinh_con_copy1 (LIKE noinh_con_copy INCLUDING CONSTRAINTS INCLUDING COMMENTS);\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "\\d+ noinh_con_copy1\n                              Table \"public.noinh_con_copy1\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n a      | integer |           |          |         | plain   |              | \n b      | integer |           | not null |         | plain   |              | \n c      | integer |           | not null |         | plain   |              | \nCheck constraints:\n    \"noinh_con_copy_a_check\" CHECK (a > 0) NO INHERIT\nNot-null constraints:\n    \"noinh_con_copy_b_not_null\" NOT NULL \"b\"\n    \"noinh_con_copy_c_not_null\" NOT NULL \"c\" NO INHERIT\n\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "SELECT conname, description\nFROM  pg_description, pg_constraint c\nWHERE classoid = 'pg_constraint'::regclass\nAND   objoid = c.oid AND c.conrelid = 'noinh_con_copy1'::regclass\nORDER BY conname COLLATE \"C\";\n          conname          |      description      \n---------------------------+-----------------------\n noinh_con_copy_b_not_null | not null b\n noinh_con_copy_c_not_null | not null c no inherit\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "-- ensure this fails due to the NOT NULL NO INHERIT constraint\nCREATE TABLE noinh_con_copy1_parted (LIKE noinh_con_copy INCLUDING ALL)\n  PARTITION BY LIST (a);\nERROR:  not-null constraints on partitioned tables cannot be NO INHERIT\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "ALTER TABLE noinh_con_copy ALTER COLUMN c DROP NOT NULL;\n",
+    "judged": true
+   },
+   {
+    "step": 147,
+    "expected": "-- ensure this fails due to the NO INHERIT CHECK constraint\nCREATE TABLE noinh_con_copy1_parted (LIKE noinh_con_copy INCLUDING ALL)\n  PARTITION BY LIST (a);\nERROR:  cannot add NO INHERIT constraint to partitioned table \"noinh_con_copy1_parted\"\n",
+    "judged": true
+   },
+   {
+    "step": 148,
+    "expected": "-- drop the CHECK constraint and try again\nALTER TABLE noinh_con_copy DROP CONSTRAINT noinh_con_copy_a_check;\n",
+    "judged": true
+   },
+   {
+    "step": 149,
+    "expected": "-- Ensure this creates the table\nCREATE TABLE noinh_con_copy1_parted (LIKE noinh_con_copy INCLUDING ALL)\n  PARTITION BY LIST (a);\n",
+    "judged": true
+   },
+   {
+    "step": 150,
+    "expected": "DROP TABLE noinh_con_copy, noinh_con_copy1, noinh_con_copy1_parted;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "700b422af7e26cf310caf3fb76d78f4c8ca39c1f",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "/* Test inheritance of structure (LIKE) */\nCREATE TABLE inhx (xx text DEFAULT 'text');\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n/*\n * Test double inheritance\n *\n * Ensure that defaults are NOT included unless\n * INCLUDING DEFAULTS is specified\n */\nCREATE TABLE ctla (aa TEXT);\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE TABLE ctlb (bb TEXT) INHERITS (ctla);\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE TABLE foo (LIKE nonexistent);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nCREATE TABLE inhe (ee text, LIKE inhx) inherits (ctlb);\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "INSERT INTO inhe VALUES ('ee-col1', 'ee-col2', DEFAULT, 'ee-col4');\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "SELECT * FROM inhe; /* Columns aa, bb, xx value NULL, ee */\nSELECT * FROM inhx; /* Empty set since LIKE inherits structure only */\nSELECT * FROM ctlb; /* Has ee entry */\nSELECT * FROM ctla; /* Has ee entry */\n\nCREATE TABLE inhf (LIKE inhx, LIKE inhx); /* Throw error */\n\nCREATE TABLE inhf (LIKE inhx INCLUDING DEFAULTS INCLUDING CONSTRAINTS);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO inhf DEFAULT VALUES;\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "SELECT * FROM inhf; /* Single entry with value 'text' */\n\nALTER TABLE inhx add constraint foo CHECK (xx = 'text');\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "ALTER TABLE inhx ADD PRIMARY KEY (xx);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "CREATE TABLE inhg (LIKE inhx); /* Doesn't copy constraint */\nINSERT INTO inhg VALUES ('foo');\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "DROP TABLE inhg;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE TABLE inhg (x text, LIKE inhx INCLUDING CONSTRAINTS, y text); /* Copies constraints */\nINSERT INTO inhg VALUES ('x', 'text', 'y'); /* Succeeds */\nINSERT INTO inhg VALUES ('x', 'text', 'y'); /* Succeeds -- Unique constraints not copied */\nINSERT INTO inhg VALUES ('x', 'foo',  'y');  /* fails due to constraint */\nSELECT * FROM inhg; /* Two records with three columns in order x=x, xx=text, y=y */\nDROP TABLE inhg;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nCREATE TABLE test_like_id_1 (a bigint GENERATED ALWAYS AS IDENTITY, b text);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\\d test_like_id_1\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "INSERT INTO test_like_id_1 (b) VALUES ('b1');\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT * FROM test_like_id_1;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "CREATE TABLE test_like_id_2 (LIKE test_like_id_1);\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\\d test_like_id_2\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "INSERT INTO test_like_id_2 (b) VALUES ('b2');\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT * FROM test_like_id_2;  -- identity was not copied\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "CREATE TABLE test_like_id_3 (LIKE test_like_id_1 INCLUDING IDENTITY);\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\\d test_like_id_3\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "INSERT INTO test_like_id_3 (b) VALUES ('b3');\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT * FROM test_like_id_3;  -- identity was copied and applied\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "DROP TABLE test_like_id_1, test_like_id_2, test_like_id_3;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nCREATE TABLE test_like_gen_1 (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (a * 3) VIRTUAL);\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\\d test_like_gen_1\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "INSERT INTO test_like_gen_1 (a) VALUES (1);\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT * FROM test_like_gen_1;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "CREATE TABLE test_like_gen_2 (LIKE test_like_gen_1);\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\\d test_like_gen_2\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "INSERT INTO test_like_gen_2 (a) VALUES (1);\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT * FROM test_like_gen_2;\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "CREATE TABLE test_like_gen_3 (LIKE test_like_gen_1 INCLUDING GENERATED);\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\\d test_like_gen_3\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "INSERT INTO test_like_gen_3 (a) VALUES (1);\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SELECT * FROM test_like_gen_3;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "DROP TABLE test_like_gen_1, test_like_gen_2, test_like_gen_3;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- also test generated column with a \"forward\" reference (bug #16342)\nCREATE TABLE test_like_4 (b int DEFAULT 42,\n  c int GENERATED ALWAYS AS (a * 2) STORED,\n  a int CHECK (a > 0));\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\\d test_like_4\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "CREATE TABLE test_like_4a (LIKE test_like_4);\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "CREATE TABLE test_like_4b (LIKE test_like_4 INCLUDING DEFAULTS);\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "CREATE TABLE test_like_4c (LIKE test_like_4 INCLUDING GENERATED);\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "CREATE TABLE test_like_4d (LIKE test_like_4 INCLUDING DEFAULTS INCLUDING GENERATED);\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\\d test_like_4a\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "INSERT INTO test_like_4a (a) VALUES(11);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT a, b, c FROM test_like_4a;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\\d test_like_4b\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "INSERT INTO test_like_4b (a) VALUES(11);\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT a, b, c FROM test_like_4b;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\\d test_like_4c\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "INSERT INTO test_like_4c (a) VALUES(11);\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT a, b, c FROM test_like_4c;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\\d test_like_4d\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "INSERT INTO test_like_4d (a) VALUES(11);\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT a, b, c FROM test_like_4d;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\n-- Test renumbering of Vars when combining LIKE with inheritance\nCREATE TABLE test_like_5 (x point, y point, z point);\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "CREATE TABLE test_like_5x (p int CHECK (p > 0),\n   q int GENERATED ALWAYS AS (p * 2) STORED);\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "CREATE TABLE test_like_5c (LIKE test_like_4 INCLUDING ALL)\n  INHERITS (test_like_5, test_like_5x);\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\\d test_like_5c\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- Test updating of column numbers in statistics expressions (bug #18468)\nCREATE TABLE test_like_6 (a int, c text, b text);\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "CREATE STATISTICS ext_stat ON (a || b) FROM test_like_6;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "ALTER TABLE test_like_6 DROP COLUMN c;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "CREATE TABLE test_like_6c (LIKE test_like_6 INCLUDING ALL);\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\\d+ test_like_6c\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nDROP TABLE test_like_4, test_like_4a, test_like_4b, test_like_4c, test_like_4d;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "DROP TABLE test_like_5, test_like_5x, test_like_5c;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "DROP TABLE test_like_6, test_like_6c;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nCREATE TABLE inhg (x text, LIKE inhx INCLUDING INDEXES, y text); /* copies indexes */\nINSERT INTO inhg VALUES (5, 10);\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "INSERT INTO inhg VALUES (20, 10); -- should fail\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "DROP TABLE inhg;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "/* Multiple primary keys creation should fail */\nCREATE TABLE inhg (x text, LIKE inhx INCLUDING INDEXES, PRIMARY KEY(x)); /* fails */\nCREATE TABLE inhz (xx text DEFAULT 'text', yy int UNIQUE);\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "CREATE UNIQUE INDEX inhz_xx_idx on inhz (xx) WHERE xx <> 'test';\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "/* Ok to create multiple unique indexes */\nCREATE TABLE inhg (x text UNIQUE, LIKE inhz INCLUDING INDEXES);\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "INSERT INTO inhg (xx, yy, x) VALUES ('test', 5, 10);\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "INSERT INTO inhg (xx, yy, x) VALUES ('test', 10, 15);\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "INSERT INTO inhg (xx, yy, x) VALUES ('foo', 10, 15); -- should fail\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "DROP TABLE inhg;\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "DROP TABLE inhz;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n/* Use primary key imported by LIKE for self-referential FK constraint */\nCREATE TABLE inhz (x text REFERENCES inhz, LIKE inhx INCLUDING INDEXES);\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\\d inhz\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "DROP TABLE inhz;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\n-- including storage and comments\nCREATE TABLE ctlt1 (a text CHECK (length(a) > 2) ENFORCED PRIMARY KEY,\n\tb text CHECK (length(b) > 100) NOT ENFORCED);\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "ALTER TABLE ctlt1 ADD CONSTRAINT cc CHECK (length(b) > 100) NOT VALID;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "CREATE INDEX ctlt1_b_key ON ctlt1 (b);\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "CREATE INDEX ctlt1_fnidx ON ctlt1 ((a || b));\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "CREATE STATISTICS ctlt1_a_b_stat ON a,b FROM ctlt1;\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "CREATE STATISTICS ctlt1_expr_stat ON (a || b) FROM ctlt1;\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "COMMENT ON STATISTICS ctlt1_a_b_stat IS 'ab stats';\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "COMMENT ON STATISTICS ctlt1_expr_stat IS 'ab expr stats';\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "COMMENT ON COLUMN ctlt1.a IS 'A';\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "COMMENT ON COLUMN ctlt1.b IS 'B';\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "COMMENT ON CONSTRAINT ctlt1_a_check ON ctlt1 IS 't1_a_check';\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "COMMENT ON INDEX ctlt1_pkey IS 'index pkey';\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "COMMENT ON INDEX ctlt1_b_key IS 'index b_key';\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "ALTER TABLE ctlt1 ALTER COLUMN a SET STORAGE MAIN;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "\nCREATE TABLE ctlt2 (c text NOT NULL);\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "ALTER TABLE ctlt2 ALTER COLUMN c SET STORAGE EXTERNAL;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "COMMENT ON COLUMN ctlt2.c IS 'C';\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "COMMENT ON CONSTRAINT ctlt2_c_not_null ON ctlt2 IS 't2_c_not_null';\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\nCREATE TABLE ctlt3 (a text CHECK (length(a) < 5), c text CHECK (length(c) < 7));\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "ALTER TABLE ctlt3 ALTER COLUMN c SET STORAGE EXTERNAL;\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "ALTER TABLE ctlt3 ALTER COLUMN a SET STORAGE MAIN;\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "CREATE INDEX ctlt3_fnidx ON ctlt3 ((a || c));\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "COMMENT ON COLUMN ctlt3.a IS 'A3';\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "COMMENT ON COLUMN ctlt3.c IS 'C';\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "COMMENT ON CONSTRAINT ctlt3_a_check ON ctlt3 IS 't3_a_check';\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "\nCREATE TABLE ctlt4 (a text, c text);\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "ALTER TABLE ctlt4 ALTER COLUMN c SET STORAGE EXTERNAL;\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "\nCREATE TABLE ctlt12_storage (LIKE ctlt1 INCLUDING STORAGE, LIKE ctlt2 INCLUDING STORAGE);\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\\d+ ctlt12_storage\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "CREATE TABLE ctlt12_comments (LIKE ctlt1 INCLUDING COMMENTS, LIKE ctlt2 INCLUDING COMMENTS);\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\\d+ ctlt12_comments\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "SELECT conname, description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt12_comments'::regclass;\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "CREATE TABLE ctlt1_inh (LIKE ctlt1 INCLUDING CONSTRAINTS INCLUDING COMMENTS) INHERITS (ctlt1);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\\d+ ctlt1_inh\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "SELECT description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt1_inh'::regclass;\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "CREATE TABLE ctlt13_inh () INHERITS (ctlt1, ctlt3);\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\\d+ ctlt13_inh\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "CREATE TABLE ctlt13_like (LIKE ctlt3 INCLUDING CONSTRAINTS INCLUDING INDEXES INCLUDING COMMENTS INCLUDING STORAGE) INHERITS (ctlt1);\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "\\d+ ctlt13_like\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "SELECT description FROM pg_description, pg_constraint c WHERE classoid = 'pg_constraint'::regclass AND objoid = c.oid AND c.conrelid = 'ctlt13_like'::regclass;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\nCREATE TABLE ctlt_all (LIKE ctlt1 INCLUDING ALL);\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\\d+ ctlt_all\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "SELECT c.relname, objsubid, description FROM pg_description, pg_index i, pg_class c WHERE classoid = 'pg_class'::regclass AND objoid = i.indexrelid AND c.oid = i.indexrelid AND i.indrelid = 'ctlt_all'::regclass ORDER BY c.relname, objsubid;\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "SELECT s.stxname, objsubid, description FROM pg_description, pg_statistic_ext s WHERE classoid = 'pg_statistic_ext'::regclass AND objoid = s.oid AND s.stxrelid = 'ctlt_all'::regclass ORDER BY s.stxname, objsubid;\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\nCREATE TABLE inh_error1 () INHERITS (ctlt1, ctlt4);\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "CREATE TABLE inh_error2 (LIKE ctlt4 INCLUDING STORAGE) INHERITS (ctlt1);\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "\n-- Check that LIKE isn't confused by a system catalog of the same name\nCREATE TABLE pg_attrdef (LIKE ctlt1 INCLUDING ALL);\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\\d+ public.pg_attrdef\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "DROP TABLE public.pg_attrdef;\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "\n-- Check that LIKE isn't confused when new table masks the old, either\nBEGIN;\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "CREATE SCHEMA ctl_schema;\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "SET LOCAL search_path = ctl_schema, public;\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "CREATE TABLE ctlt1 (LIKE ctlt1 INCLUDING ALL);\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\\d+ ctlt1\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "ROLLBACK;\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\nDROP TABLE ctlt1, ctlt2, ctlt3, ctlt4, ctlt12_storage, ctlt12_comments, ctlt1_inh, ctlt13_inh, ctlt13_like, ctlt_all, ctla, ctlb CASCADE;\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "\n-- LIKE must respect NO INHERIT property of constraints\nCREATE TABLE noinh_con_copy (\n\ta int CONSTRAINT noinh_con_copy_a_check CHECK (a > 0) NO INHERIT,\n\tb int not null,\n\tc int not null no inherit\n);\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "\nCOMMENT ON CONSTRAINT noinh_con_copy_b_not_null ON noinh_con_copy IS 'not null b';\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "COMMENT ON CONSTRAINT noinh_con_copy_c_not_null ON noinh_con_copy IS 'not null c no inherit';\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\nCREATE TABLE noinh_con_copy1 (LIKE noinh_con_copy INCLUDING CONSTRAINTS INCLUDING COMMENTS);\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "\\d+ noinh_con_copy1\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\nSELECT conname, description\nFROM  pg_description, pg_constraint c\nWHERE classoid = 'pg_constraint'::regclass\nAND   objoid = c.oid AND c.conrelid = 'noinh_con_copy1'::regclass\nORDER BY conname COLLATE \"C\";\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "\n-- ensure this fails due to the NOT NULL NO INHERIT constraint\nCREATE TABLE noinh_con_copy1_parted (LIKE noinh_con_copy INCLUDING ALL)\n  PARTITION BY LIST (a);\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\nALTER TABLE noinh_con_copy ALTER COLUMN c DROP NOT NULL;\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "\n-- ensure this fails due to the NO INHERIT CHECK constraint\nCREATE TABLE noinh_con_copy1_parted (LIKE noinh_con_copy INCLUDING ALL)\n  PARTITION BY LIST (a);\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "\n-- drop the CHECK constraint and try again\nALTER TABLE noinh_con_copy DROP CONSTRAINT noinh_con_copy_a_check;\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "\n-- Ensure this creates the table\nCREATE TABLE noinh_con_copy1_parted (LIKE noinh_con_copy INCLUDING ALL)\n  PARTITION BY LIST (a);\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "\nDROP TABLE noinh_con_copy, noinh_con_copy1, noinh_con_copy1_parted;\n",
+   "offset": 235
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/create_table_like.out\", \"first_judged_line\": 199, \"judged_steps\": [139, 146, 147, 148, 149, 150], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [], \"setup_files\": [], \"steps_lines\": [1, 236], \"test_file\": \"src/test/regress/sql/create_table_like.sql\", \"unechoed_steps\": []}"
+}

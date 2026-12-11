@@ -1,0 +1,135 @@
+diff --git a/src/backend/executor/execAmi.c b/src/backend/executor/execAmi.c
+index 37fe03fdc372f438f1a8827bb3cfa67d88b3b31a..41f9bce70a732e2864602c1cbcc7e3434e66f1a5 100644
+--- a/src/backend/executor/execAmi.c
++++ b/src/backend/executor/execAmi.c
+@@ -116,6 +116,13 @@ ExecReScan(PlanState *node)
+ 
+ 			if (splan->plan->extParam != NULL)
+ 				UpdateChangedParamSet(splan, node->chgParam);
++
++			/*
++			 * Mark the hash table stale.  This is tracked per SubPlanState,
++			 * since several of them can share one subplan PlanState.
++			 */
++			if (splan->chgParam != NULL)
++				sstate->hashtablestale = true;
+ 		}
+ 		/* Well. Now set chgParam for child trees. */
+ 		if (outerPlanState(node) != NULL)
+diff --git a/src/backend/executor/nodeSubplan.c b/src/backend/executor/nodeSubplan.c
+index c6dd463c11884349bf853f08dfdc31d9ab958fca..977c6e85be23407ccbce409278dbfc67152c5e05 100644
+--- a/src/backend/executor/nodeSubplan.c
++++ b/src/backend/executor/nodeSubplan.c
+@@ -101,7 +101,6 @@ ExecHashSubPlan(SubPlanState *node,
+ {
+ 	bool		result = false;
+ 	SubPlan    *subplan = node->subplan;
+-	PlanState  *planstate = node->planstate;
+ 	TupleTableSlot *slot;
+ 
+ 	/* Shouldn't have any direct correlation Vars */
+@@ -112,7 +111,7 @@ ExecHashSubPlan(SubPlanState *node,
+ 	 * If first time through or we need to rescan the subplan, build the hash
+ 	 * table.
+ 	 */
+-	if (node->hashtable == NULL || planstate->chgParam != NULL)
++	if (node->hashtable == NULL || node->hashtablestale)
+ 		buildSubPlanHash(node, econtext);
+ 
+ 	/*
+@@ -505,6 +504,7 @@ buildSubPlanHash(SubPlanState *node, ExprContext *econtext)
+ 	 */
+ 	node->havehashrows = false;
+ 	node->havenullrows = false;
++	node->hashtablestale = false;
+ 
+ 	nentries = planstate->plan->plan_rows;
+ 
+@@ -881,6 +881,7 @@ ExecInitSubPlan(SubPlan *subplan, PlanState *parent)
+ 	sstate->projRight = NULL;
+ 	sstate->hashtable = NULL;
+ 	sstate->hashnulls = NULL;
++	sstate->hashtablestale = false;
+ 	sstate->tuplesContext = NULL;
+ 	sstate->innerecontext = NULL;
+ 	sstate->keyColIdx = NULL;
+diff --git a/src/include/nodes/execnodes.h b/src/include/nodes/execnodes.h
+index fe0ad2124f5da9c151e350cb5d7278851e9ef42c..8087a986204cdb532c4807f4ac34cfa154757d3e 100644
+--- a/src/include/nodes/execnodes.h
++++ b/src/include/nodes/execnodes.h
+@@ -1037,6 +1037,7 @@ typedef struct SubPlanState
+ 	TupleHashTable hashnulls;	/* hash table for rows with null(s) */
+ 	bool		havehashrows;	/* true if hashtable is not empty */
+ 	bool		havenullrows;	/* true if hashnulls is not empty */
++	bool		hashtablestale; /* hash tables must be rebuilt before use */
+ 	MemoryContext tuplesContext;	/* context containing hash tables' tuples */
+ 	ExprContext *innerecontext; /* econtext for computing inner tuples */
+ 	int			numCols;		/* number of columns being hashed */
+diff --git a/src/test/regress/expected/subselect.out b/src/test/regress/expected/subselect.out
+index 6379bd6ca3c30a25c7db2466d17aeac7c14e9aef..4fbfd5ca1acb152043dcb2eb87c284e4eef900b6 100644
+--- a/src/test/regress/expected/subselect.out
++++ b/src/test/regress/expected/subselect.out
+@@ -1475,6 +1475,39 @@ where o.ten = 0;
+  100
+ (1 row)
+ 
++--
++-- Test rescan of a hashed subplan that is referenced more than once (here
++-- the equivalence class produces two copies of it in the scan filter)
++--
++explain (costs off)
++select i4.f1, (select count(*) from onek
++               where two = four and two = (0 in (select i4.f1))::int)
++from int4_tbl i4 order by i4.f1;
++                                                                         QUERY PLAN                                                                         
++------------------------------------------------------------------------------------------------------------------------------------------------------------
++ Sort
++   Sort Key: i4.f1
++   ->  Seq Scan on int4_tbl i4
++         SubPlan expr_1
++           ->  Aggregate
++                 ->  Seq Scan on onek
++                       Filter: ((two = ((ANY (0 = (hashed SubPlan any_1).col1)))::integer) AND (four = ((ANY (0 = (hashed SubPlan any_1).col1)))::integer))
++                       SubPlan any_1
++                         ->  Result
++(9 rows)
++
++select i4.f1, (select count(*) from onek
++               where two = four and two = (0 in (select i4.f1))::int)
++from int4_tbl i4 order by i4.f1;
++     f1      | count 
++-------------+-------
++ -2147483647 |   250
++     -123456 |   250
++           0 |   250
++      123456 |   250
++  2147483647 |   250
++(5 rows)
++
+ --
+ -- Test rescan of a hashed SetOp node
+ --
+diff --git a/src/test/regress/sql/subselect.sql b/src/test/regress/sql/subselect.sql
+index c6cd275367d82c3f4c66025cdf12e82781b48ded..0d9ec216a2cb899b1d46c93de5795cd112aad1be 100644
+--- a/src/test/regress/sql/subselect.sql
++++ b/src/test/regress/sql/subselect.sql
+@@ -738,6 +738,19 @@ select sum(ss.tst::int) from
+   from onek i where i.unique1 = o.unique1 ) ss
+ where o.ten = 0;
+ 
++--
++-- Test rescan of a hashed subplan that is referenced more than once (here
++-- the equivalence class produces two copies of it in the scan filter)
++--
++explain (costs off)
++select i4.f1, (select count(*) from onek
++               where two = four and two = (0 in (select i4.f1))::int)
++from int4_tbl i4 order by i4.f1;
++
++select i4.f1, (select count(*) from onek
++               where two = four and two = (0 in (select i4.f1))::int)
++from int4_tbl i4 order by i4.f1;
++
+ --
+ -- Test rescan of a hashed SetOp node
+ --

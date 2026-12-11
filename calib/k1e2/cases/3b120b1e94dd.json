@@ -1,0 +1,845 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-3b120b1e94dd",
+ "source": {
+  "kind": "git",
+  "commit": "3b120b1e94dd0387ca40e1e356f6b7eb8793d297",
+  "date": "2026-09-01T11:42:13+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix integer to_char() overflow with V format",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- INT4\n--\n\n-- int4_tbl was already created and filled in test_setup.sql.\n-- Here we just try to insert bad values.\n\nINSERT INTO INT4_TBL(f1) VALUES ('34.5');\n",
+   "INSERT INTO INT4_TBL(f1) VALUES ('1000000000000');\n",
+   "INSERT INTO INT4_TBL(f1) VALUES ('asdf');\n",
+   "INSERT INTO INT4_TBL(f1) VALUES ('     ');\n",
+   "INSERT INTO INT4_TBL(f1) VALUES ('   asdf   ');\n",
+   "INSERT INTO INT4_TBL(f1) VALUES ('- 1234');\n",
+   "INSERT INTO INT4_TBL(f1) VALUES ('123       5');\n",
+   "INSERT INTO INT4_TBL(f1) VALUES ('');\n",
+   "\n\nSELECT * FROM INT4_TBL;\n",
+   "\n-- Also try it with non-error-throwing API\nSELECT pg_input_is_valid('34', 'int4');\n",
+   "SELECT pg_input_is_valid('asdf', 'int4');\n",
+   "SELECT pg_input_is_valid('1000000000000', 'int4');\n",
+   "SELECT * FROM pg_input_error_info('1000000000000', 'int4');\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 <> int2 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 <> int4 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 = int2 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 = int4 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 < int2 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 < int4 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 <= int2 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 <= int4 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 > int2 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 > int4 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 >= int2 '0';\n",
+   "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 >= int4 '0';\n",
+   "\n-- positive odds\nSELECT i.* FROM INT4_TBL i WHERE (i.f1 % int2 '2') = int2 '1';\n",
+   "\n-- any evens\nSELECT i.* FROM INT4_TBL i WHERE (i.f1 % int4 '2') = int2 '0';\n",
+   "\nSELECT i.f1, i.f1 * int2 '2' AS x FROM INT4_TBL i;\n",
+   "\nSELECT i.f1, i.f1 * int2 '2' AS x FROM INT4_TBL i\nWHERE abs(f1) < 1073741824;\n",
+   "\nSELECT i.f1, i.f1 * int4 '2' AS x FROM INT4_TBL i;\n",
+   "\nSELECT i.f1, i.f1 * int4 '2' AS x FROM INT4_TBL i\nWHERE abs(f1) < 1073741824;\n",
+   "\nSELECT i.f1, i.f1 + int2 '2' AS x FROM INT4_TBL i;\n",
+   "\nSELECT i.f1, i.f1 + int2 '2' AS x FROM INT4_TBL i\nWHERE f1 < 2147483646;\n",
+   "\nSELECT i.f1, i.f1 + int4 '2' AS x FROM INT4_TBL i;\n",
+   "\nSELECT i.f1, i.f1 + int4 '2' AS x FROM INT4_TBL i\nWHERE f1 < 2147483646;\n",
+   "\nSELECT i.f1, i.f1 - int2 '2' AS x FROM INT4_TBL i;\n",
+   "\nSELECT i.f1, i.f1 - int2 '2' AS x FROM INT4_TBL i\nWHERE f1 > -2147483647;\n",
+   "\nSELECT i.f1, i.f1 - int4 '2' AS x FROM INT4_TBL i;\n",
+   "\nSELECT i.f1, i.f1 - int4 '2' AS x FROM INT4_TBL i\nWHERE f1 > -2147483647;\n",
+   "\nSELECT i.f1, i.f1 / int2 '2' AS x FROM INT4_TBL i;\n",
+   "\nSELECT i.f1, i.f1 / int4 '2' AS x FROM INT4_TBL i;\n",
+   "\n--\n-- more complex expressions\n--\n\n-- variations on unary minus parsing\nSELECT -2+3 AS one;\n",
+   "\nSELECT 4-2 AS two;\n",
+   "\nSELECT 2- -1 AS three;\n",
+   "\nSELECT 2 - -2 AS four;\n",
+   "\nSELECT int2 '2' * int2 '2' = int2 '16' / int2 '4' AS true;\n",
+   "\nSELECT int4 '2' * int2 '2' = int2 '16' / int4 '4' AS true;\n",
+   "\nSELECT int2 '2' * int4 '2' = int4 '16' / int2 '4' AS true;\n",
+   "\nSELECT int4 '1000' < int4 '999' AS false;\n",
+   "\nSELECT 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 AS ten;\n",
+   "\nSELECT 2 + 2 / 2 AS three;\n",
+   "\nSELECT (2 + 2) / 2 AS two;\n",
+   "\n-- corner case\nSELECT (-1::int4<<31)::text;\n",
+   "SELECT ((-1::int4<<31)+1)::text;\n",
+   "\n-- check sane handling of INT_MIN overflow cases\nSELECT (-2147483648)::int4 * (-1)::int4;\n",
+   "SELECT (-2147483648)::int4 / (-1)::int4;\n",
+   "SELECT (-2147483648)::int4 % (-1)::int4;\n",
+   "SELECT (-2147483648)::int4 * (-1)::int2;\n",
+   "SELECT (-2147483648)::int4 / (-1)::int2;\n",
+   "SELECT (-2147483648)::int4 % (-1)::int2;\n",
+   "\n-- check overflow of to_char() with V format\nSELECT to_char(2, '9V999999999'); -- 10^9\n",
+   "SELECT to_char(3, '9V999999999'); -- 10^9\n",
+   "SELECT to_char(214748364, '999999999V9');\n",
+   "SELECT to_char(2147483647, '9V9');\n",
+   "SELECT to_char(-2, '9V999999999'); -- 10^9\n",
+   "SELECT to_char((-2147483648)::int4, '9V9');\n",
+   "SELECT to_char(1, '9V9999999999'); -- 10^10\n"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- INT4\n--\n-- int4_tbl was already created and filled in test_setup.sql.\n-- Here we just try to insert bad values.\nINSERT INTO INT4_TBL(f1) VALUES ('34.5');\nERROR:  invalid input syntax for type integer: \"34.5\"\nLINE 1: INSERT INTO INT4_TBL(f1) VALUES ('34.5');\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "INSERT INTO INT4_TBL(f1) VALUES ('1000000000000');\nERROR:  value \"1000000000000\" is out of range for type integer\nLINE 1: INSERT INTO INT4_TBL(f1) VALUES ('1000000000000');\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "INSERT INTO INT4_TBL(f1) VALUES ('asdf');\nERROR:  invalid input syntax for type integer: \"asdf\"\nLINE 1: INSERT INTO INT4_TBL(f1) VALUES ('asdf');\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "INSERT INTO INT4_TBL(f1) VALUES ('     ');\nERROR:  invalid input syntax for type integer: \"     \"\nLINE 1: INSERT INTO INT4_TBL(f1) VALUES ('     ');\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "INSERT INTO INT4_TBL(f1) VALUES ('   asdf   ');\nERROR:  invalid input syntax for type integer: \"   asdf   \"\nLINE 1: INSERT INTO INT4_TBL(f1) VALUES ('   asdf   ');\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "INSERT INTO INT4_TBL(f1) VALUES ('- 1234');\nERROR:  invalid input syntax for type integer: \"- 1234\"\nLINE 1: INSERT INTO INT4_TBL(f1) VALUES ('- 1234');\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "INSERT INTO INT4_TBL(f1) VALUES ('123       5');\nERROR:  invalid input syntax for type integer: \"123       5\"\nLINE 1: INSERT INTO INT4_TBL(f1) VALUES ('123       5');\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "INSERT INTO INT4_TBL(f1) VALUES ('');\nERROR:  invalid input syntax for type integer: \"\"\nLINE 1: INSERT INTO INT4_TBL(f1) VALUES ('');\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT * FROM INT4_TBL;\n     f1      \n-------------\n           0\n      123456\n     -123456\n  2147483647\n -2147483647\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- Also try it with non-error-throwing API\nSELECT pg_input_is_valid('34', 'int4');\n pg_input_is_valid \n-------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT pg_input_is_valid('asdf', 'int4');\n pg_input_is_valid \n-------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT pg_input_is_valid('1000000000000', 'int4');\n pg_input_is_valid \n-------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT * FROM pg_input_error_info('1000000000000', 'int4');\n                        message                         | detail | hint | sql_error_code \n--------------------------------------------------------+--------+------+----------------\n value \"1000000000000\" is out of range for type integer |        |      | 22003\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 <> int2 '0';\n     f1      \n-------------\n      123456\n     -123456\n  2147483647\n -2147483647\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 <> int4 '0';\n     f1      \n-------------\n      123456\n     -123456\n  2147483647\n -2147483647\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 = int2 '0';\n f1 \n----\n  0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 = int4 '0';\n f1 \n----\n  0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 < int2 '0';\n     f1      \n-------------\n     -123456\n -2147483647\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 < int4 '0';\n     f1      \n-------------\n     -123456\n -2147483647\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 <= int2 '0';\n     f1      \n-------------\n           0\n     -123456\n -2147483647\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 <= int4 '0';\n     f1      \n-------------\n           0\n     -123456\n -2147483647\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 > int2 '0';\n     f1     \n------------\n     123456\n 2147483647\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 > int4 '0';\n     f1     \n------------\n     123456\n 2147483647\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 >= int2 '0';\n     f1     \n------------\n          0\n     123456\n 2147483647\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT i.* FROM INT4_TBL i WHERE i.f1 >= int4 '0';\n     f1     \n------------\n          0\n     123456\n 2147483647\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- positive odds\nSELECT i.* FROM INT4_TBL i WHERE (i.f1 % int2 '2') = int2 '1';\n     f1     \n------------\n 2147483647\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "-- any evens\nSELECT i.* FROM INT4_TBL i WHERE (i.f1 % int4 '2') = int2 '0';\n   f1    \n---------\n       0\n  123456\n -123456\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT i.f1, i.f1 * int2 '2' AS x FROM INT4_TBL i;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT i.f1, i.f1 * int2 '2' AS x FROM INT4_TBL i\nWHERE abs(f1) < 1073741824;\n   f1    |    x    \n---------+---------\n       0 |       0\n  123456 |  246912\n -123456 | -246912\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT i.f1, i.f1 * int4 '2' AS x FROM INT4_TBL i;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT i.f1, i.f1 * int4 '2' AS x FROM INT4_TBL i\nWHERE abs(f1) < 1073741824;\n   f1    |    x    \n---------+---------\n       0 |       0\n  123456 |  246912\n -123456 | -246912\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT i.f1, i.f1 + int2 '2' AS x FROM INT4_TBL i;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT i.f1, i.f1 + int2 '2' AS x FROM INT4_TBL i\nWHERE f1 < 2147483646;\n     f1      |      x      \n-------------+-------------\n           0 |           2\n      123456 |      123458\n     -123456 |     -123454\n -2147483647 | -2147483645\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT i.f1, i.f1 + int4 '2' AS x FROM INT4_TBL i;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT i.f1, i.f1 + int4 '2' AS x FROM INT4_TBL i\nWHERE f1 < 2147483646;\n     f1      |      x      \n-------------+-------------\n           0 |           2\n      123456 |      123458\n     -123456 |     -123454\n -2147483647 | -2147483645\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "SELECT i.f1, i.f1 - int2 '2' AS x FROM INT4_TBL i;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SELECT i.f1, i.f1 - int2 '2' AS x FROM INT4_TBL i\nWHERE f1 > -2147483647;\n     f1     |     x      \n------------+------------\n          0 |         -2\n     123456 |     123454\n    -123456 |    -123458\n 2147483647 | 2147483645\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT i.f1, i.f1 - int4 '2' AS x FROM INT4_TBL i;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT i.f1, i.f1 - int4 '2' AS x FROM INT4_TBL i\nWHERE f1 > -2147483647;\n     f1     |     x      \n------------+------------\n          0 |         -2\n     123456 |     123454\n    -123456 |    -123458\n 2147483647 | 2147483645\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT i.f1, i.f1 / int2 '2' AS x FROM INT4_TBL i;\n     f1      |      x      \n-------------+-------------\n           0 |           0\n      123456 |       61728\n     -123456 |      -61728\n  2147483647 |  1073741823\n -2147483647 | -1073741823\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT i.f1, i.f1 / int4 '2' AS x FROM INT4_TBL i;\n     f1      |      x      \n-------------+-------------\n           0 |           0\n      123456 |       61728\n     -123456 |      -61728\n  2147483647 |  1073741823\n -2147483647 | -1073741823\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "--\n-- more complex expressions\n--\n-- variations on unary minus parsing\nSELECT -2+3 AS one;\n one \n-----\n   1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SELECT 4-2 AS two;\n two \n-----\n   2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "SELECT 2- -1 AS three;\n three \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "SELECT 2 - -2 AS four;\n four \n------\n    4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "SELECT int2 '2' * int2 '2' = int2 '16' / int2 '4' AS true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "SELECT int4 '2' * int2 '2' = int2 '16' / int4 '4' AS true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT int2 '2' * int4 '2' = int4 '16' / int2 '4' AS true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SELECT int4 '1000' < int4 '999' AS false;\n false \n-------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "SELECT 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 AS ten;\n ten \n-----\n  10\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT 2 + 2 / 2 AS three;\n three \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT (2 + 2) / 2 AS two;\n two \n-----\n   2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- corner case\nSELECT (-1::int4<<31)::text;\n    text     \n-------------\n -2147483648\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT ((-1::int4<<31)+1)::text;\n    text     \n-------------\n -2147483647\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- check sane handling of INT_MIN overflow cases\nSELECT (-2147483648)::int4 * (-1)::int4;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "SELECT (-2147483648)::int4 / (-1)::int4;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "SELECT (-2147483648)::int4 % (-1)::int4;\n ?column? \n----------\n        0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "SELECT (-2147483648)::int4 * (-1)::int2;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "SELECT (-2147483648)::int4 / (-1)::int2;\nERROR:  integer out of range\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "SELECT (-2147483648)::int4 % (-1)::int2;\n ?column? \n----------\n        0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- check overflow of to_char() with V format\nSELECT to_char(2, '9V999999999'); -- 10^9\n   to_char   \n-------------\n  2000000000\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 61,
+    "expected": "SELECT to_char(3, '9V999999999'); -- 10^9\nERROR:  integer out of range\n",
+    "judged": true
+   },
+   {
+    "step": 62,
+    "expected": "SELECT to_char(214748364, '999999999V9');\n   to_char   \n-------------\n  2147483640\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 63,
+    "expected": "SELECT to_char(2147483647, '9V9');\nERROR:  integer out of range\n",
+    "judged": true
+   },
+   {
+    "step": 64,
+    "expected": "SELECT to_char(-2, '9V999999999'); -- 10^9\n   to_char   \n-------------\n -2000000000\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 65,
+    "expected": "SELECT to_char((-2147483648)::int4, '9V9');\nERROR:  integer out of range\n",
+    "judged": true
+   },
+   {
+    "step": 66,
+    "expected": "SELECT to_char(1, '9V9999999999'); -- 10^10\nERROR:  integer out of range\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "3b120b1e94dd0387ca40e1e356f6b7eb8793d297",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v2): src/test/regress/sql/test_setup.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- INT4\n--\n\n-- int4_tbl was already created and filled in test_setup.sql.\n-- Here we just try to insert bad values.\n\nINSERT INTO INT4_TBL(f1) VALUES ('34.5');\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "INSERT INTO INT4_TBL(f1) VALUES ('1000000000000');\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "INSERT INTO INT4_TBL(f1) VALUES ('asdf');\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "INSERT INTO INT4_TBL(f1) VALUES ('     ');\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "INSERT INTO INT4_TBL(f1) VALUES ('   asdf   ');\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "INSERT INTO INT4_TBL(f1) VALUES ('- 1234');\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "INSERT INTO INT4_TBL(f1) VALUES ('123       5');\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO INT4_TBL(f1) VALUES ('');\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n\nSELECT * FROM INT4_TBL;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- Also try it with non-error-throwing API\nSELECT pg_input_is_valid('34', 'int4');\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT pg_input_is_valid('asdf', 'int4');\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "SELECT pg_input_is_valid('1000000000000', 'int4');\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT * FROM pg_input_error_info('1000000000000', 'int4');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 <> int2 '0';\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 <> int4 '0';\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 = int2 '0';\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 = int4 '0';\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 < int2 '0';\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 < int4 '0';\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 <= int2 '0';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 <= int4 '0';\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 > int2 '0';\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 > int4 '0';\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 >= int2 '0';\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nSELECT i.* FROM INT4_TBL i WHERE i.f1 >= int4 '0';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- positive odds\nSELECT i.* FROM INT4_TBL i WHERE (i.f1 % int2 '2') = int2 '1';\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n-- any evens\nSELECT i.* FROM INT4_TBL i WHERE (i.f1 % int4 '2') = int2 '0';\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nSELECT i.f1, i.f1 * int2 '2' AS x FROM INT4_TBL i;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT i.f1, i.f1 * int2 '2' AS x FROM INT4_TBL i\nWHERE abs(f1) < 1073741824;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT i.f1, i.f1 * int4 '2' AS x FROM INT4_TBL i;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nSELECT i.f1, i.f1 * int4 '2' AS x FROM INT4_TBL i\nWHERE abs(f1) < 1073741824;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nSELECT i.f1, i.f1 + int2 '2' AS x FROM INT4_TBL i;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nSELECT i.f1, i.f1 + int2 '2' AS x FROM INT4_TBL i\nWHERE f1 < 2147483646;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nSELECT i.f1, i.f1 + int4 '2' AS x FROM INT4_TBL i;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nSELECT i.f1, i.f1 + int4 '2' AS x FROM INT4_TBL i\nWHERE f1 < 2147483646;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nSELECT i.f1, i.f1 - int2 '2' AS x FROM INT4_TBL i;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nSELECT i.f1, i.f1 - int2 '2' AS x FROM INT4_TBL i\nWHERE f1 > -2147483647;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nSELECT i.f1, i.f1 - int4 '2' AS x FROM INT4_TBL i;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nSELECT i.f1, i.f1 - int4 '2' AS x FROM INT4_TBL i\nWHERE f1 > -2147483647;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nSELECT i.f1, i.f1 / int2 '2' AS x FROM INT4_TBL i;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nSELECT i.f1, i.f1 / int4 '2' AS x FROM INT4_TBL i;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n--\n-- more complex expressions\n--\n\n-- variations on unary minus parsing\nSELECT -2+3 AS one;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nSELECT 4-2 AS two;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nSELECT 2- -1 AS three;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nSELECT 2 - -2 AS four;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\nSELECT int2 '2' * int2 '2' = int2 '16' / int2 '4' AS true;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nSELECT int4 '2' * int2 '2' = int2 '16' / int4 '4' AS true;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nSELECT int2 '2' * int4 '2' = int4 '16' / int2 '4' AS true;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nSELECT int4 '1000' < int4 '999' AS false;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nSELECT 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 AS ten;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nSELECT 2 + 2 / 2 AS three;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\nSELECT (2 + 2) / 2 AS two;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- corner case\nSELECT (-1::int4<<31)::text;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT ((-1::int4<<31)+1)::text;\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- check sane handling of INT_MIN overflow cases\nSELECT (-2147483648)::int4 * (-1)::int4;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT (-2147483648)::int4 / (-1)::int4;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT (-2147483648)::int4 % (-1)::int4;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT (-2147483648)::int4 * (-1)::int2;\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT (-2147483648)::int4 / (-1)::int2;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT (-2147483648)::int4 % (-1)::int2;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- check overflow of to_char() with V format\nSELECT to_char(2, '9V999999999'); -- 10^9\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT to_char(3, '9V999999999'); -- 10^9\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT to_char(214748364, '999999999V9');\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "SELECT to_char(2147483647, '9V9');\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SELECT to_char(-2, '9V999999999'); -- 10^9\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "SELECT to_char((-2147483648)::int4, '9V9');\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SELECT to_char(1, '9V9999999999'); -- 10^10\n",
+   "offset": 136
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v2\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/int4.out\", \"first_judged_line\": 128, \"judged_steps\": [60, 61, 62, 63, 64, 65, 66], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"7ee765b7ede7333b1d82f750b50865730bdf28750f35d2284ce402db9d7e4710\", \"session_flags\": [], \"setup_files\": [\"src/test/regress/sql/test_setup.sql\"], \"steps_lines\": [1, 136], \"test_file\": \"src/test/regress/sql/int4.sql\", \"unechoed_steps\": []}"
+}

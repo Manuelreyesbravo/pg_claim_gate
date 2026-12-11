@@ -1,0 +1,73 @@
+pg_claim_gate E1 results (2026-11-05)
+======================================
+
+What E1 is: a claim (reproducer + oracle + claimed fixed_by/blame) is run against real
+PostgreSQL builds inside a sandbox; the tool reports what it measured, per build, and whether the
+claimed attribution holds. Every number below is recomputed from raw run files by verificar.sh.
+
+Sandbox (tests/test_sandbox.py)
+  13/13 hostile controls contained: network (COPY TO PROGRAM, dblink, postgres_fdw), host file
+  read/write, signals to host processes, process and connection storms, huge output, infinite
+  loop, disk fill, memory hog, writing into the install.
+  Negative control: the same 13 tests against a plain subprocess fail 13/13.
+  Exec lockdown (tests/test_lockdown.py): 4/4; before the lockdown 3/4 fail (a superuser could
+  run a shell via COPY TO PROGRAM, forge a crash, read the run nonce).
+  Report SQL runs as an unprivileged role by default; evidence a superuser reproducer could
+  fabricate (corruption) is downgraded to "symptom".
+
+K1: known bugs from git history (truth set by committers)
+  Universe: 360 master commits since 2024-11-01 with Reported-by and an added regress/contrib
+  test. Sample: 56 cases, stratified, registered before any run (selection sha256 de1e8dc7...).
+  Truth: the fix's own test fails at F^ (fix parent) and passes at F (fix).
+  Run: check --branches F,F^ --reps 3, then rerun.
+
+  precision   44/44 = 1.00   (Wilson 95% [0.920, 1.000])   false positives at F: 0
+  recall      44/48 = 0.917  (Wilson 95% [0.805, 0.967])
+  fixed_by    CONFIRMED 44, WRONG 4, UNTESTED 8 (INCONCLUSIVE at one or both builds)
+  rerun       56/56 same verdict
+  time        median 5.8 s per verdict (p90 8.4 s), builds prebuilt; 119 builds, 0 failed
+
+  What these numbers mean, and do not mean:
+  - REPRODUCED at F^ means "the fix's test fails at F^". In a spot check of 5 true positives,
+    4 differed because of the bug and 1 (648818ba3876) only because the fix reworded an error
+    message.
+  - The 4 misses: 2 are bugs a regress test cannot show (pg_dump TAP-only; a syntax
+    restriction F^ also accepts); 2 are a judging-rule gap (only added statements are judged,
+    so a changed expected output of an unchanged statement is not compared). Fix in E2.
+  - INCONCLUSIVE is never counted as right: 8 cases (feature absent at F^, a hang that is a
+    timeout by contract, 3 tests that depend on earlier tests of the schedule).
+  - First pass, before 3 harness fixes (wrong libpq loaded, lost connection judged as not run,
+    extensions pre-created): precision 30/30, recall 30/32, 22 INCONCLUSIVE from the harness.
+    Same selection, cases and builds in both passes. 17 cases not expressible as an E1 claim
+    (psql meta-commands such as \copy, \bind, \watch) are excluded and listed.
+  7-branch matrix (6 backpatched fixes x master, REL_19..REL_14): 0 REPRODUCED on a branch that
+  contains the fix; 19 cells INCONCLUSIVE because the master-era test does not run unchanged
+  on older branches.
+
+K3: false claims built on purpose (mutants of the 44 confirmed K1 cases, registered first)
+  class      n   accepted   Wilson 95% upper   rejected   INCONCLUSIVE
+  borrowed   16   0          0.194              11         5
+  perturbed  24   0          0.138              24         0
+  garbage    16   0          0.194              12         4
+  near_miss  60   0          0.060 (0.094 decided only)   37   23
+  rerun 116/116 same verdict.
+  - What rejects them is the attribution rule (reproduces at the fix's parent AND not at the
+    fix), not the oracle alone: an oracle that fires on healthy code still gets REPRODUCED on
+    both builds. A claim with no fixed_by/blame is not calibrated by K3.
+  - 22 of the 24 regex near-miss mutants never reached their oracle (INCONCLUSIVE); those
+    controls are effectively untested in E1 and are rebuilt in E2.
+
+Capability negatives (calib/negatives/report.md): each capability's test fails with the
+capability removed (sandbox, lockdown, unprivileged default, 3 verify rules, 2 oracle rules),
+except one: removing trailing-whitespace normalisation changes 0 of 36 K1 cases; only 2 unit
+tests guard it.
+
+Known limits of the E1 sandbox (found in the E2 design review, not exploited, fixed before
+any external report is run): any claim can select regress mode and so run as superuser; a
+superuser can load native code, and pathname unix sockets (the user session bus) are not
+restricted by the network namespace or by Landlock below ABI 9. Evidence can also be forged
+in ways K3 did not try (a fake crash via RAISE LOG text, an unclosed COPY block). E1 ran only
+committer tests from git history and our own mutants, never third-party reproducers.
+
+NOT RUN in E1: isolation specs, patches, bisect, the AI-report and mailing-list adapters, the
+podman backend (no podman on this machine).

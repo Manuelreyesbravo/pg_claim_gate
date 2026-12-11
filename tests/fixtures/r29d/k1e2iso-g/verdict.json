@@ -1,0 +1,1561 @@
+{
+ "schema": "pg_claim_gate/verdict/v1",
+ "tool": {
+  "name": "pg_claim_gate",
+  "version": "0.0.2-e2-dev",
+  "git_commit": null,
+  "git_dirty": null,
+  "code_sha256": "e43c486276876ec773e32c1c076175ec786605310fa4943ef3f4094a03934e05"
+ },
+ "created_utc": "2026-12-06T19:09:05Z",
+ "rerun_of": null,
+ "claim": {
+  "path": "k1e2iso-0ec3f048bfc1.json",
+  "sha256": "2c90a56307f1ef9c103c15a04b039bac7e47a056768821ef02a05ad2cb94d023",
+  "canonical_sha256": "8933c566e534b1eccd777adf1ecf263d23f2de59ad3e48ba8450948ce564e545",
+  "id": "k1e2iso-0ec3f048bfc1",
+  "title": "Handle nullable referenced key in RI fast-path check",
+  "source": {
+   "commit": "0ec3f048bfc15c8eb9933e8228b847593389da1b",
+   "date": "2026-08-07T17:45:59+09:00",
+   "kind": "git"
+  },
+  "source_trust": "self-declared",
+  "disclosed_ai": "unknown",
+  "claimed": {
+   "affected_branches": [],
+   "fixed_by": "0ec3f048bfc15c8eb9933e8228b847593389da1b"
+  },
+  "oracle": {
+   "compare": "regress",
+   "expected_files": {
+    "fk-fastpath-null-key.out": "Parsed test spec with 2 sessions\n\nstarting permutation: s1b s1upd_null s2ins s1c\nstep s1b: BEGIN;\nstep s1upd_null: UPDATE pktable SET u = NULL WHERE u = 5;\nstep s2ins: INSERT INTO fktable VALUES (5); <waiting ...>\nstep s1c: COMMIT;\nstep s2ins: <... completed>\nERROR:  insert or update on table \"fktable\" violates foreign key constraint \"fktable_a_fkey\"\n\nstarting permutation: s1b s1upd_null s2ins_arr s1c\nstep s1b: BEGIN;\nstep s1upd_null: UPDATE pktable SET u = NULL WHERE u = 5;\nstep s2ins_arr: INSERT INTO fktable VALUES (5), (6); <waiting ...>\nstep s1c: COMMIT;\nstep s2ins_arr: <... completed>\nERROR:  insert or update on table \"fktable\" violates foreign key constraint \"fktable_a_fkey\"\n"
+   },
+   "kind": "output",
+   "match": "correct"
+  },
+  "oracle_sha256": "1934d89bbb2b7dee6bdaa1ca6fbd990d5f051c50df80ef99cd7f0ff10b61664c",
+  "reproducer_sha256": {
+   "setup": [],
+   "steps": []
+  },
+  "mode": "regress",
+  "document": {
+   "claimed": {
+    "affected_branches": [],
+    "fixed_by": "0ec3f048bfc15c8eb9933e8228b847593389da1b"
+   },
+   "disclosed_ai": "unknown",
+   "id": "k1e2iso-0ec3f048bfc1",
+   "notes": "{\"judge_rule\": \"permutations F added (design-e2 5.3)\", \"rank\": 130, \"slice\": \"K1e2 (d)\", \"spec_rule\": \"spec_files[0]\", \"test_file\": \"src/test/isolation/specs/fk-fastpath-null-key.spec\"}",
+   "oracle": {
+    "compare": "regress",
+    "expected_files": {
+     "fk-fastpath-null-key.out": "Parsed test spec with 2 sessions\n\nstarting permutation: s1b s1upd_null s2ins s1c\nstep s1b: BEGIN;\nstep s1upd_null: UPDATE pktable SET u = NULL WHERE u = 5;\nstep s2ins: INSERT INTO fktable VALUES (5); <waiting ...>\nstep s1c: COMMIT;\nstep s2ins: <... completed>\nERROR:  insert or update on table \"fktable\" violates foreign key constraint \"fktable_a_fkey\"\n\nstarting permutation: s1b s1upd_null s2ins_arr s1c\nstep s1b: BEGIN;\nstep s1upd_null: UPDATE pktable SET u = NULL WHERE u = 5;\nstep s2ins_arr: INSERT INTO fktable VALUES (5), (6); <waiting ...>\nstep s1c: COMMIT;\nstep s2ins_arr: <... completed>\nERROR:  insert or update on table \"fktable\" violates foreign key constraint \"fktable_a_fkey\"\n"
+    },
+    "kind": "output",
+    "match": "correct"
+   },
+   "provenance": [
+    {
+     "part": "spec",
+     "path": "src/test/isolation/specs/fk-fastpath-null-key.spec"
+    }
+   ],
+   "reproducer": {
+    "kind": "isolation",
+    "mode": "regress",
+    "spec": "# A foreign key may reference a nullable UNIQUE column, not only a NOT NULL\n# primary key.  Test that the RI fast-path check copes when a concurrent\n# transaction sets the referenced key to NULL.\n#\n# s2's INSERT probes the PK index, finds the (u=5) row, and blocks on s1's\n# in-progress key-changing UPDATE.  After s1 commits, the tuple lock follows\n# the update chain (table_tuple_lock with TUPLE_LOCK_FLAG_FIND_LAST_VERSION)\n# to the now-NULL version.  The check must treat that as \"referenced row not\n# found\" and raise an ordinary foreign-key violation -- not assume that a\n# referenced key can never be NULL.\n#\n# Two permutations exercise the two fast-path flush routines: a single-row\n# INSERT goes through ri_FastPathFlushLoop()/recheck_matched_pk_tuple(), while\n# a multi-row single-column INSERT goes through ri_FastPathFlushArray().\n\nsetup\n{\n  CREATE TABLE pktable (u int UNIQUE, c int);\n  CREATE TABLE fktable (a int REFERENCES pktable (u));\n  INSERT INTO pktable VALUES (5, 1), (6, 2);\n}\n\nteardown\n{\n  DROP TABLE fktable, pktable;\n}\n\nsession s1\nstep s1b\t\t{ BEGIN; }\nstep s1upd_null\t{ UPDATE pktable SET u = NULL WHERE u = 5; }\nstep s1c\t\t{ COMMIT; }\n\nsession s2\n# single-row batch -> per-row loop flush path\nstep s2ins\t\t{ INSERT INTO fktable VALUES (5); }\n# multi-row single-column batch -> SK_SEARCHARRAY flush path\nstep s2ins_arr\t{ INSERT INTO fktable VALUES (5), (6); }\n\npermutation s1b s1upd_null s2ins s1c\npermutation s1b s1upd_null s2ins_arr s1c\n"
+   },
+   "schema": "pg_claim_gate/claim/v0",
+   "source": {
+    "commit": "0ec3f048bfc15c8eb9933e8228b847593389da1b",
+    "date": "2026-08-07T17:45:59+09:00",
+    "kind": "git"
+   },
+   "title": "Handle nullable referenced key in RI fast-path check"
+  }
+ },
+ "options": {
+  "reps": 10,
+  "branches": [
+   "fixed_by",
+   "fixed_by^"
+  ],
+  "flavor": "cassert",
+  "trusted_regress": true,
+  "calib_unsourced_ok": false,
+  "bisect": "off",
+  "negative_cache": true,
+  "patch_backend": null
+ },
+ "summary": {
+  "state": "NOT_REPRODUCED",
+  "scope": "historical_only",
+  "evidence_class": "none",
+  "nominal_class": "symptom",
+  "triage": "not reproduced on any decided build (no branch tip was measured)",
+  "headline": "NOT_REPRODUCED only on non-tip builds; fixed_by UNTESTED",
+  "self_evident": false,
+  "already_fixed_upstream": false,
+  "reproduced_on": [],
+  "flaky_on": [],
+  "not_reproduced_on": [
+   "fixed_by"
+  ],
+  "historical": {
+   "fixed_by": "NOT_REPRODUCED",
+   "fixed_by^": "INCONCLUSIVE(not_run)"
+  },
+  "steering_risk": false,
+  "steering": [],
+  "provenance": {
+   "level": "full",
+   "statements": 0,
+   "without": 0,
+   "spans": "unchecked",
+   "spans_not_in_source": [],
+   "entries": "full",
+   "elements": 1,
+   "unsourced": 0,
+   "unsourced_elements": [],
+   "origin": {
+    "by": "harness",
+    "source": "git 0ec3f048bfc1:src/test/isolation/specs/fk-fastpath-null-key.spec",
+    "why": "",
+    "unverified": []
+   }
+  },
+  "calibration": "K1+K3 (K1 known positives (E1, in-sample) + K3 false-claim mutants; measured on the E1 rule; recalibration pending)"
+ },
+ "builds": [
+  {
+   "labels": [
+    "fixed_by"
+   ],
+   "refs": [
+    "0ec3f048bfc15c8eb9933e8228b847593389da1b"
+   ],
+   "sha": "0ec3f048bfc15c8eb9933e8228b847593389da1b",
+   "flavor": "cassert",
+   "verdict": "NOT_REPRODUCED",
+   "reason": "",
+   "fired": 0,
+   "build_error_class": "",
+   "build_error": "",
+   "build_s": 17.2,
+   "runs_s": 12.2,
+   "branch_tip": false,
+   "n": 10,
+   "install": {
+    "sha": "0ec3f048bfc15c8eb9933e8228b847593389da1b",
+    "flavor": "cassert",
+    "flags": [
+     "--prefix=<pcg-const-prefix:cassert>",
+     "--enable-cassert",
+     "--enable-debug",
+     "--enable-depend",
+     "--enable-tap-tests",
+     "--without-icu",
+     "CFLAGS=-O2 -g"
+    ],
+    "flags_digest": "fea428f9823db5101e0f1d46c2d0580060ad41458dd539f684b154b1f3239921",
+    "install_digest": "95e5d0b1ddc0aa3e51b273bbc65b41ca6a5185a7ca33a889ef3a7555bf2b8f83",
+    "lane": "master",
+    "server_version": "postgres (PostgreSQL) 20devel",
+    "std_rule": "default-std",
+    "contrib": [
+     "amcheck",
+     "pg_visibility",
+     "spi"
+    ],
+    "cached": false
+   },
+   "cached_negative": false,
+   "reps": [
+    {
+     "rep": 0,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "7262c3112ca8d44659afe69aa38b561071cf53e229fba33969764cfef8b8f836",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.219,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179517 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 1,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "bd7ace50d36e99098cd806dcc3174c2ddc74375241260b9dcfd3f39322638445",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.204,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179518 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 2,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "3446ba523cc512d705647bfc36f23c47f304bdf054418194dd99ee79b4049ce7",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.194,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179518 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 3,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "83306da3a42d3af4626689aa70bea89c14156a36d1a3b54c453c94c1f6f54ef9",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.214,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179518 bytes in 0.008s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.008
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 4,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "ea73c67cec89351d3c11a91809a8111978331948d20202792ec5bef5b2c8aff1",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.217,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179518 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 5,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "2cf88fcae21eb215c9252240bc0cdbcec850cbb89496e9b3880ab6edb0dcceb5",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.196,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179518 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 6,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "931e905cc673f252af27b43d1934384db806bc885668d48b38092be8d55707c9",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.213,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179518 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 7,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "805187e8dc8492c69ccd1b8678344be791bf8e5fa9b0a7b6d5dcf9e1293755ae",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.199,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179518 bytes in 0.006s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.006
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 8,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "29182fb5dadb7d334495c67cd4801cc5a74401ed1fbda4dd57fb3583e4b95485",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.196,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179517 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 9,
+     "status": "ok",
+     "detail": "",
+     "fired": false,
+     "reason": "",
+     "evidence_class": "symptom",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "permutation blocks equal fk-fastpath-null-key.out",
+     "server_version": "20devel",
+     "raw_sha256": "fcb99f0cc7afae9b271e75cec227c5a262376232b2b867c94496c8b0300d23ec",
+     "observed_sha256": "853f60f23334955ea7927057ec33e4613b2eaafcc820ce9521c2febd91bb4a2a",
+     "excerpts": [],
+     "wall_s": 1.247,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 179518 bytes in 0.008s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 49303552,
+       "pid1_min_free": 1024438272,
+       "pid1_samples": 27,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129528,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44584960
+      },
+      "export_s": 0.008
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    }
+   ]
+  },
+  {
+   "labels": [
+    "fixed_by^"
+   ],
+   "refs": [
+    "0ec3f048bfc15c8eb9933e8228b847593389da1b^"
+   ],
+   "sha": "dea28d464196e10ddc14129484244871f890806b",
+   "flavor": "cassert",
+   "verdict": "INCONCLUSIVE(not_run)",
+   "reason": "not_run",
+   "fired": 0,
+   "build_error_class": "",
+   "build_error": "",
+   "build_s": 0.0,
+   "runs_s": 13.0,
+   "branch_tip": false,
+   "n": 10,
+   "install": {
+    "sha": "dea28d464196e10ddc14129484244871f890806b",
+    "flavor": "cassert",
+    "flags": [
+     "--prefix=<pcg-const-prefix:cassert>",
+     "--enable-cassert",
+     "--enable-debug",
+     "--enable-depend",
+     "--enable-tap-tests",
+     "--without-icu",
+     "CFLAGS=-O2 -g"
+    ],
+    "flags_digest": "fea428f9823db5101e0f1d46c2d0580060ad41458dd539f684b154b1f3239921",
+    "install_digest": "d899b970dc1b3855d990d2628f73d31b4d09130bfa237cd3abaa2e95f2b70ece",
+    "lane": "master",
+    "server_version": "postgres (PostgreSQL) 20devel",
+    "std_rule": "default-std",
+    "contrib": [
+     "amcheck",
+     "pageinspect",
+     "pg_visibility",
+     "postgres_fdw",
+     "spi"
+    ],
+    "cached": true
+   },
+   "cached_negative": false,
+   "reps": [
+    {
+     "rep": 0,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "9d93980b1adb1b20fc952b8f140ee0ba6e4b38bcbd42bfbef9449058f5e64bb0",
+     "observed_sha256": "12c2e5e8f24b9f2e70a49beb925b303f6031dbfd8179ad290ab21ff6811c8978",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:36.947 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.248,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 176070 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 27,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 43540480
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 1,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "21cb1edd789bb71f32c0080d441a5562dedda3f0afa7b7f7a6e7fbaf493b5187",
+     "observed_sha256": "57ea7e6e07ec9a4dfb55b349998148d9a7dcff7971ce33b7d531f2ee77dae9f1",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:38.245 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.329,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 175369 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 28,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 43540480
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 2,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "2338fd4c8765d2b5acb0ca3396f241d8217103f633f6e36e97435774b089aae5",
+     "observed_sha256": "9500a6edd0d148c37fb9c0e24cb88f7ca5b553ff34fa875564cca5fc9fc7f789",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:39.635 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.379,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 174705 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 29,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 43540480
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 3,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "fe0b68773afc24432f29bc4d540551b748fb5dcf6e0bf7031a29f08a46721e6b",
+     "observed_sha256": "f44debed39139a8354b91d30bd8599aa7343e05bd2dea0f472219a6ad63e808d",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:40.996 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.311,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 175367 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 28,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 43540480
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 4,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "0713ec11d2e404eb0ee65896ca7923f0dda06ff607e12e96edb90c4162c6d27b",
+     "observed_sha256": "3c1b16f76a91afd52c20deee4e70075c1e9a358d67a11335e70823bdf5c1653a",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:42.207 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.224,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 175407 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 26,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 43540480
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 5,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "e0b6c74c3943d6bbbc36b73ad6db12bcdc95a961d837baf462b63eabe6d6cbca",
+     "observed_sha256": "ad66713f09a427a5169533d605c2a8b6600f60ddd7eabf081d9ee1a1ab19bf30",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:43.508 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.294,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 175369 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 28,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 43540480
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 6,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "5179cdd4fce6534484d5c68a21e3994a671468c82875e6f2e5e00ad3c4c66479",
+     "observed_sha256": "aca638b1c92dc3a1d7285a966bf483110077f99aa94eb329f42ea3669bd2bde0",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:44.754 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.269,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 175406 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 27,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 43540480
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 7,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "d0e0a167bcede3b731e98c505aa6dbc4f34b5fc6e0491f024b500debc383633d",
+     "observed_sha256": "0678be7fbf0eb187b4dfb8bbda189a7d97899eb23708bab0451c842b13939a32",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:46.031 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.26,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 175367 bytes in 0.008s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 27,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 43540480
+      },
+      "export_s": 0.008
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 8,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "ac64e7cecebbe734fe2a8beece1a9c3b3c878de002c2b12452a10710111458da",
+     "observed_sha256": "c32f36f715ece8ed02e884217741b939b90af4ad4eec7a4449a988de94e23664",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:47.444 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.392,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 174704 bytes in 0.006s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 30,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 44605440
+      },
+      "export_s": 0.006
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    },
+    {
+     "rep": 9,
+     "status": "ok",
+     "detail": "",
+     "fired": null,
+     "reason": "not_run",
+     "evidence_class": "none",
+     "superuser_effective": true,
+     "trusted_regress": true,
+     "oracle_detail": "isolation blocks not_run",
+     "server_version": "20devel",
+     "raw_sha256": "8e76bd0b3a2df133cf9b3d8299fa2fc6777b245697d83fe2296cb5903df9e21d",
+     "observed_sha256": "f15f15bc93a187f30fc24916069ff4041abca15118b4f96c389b194d63db0fec",
+     "excerpts": [
+      "TRAP: failed Assert(\"!isnull[i]\"), File: \"ri_triggers.c\", Line: 3457, PID: 41",
+      "2026-12-06 19:08:48.744 UTC [13] LOG:  00000: client backend (PID 41) was terminated by signal 6: Aborted"
+     ],
+     "wall_s": 1.309,
+     "sandbox": {
+      "backend": "local",
+      "landlock_abi": 11,
+      "limits": {
+       "wall_s": 270.0,
+       "cpu_s": 300,
+       "as_bytes": 8589934592,
+       "rss_bytes": 2147483648,
+       "nproc": 128,
+       "fsize": 1073741824,
+       "nofile": 1024,
+       "out_bytes": 4194304,
+       "disk_bytes": 1073741824,
+       "mem_bytes": 2147483648,
+       "rw_disk_bytes": null
+      },
+      "notes": [
+       "work directory export: 175367 bytes in 0.007s",
+       "mountns=true",
+       "landlock_abi=11",
+       "unix sockets: landlock (ABI>=9) + mount layer",
+       "socket families: seccomp (AF_UNIX/INET/INET6/NETLINK only; INET: TCP/UDP only; io_uring refused)",
+       "seccomp: no keyctl/add_key/request_key; sched/prio/prlimit on self only; no F_SETOWN",
+       "udp: denied by landlock (ABI>=10) + empty netns",
+       "exec: seccomp memfd_create -> ENOSYS, execveat -> EPERM (filter installed, not probed by this run); vm.memfd_noexec=0 (read only)",
+       "program dirs emptied; bound back: ['/usr/bin/bash', '/usr/bin/python3', '/usr/bin/python3.15', '/usr/bin/sh']",
+       "work directory exported (19 entries)"
+      ],
+      "returncode": 0,
+      "limit": null,
+      "disk_hwm": {
+       "pid1_hwm": 44605440,
+       "pid1_min_free": 1029136384,
+       "pid1_samples": 28,
+       "pid1_errors": 0,
+       "pid1_min_ffree": 129534,
+       "pid1_files": 131072,
+       "pid1_tick_s": 0.05,
+       "watchdog_hwm": 43540480
+      },
+      "export_s": 0.007
+     },
+     "uncorroborated_errors": 0,
+     "signatures": [],
+     "prefix": null,
+     "pgtz": ""
+    }
+   ]
+  }
+ ],
+ "cross_version": null,
+ "claimed_vs_measured": {
+  "blame": {
+   "status": "UNTESTED",
+   "why": "the claim names no blame commit"
+  },
+  "fixed_by": {
+   "claimed": "0ec3f048bfc15c8eb9933e8228b847593389da1b",
+   "measured": {
+    "fixed_by^": "INCONCLUSIVE(not_run)",
+    "fixed_by": "NOT_REPRODUCED"
+   },
+   "status": "UNTESTED",
+   "why": "undecided: fixed_by^=INCONCLUSIVE(not_run), fixed_by=NOT_REPRODUCED"
+  },
+  "branches": {
+   "measured": {},
+   "claimed_affected": [],
+   "claimed_unaffected": [],
+   "confirmed": [],
+   "claimed_but_not_reproduced": [],
+   "reproduced_but_not_claimed": [],
+   "claimed_unaffected_but_reproduced": [],
+   "claimed_not_measured": [],
+   "undecided": [],
+   "summary": "claimed no branches; reproduces on 0 of 0 decided",
+   "steering_risk": false,
+   "steering": [],
+   "scope_evidence_class": null
+  },
+  "patches": {
+   "status": "NONE",
+   "why": "the claim carries no patches"
+  }
+ },
+ "extractor_added": [],
+ "statements_without_provenance": [],
+ "not_run": [
+  "verdict fixed_by^: INCONCLUSIVE(not_run)"
+ ],
+ "sandbox": {
+  "backend": "local",
+  "landlock_abi": 11,
+  "limits": {
+   "wall_s": 270.0,
+   "cpu_s": 300,
+   "as_bytes": 8589934592,
+   "rss_bytes": 2147483648,
+   "nproc": 128,
+   "fsize": 1073741824,
+   "nofile": 1024,
+   "out_bytes": 4194304,
+   "disk_bytes": 1073741824,
+   "mem_bytes": 2147483648,
+   "rw_disk_bytes": null
+  }
+ },
+ "wall_s": 29.4,
+ "signature": {
+  "status": "signed",
+  "alg": "hmac-sha256",
+  "key_id": "a553500d9ed1cdb9",
+  "mac": "8b80088ab6fc6c7a503c227f39452f81489108ad1c61ddb27ce065d95e25a59a"
+ }
+}

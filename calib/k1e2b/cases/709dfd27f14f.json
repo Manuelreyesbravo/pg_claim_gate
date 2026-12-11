@@ -1,0 +1,1021 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-709dfd27f14f",
+ "source": {
+  "kind": "git",
+  "commit": "709dfd27f14f07ee87fd9707dc765d0338752b5a",
+  "date": "2026-07-31T15:36:31+12:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix issue with RANGE's DEFAULT partition pruning",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Test partitioning planner code\n--\n\n-- Helper function which can be used for masking out portions of EXPLAIN\n-- ANALYZE which could contain information that's not consistent on all\n-- platforms.\ncreate function explain_analyze(query text) returns setof text\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\nbegin\n    for ln in\n        execute format('explain (analyze, costs off, summary off, timing off, buffers off) %s',\n            query)\n    loop\n        ln := regexp_replace(ln, 'Maximum Storage: \\d+', 'Maximum Storage: N');\n        return next ln;\n    end loop;\nend;\n$$;\n",
+   "\n-- Force generic plans to be used for all prepared statements in this file.\nset plan_cache_mode = force_generic_plan;\n",
+   "\ncreate table lp (a char) partition by list (a);\n",
+   "create table lp_default partition of lp default;\n",
+   "create table lp_ef partition of lp for values in ('e', 'f');\n",
+   "create table lp_ad partition of lp for values in ('a', 'd');\n",
+   "create table lp_bc partition of lp for values in ('b', 'c');\n",
+   "create table lp_g partition of lp for values in ('g');\n",
+   "create table lp_null partition of lp for values in (null);\n",
+   "explain (costs off) select * from lp;\n",
+   "explain (costs off) select * from lp where a > 'a' and a < 'd';\n",
+   "explain (costs off) select * from lp where a > 'a' and a <= 'd';\n",
+   "explain (costs off) select * from lp where a = 'a';\n",
+   "explain (costs off) select * from lp where 'a' = a;\t/* commuted */\nexplain (costs off) select * from lp where a is not null;\n",
+   "explain (costs off) select * from lp where a is null;\n",
+   "explain (costs off) select * from lp where a = 'a' or a = 'c';\n",
+   "explain (costs off) select * from lp where a is not null and (a = 'a' or a = 'c');\n",
+   "explain (costs off) select * from lp where a <> 'g';\n",
+   "explain (costs off) select * from lp where a <> 'a' and a <> 'd';\n",
+   "explain (costs off) select * from lp where a not in ('a', 'd');\n",
+   "\n-- collation matches the partitioning collation, pruning works\ncreate table coll_pruning (a text collate \"C\") partition by list (a);\n",
+   "create table coll_pruning_a partition of coll_pruning for values in ('a');\n",
+   "create table coll_pruning_b partition of coll_pruning for values in ('b');\n",
+   "create table coll_pruning_def partition of coll_pruning default;\n",
+   "explain (costs off) select * from coll_pruning where a collate \"C\" = 'a' collate \"C\";\n",
+   "-- collation doesn't match the partitioning collation, no pruning occurs\nexplain (costs off) select * from coll_pruning where a collate \"POSIX\" = 'a' collate \"POSIX\";\n",
+   "\ncreate table rlp (a int, b varchar) partition by range (a);\n",
+   "create table rlp_default partition of rlp default partition by list (a);\n",
+   "create table rlp_default_default partition of rlp_default default;\n",
+   "create table rlp_default_10 partition of rlp_default for values in (10);\n",
+   "create table rlp_default_30 partition of rlp_default for values in (30);\n",
+   "create table rlp_default_null partition of rlp_default for values in (null);\n",
+   "create table rlp1 partition of rlp for values from (minvalue) to (1);\n",
+   "create table rlp2 partition of rlp for values from (1) to (10);\n",
+   "\ncreate table rlp3 (b varchar, a int) partition by list (b varchar_ops);\n",
+   "create table rlp3_default partition of rlp3 default;\n",
+   "create table rlp3abcd partition of rlp3 for values in ('ab', 'cd');\n",
+   "create table rlp3efgh partition of rlp3 for values in ('ef', 'gh');\n",
+   "create table rlp3nullxy partition of rlp3 for values in (null, 'xy');\n",
+   "alter table rlp attach partition rlp3 for values from (15) to (20);\n",
+   "\ncreate table rlp4 partition of rlp for values from (20) to (30) partition by range (a);\n",
+   "create table rlp4_default partition of rlp4 default;\n",
+   "create table rlp4_1 partition of rlp4 for values from (20) to (25);\n",
+   "create table rlp4_2 partition of rlp4 for values from (25) to (29);\n",
+   "\ncreate table rlp5 partition of rlp for values from (31) to (maxvalue) partition by range (a);\n",
+   "create table rlp5_default partition of rlp5 default;\n",
+   "create table rlp5_1 partition of rlp5 for values from (31) to (40);\n",
+   "\nexplain (costs off) select * from rlp where a < 1;\n",
+   "explain (costs off) select * from rlp where 1 > a;\t/* commuted */\nexplain (costs off) select * from rlp where a <= 1;\n",
+   "explain (costs off) select * from rlp where a = 1;\n",
+   "explain (costs off) select * from rlp where a = 1::bigint;\t\t/* same as above */\nexplain (costs off) select * from rlp where a = 1::numeric;\t\t/* no pruning */\nexplain (costs off) select * from rlp where a <= 10;\n",
+   "explain (costs off) select * from rlp where a > 10;\n",
+   "explain (costs off) select * from rlp where a < 15;\n",
+   "explain (costs off) select * from rlp where a <= 15;\n",
+   "explain (costs off) select * from rlp where a > 15 and b = 'ab';\n",
+   "explain (costs off) select * from rlp where a = 16;\n",
+   "explain (costs off) select * from rlp where a = 16 and b in ('not', 'in', 'here');\n",
+   "explain (costs off) select * from rlp where a = 16 and b < 'ab';\n",
+   "explain (costs off) select * from rlp where a = 16 and b <= 'ab';\n",
+   "explain (costs off) select * from rlp where a = 16 and b is null;\n",
+   "explain (costs off) select * from rlp where a = 16 and b is not null;\n",
+   "explain (costs off) select * from rlp where a is null;\n",
+   "explain (costs off) select * from rlp where a is not null;\n",
+   "explain (costs off) select * from rlp where a > 30;\n",
+   "explain (costs off) select * from rlp where a = 30;\t/* only default is scanned */\nexplain (costs off) select * from rlp where a <= 31;\n",
+   "explain (costs off) select * from rlp where a = 1 or a = 7;\n",
+   "explain (costs off) select * from rlp where a = 1 or b = 'ab';\n",
+   "\nexplain (costs off) select * from rlp where a > 20 and a < 27;\n",
+   "explain (costs off) select * from rlp where a = 29;\n",
+   "explain (costs off) select * from rlp where a >= 29;\n",
+   "explain (costs off) select * from rlp where a < 1 or (a > 20 and a < 25);\n",
+   "\n-- where clause contradicts sub-partition's constraint\nexplain (costs off) select * from rlp where a = 20 or a = 40;\n",
+   "explain (costs off) select * from rlp3 where a = 20;   /* empty */\n\n-- redundant clauses are eliminated\nexplain (costs off) select * from rlp where a > 1 and a = 10;\t/* only default */\nexplain (costs off) select * from rlp where a > 1 and a >=15;\t/* rlp3 onwards, including default */\nexplain (costs off) select * from rlp where a = 1 and a = 3;\t/* empty */\nexplain (costs off) select * from rlp where (a = 1 and a = 3) or (a > 1 and a = 15);\n",
+   "\n-- Test cases for range partitioned tables with IN clauses.\ncreate table rangepart (a int) partition by range (a);\n",
+   "create table rangepart1 partition of rangepart for values from (0) to (10);\n",
+   "create table rangepart2 partition of rangepart for values from (10) to (20);\n",
+   "create table rangepart_def partition of rangepart default;\n",
+   "\n-- Ensure we scan all apart from the default partition\nexplain (costs off) select * from rangepart where a in(5,15);\n",
+   "\n-- Ensure we scan only the default\nexplain (costs off) select * from rangepart where a in(20,21);\n",
+   "\n-- Ensure we scan only the default\nexplain (costs off) select * from rangepart where a in(-1,20);\n",
+   "\n-- Ensure we scan all partitions\nexplain (costs off) select * from rangepart where a is not null and a in(-1,5,15,20);\n",
+   "\ndrop table rangepart;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "partition_prune"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Test partitioning planner code\n--\n-- Helper function which can be used for masking out portions of EXPLAIN\n-- ANALYZE which could contain information that's not consistent on all\n-- platforms.\ncreate function explain_analyze(query text) returns setof text\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\nbegin\n    for ln in\n        execute format('explain (analyze, costs off, summary off, timing off, buffers off) %s',\n            query)\n    loop\n        ln := regexp_replace(ln, 'Maximum Storage: \\d+', 'Maximum Storage: N');\n        return next ln;\n    end loop;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- Force generic plans to be used for all prepared statements in this file.\nset plan_cache_mode = force_generic_plan;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "create table lp (a char) partition by list (a);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "create table lp_default partition of lp default;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "create table lp_ef partition of lp for values in ('e', 'f');\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "create table lp_ad partition of lp for values in ('a', 'd');\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "create table lp_bc partition of lp for values in ('b', 'c');\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "create table lp_g partition of lp for values in ('g');\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "create table lp_null partition of lp for values in (null);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "explain (costs off) select * from lp;\n            QUERY PLAN             \n-----------------------------------\n Append\n   ->  Seq Scan on lp_ad lp_1\n   ->  Seq Scan on lp_bc lp_2\n   ->  Seq Scan on lp_ef lp_3\n   ->  Seq Scan on lp_g lp_4\n   ->  Seq Scan on lp_null lp_5\n   ->  Seq Scan on lp_default lp_6\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "explain (costs off) select * from lp where a > 'a' and a < 'd';\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Append\n   ->  Seq Scan on lp_bc lp_1\n         Filter: ((a > 'a'::bpchar) AND (a < 'd'::bpchar))\n   ->  Seq Scan on lp_default lp_2\n         Filter: ((a > 'a'::bpchar) AND (a < 'd'::bpchar))\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "explain (costs off) select * from lp where a > 'a' and a <= 'd';\n                         QUERY PLAN                         \n------------------------------------------------------------\n Append\n   ->  Seq Scan on lp_ad lp_1\n         Filter: ((a > 'a'::bpchar) AND (a <= 'd'::bpchar))\n   ->  Seq Scan on lp_bc lp_2\n         Filter: ((a > 'a'::bpchar) AND (a <= 'd'::bpchar))\n   ->  Seq Scan on lp_default lp_3\n         Filter: ((a > 'a'::bpchar) AND (a <= 'd'::bpchar))\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "explain (costs off) select * from lp where a = 'a';\n         QUERY PLAN          \n-----------------------------\n Seq Scan on lp_ad lp\n   Filter: (a = 'a'::bpchar)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "explain (costs off) select * from lp where 'a' = a;\t/* commuted */\n         QUERY PLAN          \n-----------------------------\n Seq Scan on lp_ad lp\n   Filter: ('a'::bpchar = a)\n(2 rows)\n\nexplain (costs off) select * from lp where a is not null;\n            QUERY PLAN             \n-----------------------------------\n Append\n   ->  Seq Scan on lp_ad lp_1\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on lp_bc lp_2\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on lp_ef lp_3\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on lp_g lp_4\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on lp_default lp_5\n         Filter: (a IS NOT NULL)\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "explain (costs off) select * from lp where a is null;\n       QUERY PLAN       \n------------------------\n Seq Scan on lp_null lp\n   Filter: (a IS NULL)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "explain (costs off) select * from lp where a = 'a' or a = 'c';\n                        QUERY PLAN                        \n----------------------------------------------------------\n Append\n   ->  Seq Scan on lp_ad lp_1\n         Filter: ((a = 'a'::bpchar) OR (a = 'c'::bpchar))\n   ->  Seq Scan on lp_bc lp_2\n         Filter: ((a = 'a'::bpchar) OR (a = 'c'::bpchar))\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "explain (costs off) select * from lp where a is not null and (a = 'a' or a = 'c');\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n Append\n   ->  Seq Scan on lp_ad lp_1\n         Filter: ((a IS NOT NULL) AND ((a = 'a'::bpchar) OR (a = 'c'::bpchar)))\n   ->  Seq Scan on lp_bc lp_2\n         Filter: ((a IS NOT NULL) AND ((a = 'a'::bpchar) OR (a = 'c'::bpchar)))\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "explain (costs off) select * from lp where a <> 'g';\n             QUERY PLAN             \n------------------------------------\n Append\n   ->  Seq Scan on lp_ad lp_1\n         Filter: (a <> 'g'::bpchar)\n   ->  Seq Scan on lp_bc lp_2\n         Filter: (a <> 'g'::bpchar)\n   ->  Seq Scan on lp_ef lp_3\n         Filter: (a <> 'g'::bpchar)\n   ->  Seq Scan on lp_default lp_4\n         Filter: (a <> 'g'::bpchar)\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "explain (costs off) select * from lp where a <> 'a' and a <> 'd';\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Append\n   ->  Seq Scan on lp_bc lp_1\n         Filter: ((a <> 'a'::bpchar) AND (a <> 'd'::bpchar))\n   ->  Seq Scan on lp_ef lp_2\n         Filter: ((a <> 'a'::bpchar) AND (a <> 'd'::bpchar))\n   ->  Seq Scan on lp_g lp_3\n         Filter: ((a <> 'a'::bpchar) AND (a <> 'd'::bpchar))\n   ->  Seq Scan on lp_default lp_4\n         Filter: ((a <> 'a'::bpchar) AND (a <> 'd'::bpchar))\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "explain (costs off) select * from lp where a not in ('a', 'd');\n                   QUERY PLAN                   \n------------------------------------------------\n Append\n   ->  Seq Scan on lp_bc lp_1\n         Filter: (a <> ALL ('{a,d}'::bpchar[]))\n   ->  Seq Scan on lp_ef lp_2\n         Filter: (a <> ALL ('{a,d}'::bpchar[]))\n   ->  Seq Scan on lp_g lp_3\n         Filter: (a <> ALL ('{a,d}'::bpchar[]))\n   ->  Seq Scan on lp_default lp_4\n         Filter: (a <> ALL ('{a,d}'::bpchar[]))\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- collation matches the partitioning collation, pruning works\ncreate table coll_pruning (a text collate \"C\") partition by list (a);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "create table coll_pruning_a partition of coll_pruning for values in ('a');\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "create table coll_pruning_b partition of coll_pruning for values in ('b');\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "create table coll_pruning_def partition of coll_pruning default;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "explain (costs off) select * from coll_pruning where a collate \"C\" = 'a' collate \"C\";\n               QUERY PLAN                \n-----------------------------------------\n Seq Scan on coll_pruning_a coll_pruning\n   Filter: (a = 'a'::text COLLATE \"C\")\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- collation doesn't match the partitioning collation, no pruning occurs\nexplain (costs off) select * from coll_pruning where a collate \"POSIX\" = 'a' collate \"POSIX\";\n                       QUERY PLAN                        \n---------------------------------------------------------\n Append\n   ->  Seq Scan on coll_pruning_a coll_pruning_1\n         Filter: ((a)::text = 'a'::text COLLATE \"POSIX\")\n   ->  Seq Scan on coll_pruning_b coll_pruning_2\n         Filter: ((a)::text = 'a'::text COLLATE \"POSIX\")\n   ->  Seq Scan on coll_pruning_def coll_pruning_3\n         Filter: ((a)::text = 'a'::text COLLATE \"POSIX\")\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "create table rlp (a int, b varchar) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "create table rlp_default partition of rlp default partition by list (a);\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "create table rlp_default_default partition of rlp_default default;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "create table rlp_default_10 partition of rlp_default for values in (10);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "create table rlp_default_30 partition of rlp_default for values in (30);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "create table rlp_default_null partition of rlp_default for values in (null);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "create table rlp1 partition of rlp for values from (minvalue) to (1);\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "create table rlp2 partition of rlp for values from (1) to (10);\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "create table rlp3 (b varchar, a int) partition by list (b varchar_ops);\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "create table rlp3_default partition of rlp3 default;\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "create table rlp3abcd partition of rlp3 for values in ('ab', 'cd');\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "create table rlp3efgh partition of rlp3 for values in ('ef', 'gh');\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "create table rlp3nullxy partition of rlp3 for values in (null, 'xy');\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "alter table rlp attach partition rlp3 for values from (15) to (20);\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "create table rlp4 partition of rlp for values from (20) to (30) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "create table rlp4_default partition of rlp4 default;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "create table rlp4_1 partition of rlp4 for values from (20) to (25);\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "create table rlp4_2 partition of rlp4 for values from (25) to (29);\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "create table rlp5 partition of rlp for values from (31) to (maxvalue) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "create table rlp5_default partition of rlp5 default;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "create table rlp5_1 partition of rlp5 for values from (31) to (40);\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "explain (costs off) select * from rlp where a < 1;\n      QUERY PLAN      \n----------------------\n Seq Scan on rlp1 rlp\n   Filter: (a < 1)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "explain (costs off) select * from rlp where 1 > a;\t/* commuted */\n      QUERY PLAN      \n----------------------\n Seq Scan on rlp1 rlp\n   Filter: (1 > a)\n(2 rows)\n\nexplain (costs off) select * from rlp where a <= 1;\n          QUERY PLAN          \n------------------------------\n Append\n   ->  Seq Scan on rlp1 rlp_1\n         Filter: (a <= 1)\n   ->  Seq Scan on rlp2 rlp_2\n         Filter: (a <= 1)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "explain (costs off) select * from rlp where a = 1;\n      QUERY PLAN      \n----------------------\n Seq Scan on rlp2 rlp\n   Filter: (a = 1)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "explain (costs off) select * from rlp where a = 1::bigint;\t\t/* same as above */\n         QUERY PLAN          \n-----------------------------\n Seq Scan on rlp2 rlp\n   Filter: (a = '1'::bigint)\n(2 rows)\n\nexplain (costs off) select * from rlp where a = 1::numeric;\t\t/* no pruning */\n                  QUERY PLAN                   \n-----------------------------------------------\n Append\n   ->  Seq Scan on rlp1 rlp_1\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp2 rlp_2\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp3abcd rlp_3\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp3efgh rlp_4\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp3nullxy rlp_5\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp3_default rlp_6\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp4_1 rlp_7\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp4_2 rlp_8\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp4_default rlp_9\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp5_1 rlp_10\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp5_default rlp_11\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp_default_10 rlp_12\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp_default_30 rlp_13\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp_default_null rlp_14\n         Filter: ((a)::numeric = '1'::numeric)\n   ->  Seq Scan on rlp_default_default rlp_15\n         Filter: ((a)::numeric = '1'::numeric)\n(31 rows)\n\nexplain (costs off) select * from rlp where a <= 10;\n                 QUERY PLAN                  \n---------------------------------------------\n Append\n   ->  Seq Scan on rlp1 rlp_1\n         Filter: (a <= 10)\n   ->  Seq Scan on rlp2 rlp_2\n         Filter: (a <= 10)\n   ->  Seq Scan on rlp_default_10 rlp_3\n         Filter: (a <= 10)\n   ->  Seq Scan on rlp_default_default rlp_4\n         Filter: (a <= 10)\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "explain (costs off) select * from rlp where a > 10;\n                  QUERY PLAN                  \n----------------------------------------------\n Append\n   ->  Seq Scan on rlp3abcd rlp_1\n         Filter: (a > 10)\n   ->  Seq Scan on rlp3efgh rlp_2\n         Filter: (a > 10)\n   ->  Seq Scan on rlp3nullxy rlp_3\n         Filter: (a > 10)\n   ->  Seq Scan on rlp3_default rlp_4\n         Filter: (a > 10)\n   ->  Seq Scan on rlp4_1 rlp_5\n         Filter: (a > 10)\n   ->  Seq Scan on rlp4_2 rlp_6\n         Filter: (a > 10)\n   ->  Seq Scan on rlp4_default rlp_7\n         Filter: (a > 10)\n   ->  Seq Scan on rlp5_1 rlp_8\n         Filter: (a > 10)\n   ->  Seq Scan on rlp5_default rlp_9\n         Filter: (a > 10)\n   ->  Seq Scan on rlp_default_30 rlp_10\n         Filter: (a > 10)\n   ->  Seq Scan on rlp_default_default rlp_11\n         Filter: (a > 10)\n(23 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "explain (costs off) select * from rlp where a < 15;\n                 QUERY PLAN                  \n---------------------------------------------\n Append\n   ->  Seq Scan on rlp1 rlp_1\n         Filter: (a < 15)\n   ->  Seq Scan on rlp2 rlp_2\n         Filter: (a < 15)\n   ->  Seq Scan on rlp_default_10 rlp_3\n         Filter: (a < 15)\n   ->  Seq Scan on rlp_default_default rlp_4\n         Filter: (a < 15)\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "explain (costs off) select * from rlp where a <= 15;\n                 QUERY PLAN                  \n---------------------------------------------\n Append\n   ->  Seq Scan on rlp1 rlp_1\n         Filter: (a <= 15)\n   ->  Seq Scan on rlp2 rlp_2\n         Filter: (a <= 15)\n   ->  Seq Scan on rlp3abcd rlp_3\n         Filter: (a <= 15)\n   ->  Seq Scan on rlp3efgh rlp_4\n         Filter: (a <= 15)\n   ->  Seq Scan on rlp3nullxy rlp_5\n         Filter: (a <= 15)\n   ->  Seq Scan on rlp3_default rlp_6\n         Filter: (a <= 15)\n   ->  Seq Scan on rlp_default_10 rlp_7\n         Filter: (a <= 15)\n   ->  Seq Scan on rlp_default_default rlp_8\n         Filter: (a <= 15)\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "explain (costs off) select * from rlp where a > 15 and b = 'ab';\n                       QUERY PLAN                        \n---------------------------------------------------------\n Append\n   ->  Seq Scan on rlp3abcd rlp_1\n         Filter: ((a > 15) AND ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp4_1 rlp_2\n         Filter: ((a > 15) AND ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp4_2 rlp_3\n         Filter: ((a > 15) AND ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp4_default rlp_4\n         Filter: ((a > 15) AND ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp5_1 rlp_5\n         Filter: ((a > 15) AND ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp5_default rlp_6\n         Filter: ((a > 15) AND ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp_default_30 rlp_7\n         Filter: ((a > 15) AND ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp_default_default rlp_8\n         Filter: ((a > 15) AND ((b)::text = 'ab'::text))\n(17 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "explain (costs off) select * from rlp where a = 16;\n              QUERY PLAN              \n--------------------------------------\n Append\n   ->  Seq Scan on rlp3abcd rlp_1\n         Filter: (a = 16)\n   ->  Seq Scan on rlp3efgh rlp_2\n         Filter: (a = 16)\n   ->  Seq Scan on rlp3nullxy rlp_3\n         Filter: (a = 16)\n   ->  Seq Scan on rlp3_default rlp_4\n         Filter: (a = 16)\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "explain (costs off) select * from rlp where a = 16 and b in ('not', 'in', 'here');\n                              QUERY PLAN                              \n----------------------------------------------------------------------\n Seq Scan on rlp3_default rlp\n   Filter: ((a = 16) AND ((b)::text = ANY ('{not,in,here}'::text[])))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "explain (costs off) select * from rlp where a = 16 and b < 'ab';\n                    QUERY PLAN                     \n---------------------------------------------------\n Seq Scan on rlp3_default rlp\n   Filter: (((b)::text < 'ab'::text) AND (a = 16))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "explain (costs off) select * from rlp where a = 16 and b <= 'ab';\n                        QUERY PLAN                        \n----------------------------------------------------------\n Append\n   ->  Seq Scan on rlp3abcd rlp_1\n         Filter: (((b)::text <= 'ab'::text) AND (a = 16))\n   ->  Seq Scan on rlp3_default rlp_2\n         Filter: (((b)::text <= 'ab'::text) AND (a = 16))\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "explain (costs off) select * from rlp where a = 16 and b is null;\n              QUERY PLAN              \n--------------------------------------\n Seq Scan on rlp3nullxy rlp\n   Filter: ((b IS NULL) AND (a = 16))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "explain (costs off) select * from rlp where a = 16 and b is not null;\n                   QUERY PLAN                   \n------------------------------------------------\n Append\n   ->  Seq Scan on rlp3abcd rlp_1\n         Filter: ((b IS NOT NULL) AND (a = 16))\n   ->  Seq Scan on rlp3efgh rlp_2\n         Filter: ((b IS NOT NULL) AND (a = 16))\n   ->  Seq Scan on rlp3nullxy rlp_3\n         Filter: ((b IS NOT NULL) AND (a = 16))\n   ->  Seq Scan on rlp3_default rlp_4\n         Filter: ((b IS NOT NULL) AND (a = 16))\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "explain (costs off) select * from rlp where a is null;\n            QUERY PLAN            \n----------------------------------\n Seq Scan on rlp_default_null rlp\n   Filter: (a IS NULL)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "explain (costs off) select * from rlp where a is not null;\n                  QUERY PLAN                  \n----------------------------------------------\n Append\n   ->  Seq Scan on rlp1 rlp_1\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp2 rlp_2\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp3abcd rlp_3\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp3efgh rlp_4\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp3nullxy rlp_5\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp3_default rlp_6\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp4_1 rlp_7\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp4_2 rlp_8\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp4_default rlp_9\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp5_1 rlp_10\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp5_default rlp_11\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp_default_10 rlp_12\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp_default_30 rlp_13\n         Filter: (a IS NOT NULL)\n   ->  Seq Scan on rlp_default_default rlp_14\n         Filter: (a IS NOT NULL)\n(29 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "explain (costs off) select * from rlp where a > 30;\n                 QUERY PLAN                  \n---------------------------------------------\n Append\n   ->  Seq Scan on rlp5_1 rlp_1\n         Filter: (a > 30)\n   ->  Seq Scan on rlp5_default rlp_2\n         Filter: (a > 30)\n   ->  Seq Scan on rlp_default_default rlp_3\n         Filter: (a > 30)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "explain (costs off) select * from rlp where a = 30;\t/* only default is scanned */\n           QUERY PLAN           \n--------------------------------\n Seq Scan on rlp_default_30 rlp\n   Filter: (a = 30)\n(2 rows)\n\nexplain (costs off) select * from rlp where a <= 31;\n                  QUERY PLAN                  \n----------------------------------------------\n Append\n   ->  Seq Scan on rlp1 rlp_1\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp2 rlp_2\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp3abcd rlp_3\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp3efgh rlp_4\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp3nullxy rlp_5\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp3_default rlp_6\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp4_1 rlp_7\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp4_2 rlp_8\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp4_default rlp_9\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp5_1 rlp_10\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp_default_10 rlp_11\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp_default_30 rlp_12\n         Filter: (a <= 31)\n   ->  Seq Scan on rlp_default_default rlp_13\n         Filter: (a <= 31)\n(27 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "explain (costs off) select * from rlp where a = 1 or a = 7;\n           QUERY PLAN           \n--------------------------------\n Seq Scan on rlp2 rlp\n   Filter: ((a = 1) OR (a = 7))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "explain (costs off) select * from rlp where a = 1 or b = 'ab';\n                      QUERY PLAN                       \n-------------------------------------------------------\n Append\n   ->  Seq Scan on rlp1 rlp_1\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp2 rlp_2\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp3abcd rlp_3\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp4_1 rlp_4\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp4_2 rlp_5\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp4_default rlp_6\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp5_1 rlp_7\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp5_default rlp_8\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp_default_10 rlp_9\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp_default_30 rlp_10\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp_default_null rlp_11\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n   ->  Seq Scan on rlp_default_default rlp_12\n         Filter: ((a = 1) OR ((b)::text = 'ab'::text))\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "explain (costs off) select * from rlp where a > 20 and a < 27;\n               QUERY PLAN                \n-----------------------------------------\n Append\n   ->  Seq Scan on rlp4_1 rlp_1\n         Filter: ((a > 20) AND (a < 27))\n   ->  Seq Scan on rlp4_2 rlp_2\n         Filter: ((a > 20) AND (a < 27))\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "explain (costs off) select * from rlp where a = 29;\n          QUERY PLAN          \n------------------------------\n Seq Scan on rlp4_default rlp\n   Filter: (a = 29)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "explain (costs off) select * from rlp where a >= 29;\n                 QUERY PLAN                  \n---------------------------------------------\n Append\n   ->  Seq Scan on rlp4_default rlp_1\n         Filter: (a >= 29)\n   ->  Seq Scan on rlp5_1 rlp_2\n         Filter: (a >= 29)\n   ->  Seq Scan on rlp5_default rlp_3\n         Filter: (a >= 29)\n   ->  Seq Scan on rlp_default_30 rlp_4\n         Filter: (a >= 29)\n   ->  Seq Scan on rlp_default_default rlp_5\n         Filter: (a >= 29)\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "explain (costs off) select * from rlp where a < 1 or (a > 20 and a < 25);\n                      QUERY PLAN                      \n------------------------------------------------------\n Append\n   ->  Seq Scan on rlp1 rlp_1\n         Filter: ((a < 1) OR ((a > 20) AND (a < 25)))\n   ->  Seq Scan on rlp4_1 rlp_2\n         Filter: ((a < 1) OR ((a > 20) AND (a < 25)))\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "-- where clause contradicts sub-partition's constraint\nexplain (costs off) select * from rlp where a = 20 or a = 40;\n               QUERY PLAN               \n----------------------------------------\n Append\n   ->  Seq Scan on rlp4_1 rlp_1\n         Filter: ((a = 20) OR (a = 40))\n   ->  Seq Scan on rlp5_default rlp_2\n         Filter: ((a = 20) OR (a = 40))\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "explain (costs off) select * from rlp3 where a = 20;   /* empty */\n        QUERY PLAN        \n--------------------------\n Result\n   Replaces: Scan on rlp3\n   One-Time Filter: false\n(3 rows)\n\n-- redundant clauses are eliminated\nexplain (costs off) select * from rlp where a > 1 and a = 10;\t/* only default */\n            QUERY PLAN            \n----------------------------------\n Seq Scan on rlp_default_10 rlp\n   Filter: ((a > 1) AND (a = 10))\n(2 rows)\n\nexplain (costs off) select * from rlp where a > 1 and a >=15;\t/* rlp3 onwards, including default */\n                  QUERY PLAN                  \n----------------------------------------------\n Append\n   ->  Seq Scan on rlp3abcd rlp_1\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp3efgh rlp_2\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp3nullxy rlp_3\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp3_default rlp_4\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp4_1 rlp_5\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp4_2 rlp_6\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp4_default rlp_7\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp5_1 rlp_8\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp5_default rlp_9\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp_default_30 rlp_10\n         Filter: ((a > 1) AND (a >= 15))\n   ->  Seq Scan on rlp_default_default rlp_11\n         Filter: ((a > 1) AND (a >= 15))\n(23 rows)\n\nexplain (costs off) select * from rlp where a = 1 and a = 3;\t/* empty */\n        QUERY PLAN        \n--------------------------\n Result\n   Replaces: Scan on rlp\n   One-Time Filter: false\n(3 rows)\n\nexplain (costs off) select * from rlp where (a = 1 and a = 3) or (a > 1 and a = 15);\n                            QUERY PLAN                             \n-------------------------------------------------------------------\n Append\n   ->  Seq Scan on rlp2 rlp_1\n         Filter: (((a = 1) AND (a = 3)) OR ((a > 1) AND (a = 15)))\n   ->  Seq Scan on rlp3abcd rlp_2\n         Filter: (((a = 1) AND (a = 3)) OR ((a > 1) AND (a = 15)))\n   ->  Seq Scan on rlp3efgh rlp_3\n         Filter: (((a = 1) AND (a = 3)) OR ((a > 1) AND (a = 15)))\n   ->  Seq Scan on rlp3nullxy rlp_4\n         Filter: (((a = 1) AND (a = 3)) OR ((a > 1) AND (a = 15)))\n   ->  Seq Scan on rlp3_default rlp_5\n         Filter: (((a = 1) AND (a = 3)) OR ((a > 1) AND (a = 15)))\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "-- Test cases for range partitioned tables with IN clauses.\ncreate table rangepart (a int) partition by range (a);\n",
+    "judged": true
+   },
+   {
+    "step": 74,
+    "expected": "create table rangepart1 partition of rangepart for values from (0) to (10);\n",
+    "judged": true
+   },
+   {
+    "step": 75,
+    "expected": "create table rangepart2 partition of rangepart for values from (10) to (20);\n",
+    "judged": true
+   },
+   {
+    "step": 76,
+    "expected": "create table rangepart_def partition of rangepart default;\n",
+    "judged": true
+   },
+   {
+    "step": 77,
+    "expected": "-- Ensure we scan all apart from the default partition\nexplain (costs off) select * from rangepart where a in(5,15);\n                   QUERY PLAN                    \n-------------------------------------------------\n Append\n   ->  Seq Scan on rangepart1 rangepart_1\n         Filter: (a = ANY ('{5,15}'::integer[]))\n   ->  Seq Scan on rangepart2 rangepart_2\n         Filter: (a = ANY ('{5,15}'::integer[]))\n(5 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 78,
+    "expected": "-- Ensure we scan only the default\nexplain (costs off) select * from rangepart where a in(20,21);\n                 QUERY PLAN                 \n--------------------------------------------\n Seq Scan on rangepart_def rangepart\n   Filter: (a = ANY ('{20,21}'::integer[]))\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 79,
+    "expected": "-- Ensure we scan only the default\nexplain (costs off) select * from rangepart where a in(-1,20);\n                 QUERY PLAN                 \n--------------------------------------------\n Seq Scan on rangepart_def rangepart\n   Filter: (a = ANY ('{-1,20}'::integer[]))\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 80,
+    "expected": "-- Ensure we scan all partitions\nexplain (costs off) select * from rangepart where a is not null and a in(-1,5,15,20);\n                                 QUERY PLAN                                  \n-----------------------------------------------------------------------------\n Append\n   ->  Seq Scan on rangepart1 rangepart_1\n         Filter: ((a IS NOT NULL) AND (a = ANY ('{-1,5,15,20}'::integer[])))\n   ->  Seq Scan on rangepart2 rangepart_2\n         Filter: ((a IS NOT NULL) AND (a = ANY ('{-1,5,15,20}'::integer[])))\n   ->  Seq Scan on rangepart_def rangepart_3\n         Filter: ((a IS NOT NULL) AND (a = ANY ('{-1,5,15,20}'::integer[])))\n(7 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 81,
+    "expected": "drop table rangepart;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "709dfd27f14f07ee87fd9707dc765d0338752b5a",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Test partitioning planner code\n--\n\n-- Helper function which can be used for masking out portions of EXPLAIN\n-- ANALYZE which could contain information that's not consistent on all\n-- platforms.\ncreate function explain_analyze(query text) returns setof text\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\nbegin\n    for ln in\n        execute format('explain (analyze, costs off, summary off, timing off, buffers off) %s',\n            query)\n    loop\n        ln := regexp_replace(ln, 'Maximum Storage: \\d+', 'Maximum Storage: N');\n        return next ln;\n    end loop;\nend;\n$$;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- Force generic plans to be used for all prepared statements in this file.\nset plan_cache_mode = force_generic_plan;\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\ncreate table lp (a char) partition by list (a);\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "create table lp_default partition of lp default;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "create table lp_ef partition of lp for values in ('e', 'f');\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "create table lp_ad partition of lp for values in ('a', 'd');\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "create table lp_bc partition of lp for values in ('b', 'c');\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "create table lp_g partition of lp for values in ('g');\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "create table lp_null partition of lp for values in (null);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "explain (costs off) select * from lp;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "explain (costs off) select * from lp where a > 'a' and a < 'd';\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "explain (costs off) select * from lp where a > 'a' and a <= 'd';\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "explain (costs off) select * from lp where a = 'a';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "explain (costs off) select * from lp where 'a' = a;\t/* commuted */\nexplain (costs off) select * from lp where a is not null;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "explain (costs off) select * from lp where a is null;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "explain (costs off) select * from lp where a = 'a' or a = 'c';\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "explain (costs off) select * from lp where a is not null and (a = 'a' or a = 'c');\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "explain (costs off) select * from lp where a <> 'g';\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "explain (costs off) select * from lp where a <> 'a' and a <> 'd';\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "explain (costs off) select * from lp where a not in ('a', 'd');\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\n-- collation matches the partitioning collation, pruning works\ncreate table coll_pruning (a text collate \"C\") partition by list (a);\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "create table coll_pruning_a partition of coll_pruning for values in ('a');\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "create table coll_pruning_b partition of coll_pruning for values in ('b');\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "create table coll_pruning_def partition of coll_pruning default;\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "explain (costs off) select * from coll_pruning where a collate \"C\" = 'a' collate \"C\";\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "-- collation doesn't match the partitioning collation, no pruning occurs\nexplain (costs off) select * from coll_pruning where a collate \"POSIX\" = 'a' collate \"POSIX\";\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\ncreate table rlp (a int, b varchar) partition by range (a);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "create table rlp_default partition of rlp default partition by list (a);\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "create table rlp_default_default partition of rlp_default default;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "create table rlp_default_10 partition of rlp_default for values in (10);\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "create table rlp_default_30 partition of rlp_default for values in (30);\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "create table rlp_default_null partition of rlp_default for values in (null);\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "create table rlp1 partition of rlp for values from (minvalue) to (1);\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "create table rlp2 partition of rlp for values from (1) to (10);\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\ncreate table rlp3 (b varchar, a int) partition by list (b varchar_ops);\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "create table rlp3_default partition of rlp3 default;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "create table rlp3abcd partition of rlp3 for values in ('ab', 'cd');\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "create table rlp3efgh partition of rlp3 for values in ('ef', 'gh');\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "create table rlp3nullxy partition of rlp3 for values in (null, 'xy');\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "alter table rlp attach partition rlp3 for values from (15) to (20);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\ncreate table rlp4 partition of rlp for values from (20) to (30) partition by range (a);\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "create table rlp4_default partition of rlp4 default;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "create table rlp4_1 partition of rlp4 for values from (20) to (25);\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "create table rlp4_2 partition of rlp4 for values from (25) to (29);\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\ncreate table rlp5 partition of rlp for values from (31) to (maxvalue) partition by range (a);\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "create table rlp5_default partition of rlp5 default;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "create table rlp5_1 partition of rlp5 for values from (31) to (40);\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nexplain (costs off) select * from rlp where a < 1;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "explain (costs off) select * from rlp where 1 > a;\t/* commuted */\nexplain (costs off) select * from rlp where a <= 1;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "explain (costs off) select * from rlp where a = 1;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "explain (costs off) select * from rlp where a = 1::bigint;\t\t/* same as above */\nexplain (costs off) select * from rlp where a = 1::numeric;\t\t/* no pruning */\nexplain (costs off) select * from rlp where a <= 10;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "explain (costs off) select * from rlp where a > 10;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "explain (costs off) select * from rlp where a < 15;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "explain (costs off) select * from rlp where a <= 15;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "explain (costs off) select * from rlp where a > 15 and b = 'ab';\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "explain (costs off) select * from rlp where a = 16;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "explain (costs off) select * from rlp where a = 16 and b in ('not', 'in', 'here');\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "explain (costs off) select * from rlp where a = 16 and b < 'ab';\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "explain (costs off) select * from rlp where a = 16 and b <= 'ab';\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "explain (costs off) select * from rlp where a = 16 and b is null;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "explain (costs off) select * from rlp where a = 16 and b is not null;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "explain (costs off) select * from rlp where a is null;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "explain (costs off) select * from rlp where a is not null;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "explain (costs off) select * from rlp where a > 30;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "explain (costs off) select * from rlp where a = 30;\t/* only default is scanned */\nexplain (costs off) select * from rlp where a <= 31;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "explain (costs off) select * from rlp where a = 1 or a = 7;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "explain (costs off) select * from rlp where a = 1 or b = 'ab';\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nexplain (costs off) select * from rlp where a > 20 and a < 27;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "explain (costs off) select * from rlp where a = 29;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "explain (costs off) select * from rlp where a >= 29;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "explain (costs off) select * from rlp where a < 1 or (a > 20 and a < 25);\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- where clause contradicts sub-partition's constraint\nexplain (costs off) select * from rlp where a = 20 or a = 40;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "explain (costs off) select * from rlp3 where a = 20;   /* empty */\n\n-- redundant clauses are eliminated\nexplain (costs off) select * from rlp where a > 1 and a = 10;\t/* only default */\nexplain (costs off) select * from rlp where a > 1 and a >=15;\t/* rlp3 onwards, including default */\nexplain (costs off) select * from rlp where a = 1 and a = 3;\t/* empty */\nexplain (costs off) select * from rlp where (a = 1 and a = 3) or (a > 1 and a = 15);\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\n-- Test cases for range partitioned tables with IN clauses.\ncreate table rangepart (a int) partition by range (a);\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "create table rangepart1 partition of rangepart for values from (0) to (10);\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "create table rangepart2 partition of rangepart for values from (10) to (20);\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "create table rangepart_def partition of rangepart default;\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n-- Ensure we scan all apart from the default partition\nexplain (costs off) select * from rangepart where a in(5,15);\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- Ensure we scan only the default\nexplain (costs off) select * from rangepart where a in(20,21);\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\n-- Ensure we scan only the default\nexplain (costs off) select * from rangepart where a in(-1,20);\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n-- Ensure we scan all partitions\nexplain (costs off) select * from rangepart where a is not null and a in(-1,5,15,20);\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\ndrop table rangepart;\n",
+   "offset": 138
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/partition_prune.out\", \"first_judged_line\": 120, \"judged_steps\": [73, 74, 75, 76, 77, 78, 79, 80, 81], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"1e8714207edc9cebbf1fe2a1f6964e2985b32e937d99e3874a05e712ba5bd80b\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 139], \"test_file\": \"src/test/regress/sql/partition_prune.sql\", \"unechoed_steps\": []}"
+}

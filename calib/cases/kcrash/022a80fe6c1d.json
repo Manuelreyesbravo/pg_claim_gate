@@ -1,0 +1,674 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kcrash-022a80fe6c1d",
+ "source": {
+  "kind": "git",
+  "commit": "022a80fe6c1d82f7777bd52f9d3e5f9952533109",
+  "date": "2026-10-26T11:32:04+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "crash: Don't build child-join EC members that reference outside rels",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- PARTITION_JOIN\n-- Test partitionwise join between partitioned tables\n--\n\n-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join to true;\n",
+   "\n--\n-- partitioned by a single column\n--\nCREATE TABLE prt1 (a int, b int, c varchar) PARTITION BY RANGE(a);\n",
+   "CREATE TABLE prt1_p1 PARTITION OF prt1 FOR VALUES FROM (0) TO (250);\n",
+   "CREATE TABLE prt1_p3 PARTITION OF prt1 FOR VALUES FROM (500) TO (600);\n",
+   "CREATE TABLE prt1_p2 PARTITION OF prt1 FOR VALUES FROM (250) TO (500);\n",
+   "INSERT INTO prt1 SELECT i, i % 25, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 2 = 0;\n",
+   "CREATE INDEX iprt1_p1_a on prt1_p1(a);\n",
+   "CREATE INDEX iprt1_p2_a on prt1_p2(a);\n",
+   "CREATE INDEX iprt1_p3_a on prt1_p3(a);\n",
+   "ANALYZE prt1;\n",
+   "\nCREATE TABLE prt2 (a int, b int, c varchar) PARTITION BY RANGE(b);\n",
+   "CREATE TABLE prt2_p1 PARTITION OF prt2 FOR VALUES FROM (0) TO (250);\n",
+   "CREATE TABLE prt2_p2 PARTITION OF prt2 FOR VALUES FROM (250) TO (500);\n",
+   "CREATE TABLE prt2_p3 PARTITION OF prt2 FOR VALUES FROM (500) TO (600);\n",
+   "INSERT INTO prt2 SELECT i % 25, i, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 3 = 0;\n",
+   "CREATE INDEX iprt2_p1_b on prt2_p1(b);\n",
+   "CREATE INDEX iprt2_p2_b on prt2_p2(b);\n",
+   "CREATE INDEX iprt2_p3_b on prt2_p3(b);\n",
+   "ANALYZE prt2;\n",
+   "\n-- inner join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- inner join with partially-redundant join clauses\n-- (avoid a mergejoin, because the planner thinks that a non-partitionwise\n-- merge join is the cheapest plan, and we want to test a partitionwise join)\nBEGIN;\n",
+   "SET LOCAL enable_mergejoin = false;\n",
+   "EXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n",
+   "COMMIT;\n",
+   "\n-- left outer join, 3-way\nEXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n",
+   "SELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n",
+   "\n-- left outer join, with whole-row reference; partitionwise join does not apply\nEXPLAIN (COSTS OFF)\nSELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- right outer join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- full outer join, with placeholder vars\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n",
+   "\n-- Join with pruned partitions from joining relations\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "\n-- Semi-join\nEXPLAIN (COSTS OFF)\nSELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n",
+   "SELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n",
+   "\n-- Anti-join with aggregates\nEXPLAIN (COSTS OFF)\nSELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n",
+   "SELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n",
+   "\n-- lateral reference\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n",
+   "SELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n",
+   "SELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.a) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n",
+   "\n-- lateral reference in sample scan\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 JOIN LATERAL\n\t\t\t  (SELECT * FROM prt1 t2 TABLESAMPLE SYSTEM (t1.a) REPEATABLE(t1.b)) s\n\t\t\t  ON t1.a = s.a;\n",
+   "\n-- lateral reference in scan's restriction clauses\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n",
+   "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n",
+   "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n",
+   "\n-- bug with inadequate sort key representation\nSET enable_partitionwise_aggregate TO true;\n",
+   "SET enable_hashjoin TO false;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n",
+   "SELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n",
+   "\nRESET enable_partitionwise_aggregate;\n",
+   "RESET enable_hashjoin;\n",
+   "\n-- bug with PlaceHolderVars supplied as nestloop params by a child join\nSET enable_hashjoin TO false;\n",
+   "SET enable_mergejoin TO false;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 LEFT JOIN\n  (SELECT b, COALESCE(c, 'x') AS c FROM prt2 WHERE a = 0) t2 ON t1.a = t2.b\n  WHERE t1.c = t2.c ORDER BY t1.a, t2.b;\n",
+   "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 LEFT JOIN\n  (SELECT b, COALESCE(c, 'x') AS c FROM prt2 WHERE a = 0) t2 ON t1.a = t2.b\n  WHERE t1.c = t2.c ORDER BY t1.a, t2.b;\n",
+   "\n-- same, with the PlaceHolderVar needed by a parameterized child join nested\n-- inside the child join that supplies the parameter\nCREATE TABLE prt3 (a int, b int, c varchar) PARTITION BY RANGE(a);\n",
+   "CREATE TABLE prt3_p1 PARTITION OF prt3 FOR VALUES FROM (0) TO (250);\n",
+   "CREATE TABLE prt3_p2 PARTITION OF prt3 FOR VALUES FROM (250) TO (500);\n",
+   "CREATE TABLE prt3_p3 PARTITION OF prt3 FOR VALUES FROM (500) TO (600);\n",
+   "INSERT INTO prt3 SELECT lb + i / 2, i % 25, to_char(i, 'FM0000') FROM generate_series(0, 99) i, (VALUES (0), (250), (500)) v(lb);\n",
+   "CREATE INDEX iprt3_a ON prt3(a);\n",
+   "ANALYZE prt3;\n",
+   "\nCREATE TABLE prt4 (a int, b int, c varchar) PARTITION BY RANGE(a);\n",
+   "CREATE TABLE prt4_p1 PARTITION OF prt4 FOR VALUES FROM (0) TO (250);\n",
+   "CREATE TABLE prt4_p2 PARTITION OF prt4 FOR VALUES FROM (250) TO (500);\n",
+   "CREATE TABLE prt4_p3 PARTITION OF prt4 FOR VALUES FROM (500) TO (600);\n",
+   "INSERT INTO prt4 SELECT lb + i / 5, i % 25, to_char(i % 5, 'FM0000') FROM generate_series(0, 249) i, (VALUES (0), (250), (500)) v(lb);\n",
+   "CREATE INDEX iprt4_c_a ON prt4(c, a);\n",
+   "ANALYZE prt4;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.a, t2.c FROM prt4 t1 LEFT JOIN\n  (SELECT t3.a, COALESCE(t3.c, t4.c) AS c FROM prt3 t3 JOIN prt1 t4 ON t3.a = t4.a\n   WHERE t4.b = 0) t2 ON t1.a = t2.a\n  WHERE t1.c = t2.c AND t2.a IS NOT NULL ORDER BY t1.a, t1.c;\n",
+   "SELECT t1.a, t1.c, t2.a, t2.c FROM prt4 t1 LEFT JOIN\n  (SELECT t3.a, COALESCE(t3.c, t4.c) AS c FROM prt3 t3 JOIN prt1 t4 ON t3.a = t4.a\n   WHERE t4.b = 0) t2 ON t1.a = t2.a\n  WHERE t1.c = t2.c AND t2.a IS NOT NULL ORDER BY t1.a, t1.c;\n",
+   "\nRESET enable_hashjoin;\n",
+   "RESET enable_mergejoin;\n",
+   "\n-- bug with sorting a child join by an expression containing a PlaceHolderVar\nSET enable_seqscan TO false;\n",
+   "EXPLAIN (COSTS OFF)\nSELECT s.x + 0 FROM prt1 t0 LEFT JOIN\n  (SELECT t1.a, COALESCE(t2.a, t1.b) AS x FROM prt1 t1 JOIN prt2 t2 ON t1.a = t2.b) s\n  ON true WHERE s.a = s.x + 0 AND t0.a = 0 ORDER BY 1;\n",
+   "SELECT s.x + 0 FROM prt1 t0 LEFT JOIN\n  (SELECT t1.a, COALESCE(t2.a, t1.b) AS x FROM prt1 t1 JOIN prt2 t2 ON t1.a = t2.b) s\n  ON true WHERE s.a = s.x + 0 AND t0.a = 0 ORDER BY 1;\n",
+   "RESET enable_seqscan;\n",
+   "\n-- bug with duplicate clauses for a parameterized child join, when an\n-- EquivalenceClass member references a rel outside the join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t3.c, t5.f1 FROM prt4 t1 JOIN prt3 t2 ON t1.a = t2.a\n  JOIN prt1 t3 ON t2.a = t3.a, int4_tbl t5\n  WHERE t1.c = COALESCE(t3.c, t5.f1::text) AND t3.b = 0 ORDER BY t1.a, t5.f1;\n",
+   "SELECT t1.a, t1.c, t3.c, t5.f1 FROM prt4 t1 JOIN prt3 t2 ON t1.a = t2.a\n  JOIN prt1 t3 ON t2.a = t3.a, int4_tbl t5\n  WHERE t1.c = COALESCE(t3.c, t5.f1::text) AND t3.b = 0 ORDER BY t1.a, t5.f1;\n",
+   "\n-- same, with the child joins built repeatedly by GEQO\nSET geqo_threshold = 2;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.a, t2.c FROM prt4 t1 LEFT JOIN\n  (SELECT t3.a, COALESCE(t3.c, t4.c) AS c FROM prt3 t3 JOIN prt1 t4 ON t3.a = t4.a\n   WHERE t4.b = 0) t2 ON t1.a = t2.a\n  WHERE t1.c = t2.c AND t2.a IS NOT NULL ORDER BY t1.a, t1.c;\n",
+   "SELECT t1.a, t1.c, t2.a, t2.c FROM prt4 t1 LEFT JOIN\n  (SELECT t3.a, COALESCE(t3.c, t4.c) AS c FROM prt3 t3 JOIN prt1 t4 ON t3.a = t4.a\n   WHERE t4.b = 0) t2 ON t1.a = t2.a\n  WHERE t1.c = t2.c AND t2.a IS NOT NULL ORDER BY t1.a, t1.c;\n",
+   "\nRESET geqo_threshold;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "crash"
+ },
+ "claimed": {
+  "fixed_by": "022a80fe6c1d82f7777bd52f9d3e5f9952533109",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- PARTITION_JOIN\n-- Test partitionwise join between partitioned tables\n--\n\n-- Enable partitionwise join, which by default is disabled.\nSET enable_partitionwise_join to true;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n--\n-- partitioned by a single column\n--\nCREATE TABLE prt1 (a int, b int, c varchar) PARTITION BY RANGE(a);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE TABLE prt1_p1 PARTITION OF prt1 FOR VALUES FROM (0) TO (250);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "CREATE TABLE prt1_p3 PARTITION OF prt1 FOR VALUES FROM (500) TO (600);\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE TABLE prt1_p2 PARTITION OF prt1 FOR VALUES FROM (250) TO (500);\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "INSERT INTO prt1 SELECT i, i % 25, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 2 = 0;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE INDEX iprt1_p1_a on prt1_p1(a);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "CREATE INDEX iprt1_p2_a on prt1_p2(a);\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE INDEX iprt1_p3_a on prt1_p3(a);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "ANALYZE prt1;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nCREATE TABLE prt2 (a int, b int, c varchar) PARTITION BY RANGE(b);\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "CREATE TABLE prt2_p1 PARTITION OF prt2 FOR VALUES FROM (0) TO (250);\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE TABLE prt2_p2 PARTITION OF prt2 FOR VALUES FROM (250) TO (500);\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "CREATE TABLE prt2_p3 PARTITION OF prt2 FOR VALUES FROM (500) TO (600);\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "INSERT INTO prt2 SELECT i % 25, i, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 3 = 0;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "CREATE INDEX iprt2_p1_b on prt2_p1(b);\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "CREATE INDEX iprt2_p2_b on prt2_p2(b);\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "CREATE INDEX iprt2_p3_b on prt2_p3(b);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "ANALYZE prt2;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- inner join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n-- inner join with partially-redundant join clauses\n-- (avoid a mergejoin, because the planner thinks that a non-partitionwise\n-- merge join is the cheapest plan, and we want to test a partitionwise join)\nBEGIN;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SET LOCAL enable_mergejoin = false;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "COMMIT;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n-- left outer join, 3-way\nEXPLAIN (COSTS OFF)\nSELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT COUNT(*) FROM prt1 t1\n  LEFT JOIN prt1 t2 ON t1.a = t2.a\n  LEFT JOIN prt1 t3 ON t2.a = t3.a;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\n-- left outer join, with whole-row reference; partitionwise join does not apply\nEXPLAIN (COSTS OFF)\nSELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT t1, t2 FROM prt1 t1 LEFT JOIN prt2 t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- right outer join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 RIGHT JOIN prt2 t2 ON t1.a = t2.b WHERE t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- full outer join, with placeholder vars\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT 50 phv, * FROM prt1 WHERE prt1.b = 0) t1 FULL JOIN (SELECT 75 phv, * FROM prt2 WHERE prt2.a = 0) t2 ON (t1.a = t2.b) WHERE t1.phv = t1.a OR t2.phv = t2.b ORDER BY t1.a, t2.b;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\n-- Join with pruned partitions from joining relations\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 450 AND t2.b > 250 AND t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 LEFT JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- Currently we can't do partitioned join if nullable-side partitions are pruned\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM (SELECT * FROM prt1 WHERE a < 450) t1 FULL JOIN (SELECT * FROM prt2 WHERE b > 250) t2 ON t1.a = t2.b WHERE t1.b = 0 OR t2.a = 0 ORDER BY t1.a, t2.b;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n-- Semi-join\nEXPLAIN (COSTS OFF)\nSELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SELECT t1.* FROM prt1 t1 WHERE t1.a IN (SELECT t2.b FROM prt2 t2 WHERE t2.a = 0) AND t1.b = 0 ORDER BY t1.a;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n-- Anti-join with aggregates\nEXPLAIN (COSTS OFF)\nSELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT sum(t1.a), avg(t1.a), sum(t1.b), avg(t1.b) FROM prt1 t1 WHERE NOT EXISTS (SELECT 1 FROM prt2 t2 WHERE t1.a = t2.b);\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- lateral reference\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT * FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.a = ss.t2a WHERE t1.b = 0 ORDER BY t1.a;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.b) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT t1.a, ss.t2a, ss.t2c FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t2.a AS t2a, t3.a AS t3a, t2.b t2b, t2.c t2c, least(t1.a,t2.a,t3.a) FROM prt1 t2 JOIN prt2 t3 ON (t2.a = t3.b)) ss\n\t\t\t  ON t1.c = ss.t2c WHERE (t1.b + coalesce(ss.t2b, 0)) = 0 ORDER BY t1.a;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\n-- lateral reference in sample scan\nEXPLAIN (COSTS OFF)\nSELECT * FROM prt1 t1 JOIN LATERAL\n\t\t\t  (SELECT * FROM prt1 t2 TABLESAMPLE SYSTEM (t1.a) REPEATABLE(t1.b)) s\n\t\t\t  ON t1.a = s.a;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- lateral reference in scan's restriction clauses\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.a;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SELECT count(*) FROM prt1 t1 LEFT JOIN LATERAL\n\t\t\t  (SELECT t1.b AS t1b, t2.* FROM prt2 t2) s\n\t\t\t  ON t1.a = s.b WHERE s.t1b = s.b;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\n-- bug with inadequate sort key representation\nSET enable_partitionwise_aggregate TO true;\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SET enable_hashjoin TO false;\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT a, b FROM prt1 FULL JOIN prt2 p2(b,a,c) USING(a,b)\n  WHERE a BETWEEN 490 AND 510\n  GROUP BY 1, 2 ORDER BY 1, 2;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\nRESET enable_partitionwise_aggregate;\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "RESET enable_hashjoin;\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- bug with PlaceHolderVars supplied as nestloop params by a child join\nSET enable_hashjoin TO false;\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SET enable_mergejoin TO false;\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 LEFT JOIN\n  (SELECT b, COALESCE(c, 'x') AS c FROM prt2 WHERE a = 0) t2 ON t1.a = t2.b\n  WHERE t1.c = t2.c ORDER BY t1.a, t2.b;\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1 LEFT JOIN\n  (SELECT b, COALESCE(c, 'x') AS c FROM prt2 WHERE a = 0) t2 ON t1.a = t2.b\n  WHERE t1.c = t2.c ORDER BY t1.a, t2.b;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\n-- same, with the PlaceHolderVar needed by a parameterized child join nested\n-- inside the child join that supplies the parameter\nCREATE TABLE prt3 (a int, b int, c varchar) PARTITION BY RANGE(a);\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "CREATE TABLE prt3_p1 PARTITION OF prt3 FOR VALUES FROM (0) TO (250);\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "CREATE TABLE prt3_p2 PARTITION OF prt3 FOR VALUES FROM (250) TO (500);\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "CREATE TABLE prt3_p3 PARTITION OF prt3 FOR VALUES FROM (500) TO (600);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "INSERT INTO prt3 SELECT lb + i / 2, i % 25, to_char(i, 'FM0000') FROM generate_series(0, 99) i, (VALUES (0), (250), (500)) v(lb);\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "CREATE INDEX iprt3_a ON prt3(a);\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "ANALYZE prt3;\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nCREATE TABLE prt4 (a int, b int, c varchar) PARTITION BY RANGE(a);\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "CREATE TABLE prt4_p1 PARTITION OF prt4 FOR VALUES FROM (0) TO (250);\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "CREATE TABLE prt4_p2 PARTITION OF prt4 FOR VALUES FROM (250) TO (500);\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "CREATE TABLE prt4_p3 PARTITION OF prt4 FOR VALUES FROM (500) TO (600);\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "INSERT INTO prt4 SELECT lb + i / 5, i % 25, to_char(i % 5, 'FM0000') FROM generate_series(0, 249) i, (VALUES (0), (250), (500)) v(lb);\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "CREATE INDEX iprt4_c_a ON prt4(c, a);\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "ANALYZE prt4;\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.a, t2.c FROM prt4 t1 LEFT JOIN\n  (SELECT t3.a, COALESCE(t3.c, t4.c) AS c FROM prt3 t3 JOIN prt1 t4 ON t3.a = t4.a\n   WHERE t4.b = 0) t2 ON t1.a = t2.a\n  WHERE t1.c = t2.c AND t2.a IS NOT NULL ORDER BY t1.a, t1.c;\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "SELECT t1.a, t1.c, t2.a, t2.c FROM prt4 t1 LEFT JOIN\n  (SELECT t3.a, COALESCE(t3.c, t4.c) AS c FROM prt3 t3 JOIN prt1 t4 ON t3.a = t4.a\n   WHERE t4.b = 0) t2 ON t1.a = t2.a\n  WHERE t1.c = t2.c AND t2.a IS NOT NULL ORDER BY t1.a, t1.c;\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nRESET enable_hashjoin;\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "RESET enable_mergejoin;\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\n-- bug with sorting a child join by an expression containing a PlaceHolderVar\nSET enable_seqscan TO false;\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT s.x + 0 FROM prt1 t0 LEFT JOIN\n  (SELECT t1.a, COALESCE(t2.a, t1.b) AS x FROM prt1 t1 JOIN prt2 t2 ON t1.a = t2.b) s\n  ON true WHERE s.a = s.x + 0 AND t0.a = 0 ORDER BY 1;\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT s.x + 0 FROM prt1 t0 LEFT JOIN\n  (SELECT t1.a, COALESCE(t2.a, t1.b) AS x FROM prt1 t1 JOIN prt2 t2 ON t1.a = t2.b) s\n  ON true WHERE s.a = s.x + 0 AND t0.a = 0 ORDER BY 1;\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "RESET enable_seqscan;\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\n-- bug with duplicate clauses for a parameterized child join, when an\n-- EquivalenceClass member references a rel outside the join\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t3.c, t5.f1 FROM prt4 t1 JOIN prt3 t2 ON t1.a = t2.a\n  JOIN prt1 t3 ON t2.a = t3.a, int4_tbl t5\n  WHERE t1.c = COALESCE(t3.c, t5.f1::text) AND t3.b = 0 ORDER BY t1.a, t5.f1;\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "SELECT t1.a, t1.c, t3.c, t5.f1 FROM prt4 t1 JOIN prt3 t2 ON t1.a = t2.a\n  JOIN prt1 t3 ON t2.a = t3.a, int4_tbl t5\n  WHERE t1.c = COALESCE(t3.c, t5.f1::text) AND t3.b = 0 ORDER BY t1.a, t5.f1;\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\n-- same, with the child joins built repeatedly by GEQO\nSET geqo_threshold = 2;\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT t1.a, t1.c, t2.a, t2.c FROM prt4 t1 LEFT JOIN\n  (SELECT t3.a, COALESCE(t3.c, t4.c) AS c FROM prt3 t3 JOIN prt1 t4 ON t3.a = t4.a\n   WHERE t4.b = 0) t2 ON t1.a = t2.a\n  WHERE t1.c = t2.c AND t2.a IS NOT NULL ORDER BY t1.a, t1.c;\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SELECT t1.a, t1.c, t2.a, t2.c FROM prt4 t1 LEFT JOIN\n  (SELECT t3.a, COALESCE(t3.c, t4.c) AS c FROM prt3 t3 JOIN prt1 t4 ON t3.a = t4.a\n   WHERE t4.b = 0) t2 ON t1.a = t2.a\n  WHERE t1.c = t2.c AND t2.a IS NOT NULL ORDER BY t1.a, t1.c;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\nRESET geqo_threshold;\n",
+   "offset": 227
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/partition_join.out\", \"first_judged_line\": 204, \"judged_steps\": [85, 86, 87, 88, 89, 90], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"set\"], \"set\": \"kcrash\", \"steps_lines\": [1, 228], \"test_file\": \"src/test/regress/sql/partition_join.sql\", \"unechoed_steps\": []}"
+}

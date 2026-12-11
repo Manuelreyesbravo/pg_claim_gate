@@ -1,0 +1,1152 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "kerror-dbd437e670b8",
+ "source": {
+  "kind": "git",
+  "commit": "dbd437e670b88ca67f6b2477e853412a0e82a8cc",
+  "date": "2025-04-03T16:03:12-04:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "error_absent 42P13: Fix oversight in commit 0dca5d68d.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- TEST_SETUP --- prepare environment expected by regression test scripts\n--\n\n-- directory paths and dlsuffix are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n\\getenv libdir PG_LIBDIR\n\\getenv dlsuffix PG_DLSUFFIX\n\n\\set regresslib :libdir '/regress' :dlsuffix\n\n--\n-- synchronous_commit=off delays when hint bits may be set. Some plans change\n-- depending on the number of all-visible pages, which in turn can be\n-- influenced by the delayed hint bits. Force synchronous_commit=on to avoid\n-- that source of variability.\n--\nSET synchronous_commit = on;\n\n--\n-- Postgres formerly made the public schema read/write by default,\n-- and most of the core regression tests still expect that.\n--\nGRANT ALL ON SCHEMA public TO public;\n\n-- Create a tablespace we can use in tests.\nSET allow_in_place_tablespaces = true;\nCREATE TABLESPACE regress_tblspace LOCATION '';\n\n--\n-- These tables have traditionally been referenced by many tests,\n-- so create and populate them.  Insert only non-error values here.\n-- (Some subsequent tests try to insert erroneous values.  That's okay\n-- because the table won't actually change.  Do not change the contents\n-- of these tables in later tests, as it may affect other tests.)\n--\n\nCREATE TABLE CHAR_TBL(f1 char(4));\n\nINSERT INTO CHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM CHAR_TBL;\n\nCREATE TABLE FLOAT8_TBL(f1 float8);\n\nINSERT INTO FLOAT8_TBL(f1) VALUES\n  ('0.0'),\n  ('-34.84'),\n  ('-1004.30'),\n  ('-1.2345678901234e+200'),\n  ('-1.2345678901234e-200');\nVACUUM FLOAT8_TBL;\n\nCREATE TABLE INT2_TBL(f1 int2);\n\nINSERT INTO INT2_TBL(f1) VALUES\n  ('0   '),\n  ('  1234 '),\n  ('    -1234'),\n  ('32767'),  -- largest and smallest values\n  ('-32767');\nVACUUM INT2_TBL;\n\nCREATE TABLE INT4_TBL(f1 int4);\n\nINSERT INTO INT4_TBL(f1) VALUES\n  ('   0  '),\n  ('123456     '),\n  ('    -123456'),\n  ('2147483647'),  -- largest and smallest values\n  ('-2147483647');\nVACUUM INT4_TBL;\n\nCREATE TABLE INT8_TBL(q1 int8, q2 int8);\n\nINSERT INTO INT8_TBL VALUES\n  ('  123   ','  456'),\n  ('123   ','4567890123456789'),\n  ('4567890123456789','123'),\n  (+4567890123456789,'4567890123456789'),\n  ('+4567890123456789','-4567890123456789');\nVACUUM INT8_TBL;\n\nCREATE TABLE POINT_TBL(f1 point);\n\nINSERT INTO POINT_TBL(f1) VALUES\n  ('(0.0,0.0)'),\n  ('(-10.0,0.0)'),\n  ('(-3.0,4.0)'),\n  ('(5.1, 34.5)'),\n  ('(-5.0,-12.0)'),\n  ('(1e-300,-1e-300)'),  -- To underflow\n  ('(1e+300,Inf)'),  -- To overflow\n  ('(Inf,1e+300)'),  -- Transposed\n  (' ( Nan , NaN ) '),\n  ('10.0,10.0');\n-- We intentionally don't vacuum point_tbl here; geometry depends on that\n\nCREATE TABLE TEXT_TBL (f1 text);\n\nINSERT INTO TEXT_TBL VALUES\n  ('doh!'),\n  ('hi de ho neighbor');\nVACUUM TEXT_TBL;\n\nCREATE TABLE VARCHAR_TBL(f1 varchar(4));\n\nINSERT INTO VARCHAR_TBL (f1) VALUES\n  ('a'),\n  ('ab'),\n  ('abcd'),\n  ('abcd    ');\nVACUUM VARCHAR_TBL;\n\nCREATE TABLE onek (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/onek.data'\nCOPY onek FROM :'filename';\nVACUUM ANALYZE onek;\n\nCREATE TABLE onek2 AS SELECT * FROM onek;\nVACUUM ANALYZE onek2;\n\nCREATE TABLE tenk1 (\n\tunique1\t\tint4,\n\tunique2\t\tint4,\n\ttwo\t\t\tint4,\n\tfour\t\tint4,\n\tten\t\t\tint4,\n\ttwenty\t\tint4,\n\thundred\t\tint4,\n\tthousand\tint4,\n\ttwothousand\tint4,\n\tfivethous\tint4,\n\ttenthous\tint4,\n\todd\t\t\tint4,\n\teven\t\tint4,\n\tstringu1\tname,\n\tstringu2\tname,\n\tstring4\t\tname\n);\n\n\\set filename :abs_srcdir '/data/tenk.data'\nCOPY tenk1 FROM :'filename';\nVACUUM ANALYZE tenk1;\n\nCREATE TABLE tenk2 AS SELECT * FROM tenk1;\nVACUUM ANALYZE tenk2;\n\nCREATE TABLE person (\n\tname \t\ttext,\n\tage\t\t\tint4,\n\tlocation \tpoint\n);\n\n\\set filename :abs_srcdir '/data/person.data'\nCOPY person FROM :'filename';\nVACUUM ANALYZE person;\n\nCREATE TABLE emp (\n\tsalary \t\tint4,\n\tmanager \tname\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/emp.data'\nCOPY emp FROM :'filename';\nVACUUM ANALYZE emp;\n\nCREATE TABLE student (\n\tgpa \t\tfloat8\n) INHERITS (person);\n\n\\set filename :abs_srcdir '/data/student.data'\nCOPY student FROM :'filename';\nVACUUM ANALYZE student;\n\nCREATE TABLE stud_emp (\n\tpercent \tint4\n) INHERITS (emp, student);\n\n\\set filename :abs_srcdir '/data/stud_emp.data'\nCOPY stud_emp FROM :'filename';\nVACUUM ANALYZE stud_emp;\n\nCREATE TABLE road (\n\tname\t\ttext,\n\tthepath \tpath\n);\n\n\\set filename :abs_srcdir '/data/streets.data'\nCOPY road FROM :'filename';\nVACUUM ANALYZE road;\n\nCREATE TABLE ihighway () INHERITS (road);\n\nINSERT INTO ihighway\n   SELECT *\n   FROM ONLY road\n   WHERE name ~ 'I- .*';\nVACUUM ANALYZE ihighway;\n\nCREATE TABLE shighway (\n\tsurface\t\ttext\n) INHERITS (road);\n\nINSERT INTO shighway\n   SELECT *, 'asphalt'\n   FROM ONLY road\n   WHERE name ~ 'State Hwy.*';\nVACUUM ANALYZE shighway;\n\n--\n-- We must have some enum type in the database for opr_sanity and type_sanity.\n--\n\ncreate type stoplight as enum ('red', 'yellow', 'green');\n\n--\n-- Also create some non-built-in range types.\n--\n\ncreate type float8range as range (subtype = float8, subtype_diff = float8mi);\n\ncreate type textrange as range (subtype = text, collation = \"C\");\n\n--\n-- Create some C functions that will be used by various tests.\n--\n\nCREATE FUNCTION binary_coercible(oid, oid)\n    RETURNS bool\n    AS :'regresslib', 'binary_coercible'\n    LANGUAGE C STRICT STABLE PARALLEL SAFE;\n\nCREATE FUNCTION ttdummy ()\n    RETURNS trigger\n    AS :'regresslib'\n    LANGUAGE C;\n\n-- Use hand-rolled hash functions and operator classes to get predictable\n-- result on different machines.  The hash function for int4 simply returns\n-- the sum of the values passed to it and the one for text returns the length\n-- of the non-empty string value passed to it or 0.\n\ncreate function part_hashint4_noop(value int4, seed int8)\n    returns int8 as $$\n    select value + seed;\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_int4_ops for type int4 using hash as\n    operator 1 =,\n    function 2 part_hashint4_noop(int4, int8);\n\ncreate function part_hashtext_length(value text, seed int8)\n    returns int8 as $$\n    select length(coalesce(value, ''))::int8\n    $$ language sql strict immutable parallel safe;\n\ncreate operator class part_test_text_ops for type text using hash as\n    operator 1 =,\n    function 2 part_hashtext_length(text, int8);\n\n--\n-- These functions are used in tests that used to use md5(), which we now\n-- mostly avoid so that the tests will pass in FIPS mode.\n--\n\ncreate function fipshash(bytea)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1), 'hex'), 1, 32);\n\ncreate function fipshash(text)\n    returns text\n    strict immutable parallel safe leakproof\n    return substr(encode(sha256($1::bytea), 'hex'), 1, 32);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- CREATE_FUNCTION_SQL\n--\n-- Assorted tests using SQL-language functions\n--\n\n-- All objects made in this test are in temp_func_test schema\n\nCREATE USER regress_unpriv_user;\n",
+   "\nCREATE SCHEMA temp_func_test;\n",
+   "GRANT ALL ON SCHEMA temp_func_test TO public;\n",
+   "\nSET search_path TO temp_func_test, public;\n",
+   "\n--\n-- Make sanity checks on the pg_proc entries created by CREATE FUNCTION\n--\n\n--\n-- ARGUMENT and RETURN TYPES\n--\nCREATE FUNCTION functest_A_1(text, date) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 = ''abcd'' AND $2 > ''2001-01-01''';\n",
+   "CREATE FUNCTION functest_A_2(text[]) RETURNS int LANGUAGE 'sql'\n       AS 'SELECT $1[1]::int';\n",
+   "CREATE FUNCTION functest_A_3() RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT false';\n",
+   "SELECT proname, prorettype::regtype, proargtypes::regtype[] FROM pg_proc\n       WHERE oid in ('functest_A_1'::regproc,\n                     'functest_A_2'::regproc,\n                     'functest_A_3'::regproc) ORDER BY proname;\n",
+   "\nSELECT functest_A_1('abcd', '2020-01-01');\n",
+   "SELECT functest_A_2(ARRAY['1', '2', '3']);\n",
+   "SELECT functest_A_3();\n",
+   "\n--\n-- IMMUTABLE | STABLE | VOLATILE\n--\nCREATE FUNCTION functest_B_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+   "CREATE FUNCTION functest_B_2(int) RETURNS bool LANGUAGE 'sql'\n       IMMUTABLE AS 'SELECT $1 > 0';\n",
+   "CREATE FUNCTION functest_B_3(int) RETURNS bool LANGUAGE 'sql'\n       STABLE AS 'SELECT $1 = 0';\n",
+   "CREATE FUNCTION functest_B_4(int) RETURNS bool LANGUAGE 'sql'\n       VOLATILE AS 'SELECT $1 < 0';\n",
+   "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_B_2(int) VOLATILE;\n",
+   "ALTER FUNCTION functest_B_3(int) COST 100;\t-- unrelated change, no effect\n",
+   "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n",
+   "\n--\n-- SECURITY DEFINER | INVOKER\n--\nCREATE FUNCTION functest_C_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+   "CREATE FUNCTION functest_C_2(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY DEFINER AS 'SELECT $1 = 0';\n",
+   "CREATE FUNCTION functest_C_3(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY INVOKER AS 'SELECT $1 < 0';\n",
+   "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_C_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+   "ALTER FUNCTION functest_C_2(int) SECURITY INVOKER;\n",
+   "ALTER FUNCTION functest_C_3(int) SECURITY DEFINER;\n",
+   "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n",
+   "\n--\n-- LEAKPROOF\n--\nCREATE FUNCTION functest_E_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 100';\n",
+   "CREATE FUNCTION functest_E_2(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 > 100';\n",
+   "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_E_1(int) LEAKPROOF;\n",
+   "ALTER FUNCTION functest_E_2(int) STABLE;\t-- unrelated change, no effect\n",
+   "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_E_2(int) NOT LEAKPROOF;\t-- remove leakproof attribute\n",
+   "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "\n-- it takes superuser privilege to turn on leakproof, but not to turn off\nALTER FUNCTION functest_E_1(int) OWNER TO regress_unpriv_user;\n",
+   "ALTER FUNCTION functest_E_2(int) OWNER TO regress_unpriv_user;\n",
+   "\nSET SESSION AUTHORIZATION regress_unpriv_user;\n",
+   "SET search_path TO temp_func_test, public;\n",
+   "ALTER FUNCTION functest_E_1(int) NOT LEAKPROOF;\n",
+   "ALTER FUNCTION functest_E_2(int) LEAKPROOF;\n",
+   "\nCREATE FUNCTION functest_E_3(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 < 200';\t-- fail\n",
+   "\nRESET SESSION AUTHORIZATION;\n",
+   "\n--\n-- CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT\n--\nCREATE FUNCTION functest_F_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 50';\n",
+   "CREATE FUNCTION functest_F_2(int) RETURNS bool LANGUAGE 'sql'\n       CALLED ON NULL INPUT AS 'SELECT $1 = 50';\n",
+   "CREATE FUNCTION functest_F_3(int) RETURNS bool LANGUAGE 'sql'\n       RETURNS NULL ON NULL INPUT AS 'SELECT $1 < 50';\n",
+   "CREATE FUNCTION functest_F_4(int) RETURNS bool LANGUAGE 'sql'\n       STRICT AS 'SELECT $1 = 50';\n",
+   "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_F_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+   "ALTER FUNCTION functest_F_2(int) STRICT;\n",
+   "ALTER FUNCTION functest_F_3(int) CALLED ON NULL INPUT;\n",
+   "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n",
+   "\n\n-- pg_get_functiondef tests\n\nSELECT pg_get_functiondef('functest_A_1'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_B_3'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_C_3'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_F_2'::regproc);\n",
+   "\n\n--\n-- SQL-standard body\n--\nCREATE FUNCTION functest_S_1(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN a = 'abcd' AND b > '2001-01-01';\n",
+   "CREATE FUNCTION functest_S_2(a text[]) RETURNS int\n    RETURN a[1]::int;\n",
+   "CREATE FUNCTION functest_S_3() RETURNS boolean\n    RETURN false;\n",
+   "CREATE FUNCTION functest_S_3a() RETURNS boolean\n    BEGIN ATOMIC\n        ;;RETURN false;;\n    END;\n",
+   "\nCREATE FUNCTION functest_S_10(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        SELECT a = 'abcd' AND b > '2001-01-01';\n    END;\n",
+   "\nCREATE FUNCTION functest_S_13() RETURNS boolean\n    BEGIN ATOMIC\n        SELECT 1;\n        SELECT false;\n    END;\n",
+   "\n-- check display of function arguments in sub-SELECT\nCREATE TABLE functest1 (i int);\n",
+   "CREATE FUNCTION functest_S_16(a int, b int) RETURNS void\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        INSERT INTO functest1 SELECT a + $2;\n    END;\n",
+   "\n-- error: duplicate function body\nCREATE FUNCTION functest_S_xxx(x int) RETURNS int\n    LANGUAGE SQL\n    AS $$ SELECT x * 2 $$\n    RETURN x * 3;\n",
+   "\n-- polymorphic arguments not allowed in this form\nCREATE FUNCTION functest_S_xx(x anyarray) RETURNS anyelement\n    LANGUAGE SQL\n    RETURN x[1];\n",
+   "\n-- check reporting of parse-analysis errors\nCREATE FUNCTION functest_S_xx(x date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN x > 1;\n",
+   "\n-- tricky parsing\nCREATE FUNCTION functest_S_15(x int) RETURNS boolean\nLANGUAGE SQL\nBEGIN ATOMIC\n    select case when x % 2 = 0 then true else false end;\nEND;\n",
+   "\nSELECT functest_S_1('abcd', '2020-01-01');\n",
+   "SELECT functest_S_2(ARRAY['1', '2', '3']);\n",
+   "SELECT functest_S_3();\n",
+   "\nSELECT functest_S_10('abcd', '2020-01-01');\n",
+   "SELECT functest_S_13();\n",
+   "\nSELECT pg_get_functiondef('functest_S_1'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_2'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_3'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_3a'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_10'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_13'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_15'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_16'::regproc);\n",
+   "\nDROP TABLE functest1 CASCADE;\n",
+   "\n-- test with views\nCREATE TABLE functest3 (a int);\n",
+   "INSERT INTO functest3 VALUES (1), (2);\n",
+   "CREATE VIEW functestv3 AS SELECT * FROM functest3;\n",
+   "\nCREATE FUNCTION functest_S_14() RETURNS bigint\n    RETURN (SELECT count(*) FROM functestv3);\n",
+   "\nSELECT functest_S_14();\n",
+   "\nDROP TABLE functest3 CASCADE;\n",
+   "\n\n-- information_schema tests\n\nCREATE FUNCTION functest_IS_1(a int, b int default 1, c text default 'foo')\n    RETURNS int\n    LANGUAGE SQL\n    AS 'SELECT $1 + $2';\n",
+   "\nCREATE FUNCTION functest_IS_2(out a int, b int default 1)\n    RETURNS int\n    LANGUAGE SQL\n    AS 'SELECT $1';\n",
+   "\nCREATE FUNCTION functest_IS_3(a int default 1, out b int)\n    RETURNS int\n    LANGUAGE SQL\n    AS 'SELECT $1';\n",
+   "\nSELECT routine_name, ordinal_position, parameter_name, parameter_default\n    FROM information_schema.parameters JOIN information_schema.routines USING (specific_schema, specific_name)\n    WHERE routine_schema = 'temp_func_test' AND routine_name ~ '^functest_is_'\n    ORDER BY 1, 2;\n",
+   "\nDROP FUNCTION functest_IS_1(int, int, text), functest_IS_2(int), functest_IS_3(int);\n",
+   "\n-- routine usage views\n\nCREATE FUNCTION functest_IS_4a() RETURNS int LANGUAGE SQL AS 'SELECT 1';\n",
+   "CREATE FUNCTION functest_IS_4b(x int DEFAULT functest_IS_4a()) RETURNS int LANGUAGE SQL AS 'SELECT x';\n",
+   "\nCREATE SEQUENCE functest1;\n",
+   "CREATE FUNCTION functest_IS_5(x int DEFAULT nextval('functest1'))\n    RETURNS int\n    LANGUAGE SQL\n    AS 'SELECT x';\n",
+   "\nCREATE FUNCTION functest_IS_6()\n    RETURNS int\n    LANGUAGE SQL\n    RETURN nextval('functest1');\n",
+   "\nCREATE TABLE functest2 (a int, b int);\n",
+   "\nCREATE FUNCTION functest_IS_7()\n    RETURNS int\n    LANGUAGE SQL\n    RETURN (SELECT count(a) FROM functest2);\n",
+   "\nSELECT r0.routine_name, r1.routine_name\n  FROM information_schema.routine_routine_usage rru\n       JOIN information_schema.routines r0 ON r0.specific_name = rru.specific_name\n       JOIN information_schema.routines r1 ON r1.specific_name = rru.routine_name\n  WHERE r0.routine_schema = 'temp_func_test' AND\n        r1.routine_schema = 'temp_func_test'\n  ORDER BY 1, 2;\n",
+   "SELECT routine_name, sequence_name FROM information_schema.routine_sequence_usage\n  WHERE routine_schema = 'temp_func_test'\n  ORDER BY 1, 2;\n",
+   "SELECT routine_name, table_name, column_name FROM information_schema.routine_column_usage\n  WHERE routine_schema = 'temp_func_test'\n  ORDER BY 1, 2;\n",
+   "SELECT routine_name, table_name FROM information_schema.routine_table_usage\n  WHERE routine_schema = 'temp_func_test'\n  ORDER BY 1, 2;\n",
+   "\nDROP FUNCTION functest_IS_4a CASCADE;\n",
+   "DROP SEQUENCE functest1 CASCADE;\n",
+   "DROP TABLE functest2 CASCADE;\n",
+   "\n\n-- overload\nCREATE FUNCTION functest_B_2(bigint) RETURNS bool LANGUAGE 'sql'\n       IMMUTABLE AS 'SELECT $1 > 0';\n",
+   "\nDROP FUNCTION functest_b_1;\n",
+   "DROP FUNCTION functest_b_1;  -- error, not found\n",
+   "DROP FUNCTION functest_b_2;  -- error, ambiguous\n",
+   "\n\n-- CREATE OR REPLACE tests\n\nCREATE FUNCTION functest1(a int) RETURNS int LANGUAGE SQL AS 'SELECT $1';\n",
+   "CREATE OR REPLACE FUNCTION functest1(a int) RETURNS int LANGUAGE SQL WINDOW AS 'SELECT $1';\n",
+   "CREATE OR REPLACE PROCEDURE functest1(a int) LANGUAGE SQL AS 'SELECT $1';\n",
+   "DROP FUNCTION functest1(a int);\n",
+   "\n\n-- early shutdown of set-returning functions\n\nCREATE FUNCTION functest_srf0() RETURNS SETOF int\nLANGUAGE SQL\nAS $$ SELECT i FROM generate_series(1, 100) i $$;\n",
+   "\nSELECT functest_srf0() LIMIT 5;\n",
+   "\n\n-- inlining of set-returning functions\n\nCREATE TABLE functest3 (a int);\n",
+   "INSERT INTO functest3 VALUES (1), (2), (3);\n",
+   "\nCREATE FUNCTION functest_sri1() RETURNS SETOF int\nLANGUAGE SQL\nSTABLE\nAS '\n    SELECT * FROM functest3;\n';\n",
+   "\nSELECT * FROM functest_sri1();\n",
+   "EXPLAIN (verbose, costs off) SELECT * FROM functest_sri1();\n",
+   "\nCREATE FUNCTION functest_sri2() RETURNS SETOF int\nLANGUAGE SQL\nSTABLE\nBEGIN ATOMIC\n    SELECT * FROM functest3;\nEND;\n",
+   "\nSELECT * FROM functest_sri2();\n",
+   "EXPLAIN (verbose, costs off) SELECT * FROM functest_sri2();\n",
+   "\nDROP TABLE functest3 CASCADE;\n",
+   "\n\n-- Check behavior of VOID-returning SQL functions\n\nCREATE FUNCTION voidtest1(a int) RETURNS VOID LANGUAGE SQL AS\n$$ SELECT a + 1 $$;\n",
+   "SELECT voidtest1(42);\n",
+   "\nCREATE FUNCTION voidtest2(a int, b int) RETURNS VOID LANGUAGE SQL AS\n$$ SELECT voidtest1(a + b) $$;\n",
+   "SELECT voidtest2(11,22);\n",
+   "\n-- currently, we can inline voidtest2 but not voidtest1\nEXPLAIN (verbose, costs off) SELECT voidtest2(11,22);\n",
+   "\nCREATE TEMP TABLE sometable(f1 int);\n",
+   "\nCREATE FUNCTION voidtest3(a int) RETURNS VOID LANGUAGE SQL AS\n$$ INSERT INTO sometable VALUES(a + 1) $$;\n",
+   "SELECT voidtest3(17);\n",
+   "\nCREATE FUNCTION voidtest4(a int) RETURNS VOID LANGUAGE SQL AS\n$$ INSERT INTO sometable VALUES(a - 1) RETURNING f1 $$;\n",
+   "SELECT voidtest4(39);\n",
+   "\nTABLE sometable;\n",
+   "\nCREATE FUNCTION voidtest5(a int) RETURNS SETOF VOID LANGUAGE SQL AS\n$$ SELECT generate_series(1, a) $$ STABLE;\n",
+   "SELECT * FROM voidtest5(3);\n",
+   "\n-- DDL within a SQL function can now affect later statements in the function;\n-- though that doesn't work if check_function_bodies is on.\n\nSET check_function_bodies TO off;\n",
+   "\nCREATE FUNCTION create_and_insert() RETURNS VOID LANGUAGE sql AS $$\n  create table ddl_test (f1 int);\n  insert into ddl_test values (1.2);\n$$;\n",
+   "\nSELECT create_and_insert();\n",
+   "\nTABLE ddl_test;\n",
+   "\nCREATE FUNCTION alter_and_insert() RETURNS VOID LANGUAGE sql AS $$\n  alter table ddl_test alter column f1 type numeric;\n  insert into ddl_test values (1.2);\n$$;\n",
+   "\nSELECT alter_and_insert();\n",
+   "\nTABLE ddl_test;\n",
+   "\nRESET check_function_bodies;\n",
+   "\n-- Regression tests for bugs:\n\n-- Check that arguments that are R/W expanded datums aren't corrupted by\n-- multiple uses.  This test knows that array_append() returns a R/W datum\n-- and will modify a R/W array input in-place.  We use SETOF to prevent\n-- inlining of the SQL function.\nCREATE FUNCTION double_append(anyarray, anyelement) RETURNS SETOF anyarray\nLANGUAGE SQL IMMUTABLE AS\n$$ SELECT array_append($1, $2) || array_append($1, $2) $$;\n",
+   "\nSELECT double_append(array_append(ARRAY[q1], q2), q3)\n  FROM (VALUES(1,2,3), (4,5,6)) v(q1,q2,q3);\n",
+   "\n-- Things that shouldn't work:\n\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'SELECT ''not an integer'';';\n",
+   "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'not even SQL';\n",
+   "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'SELECT 1, 2, 3;';\n",
+   "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'SELECT $2;';\n",
+   "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'a', 'b';\n",
+   "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS '';\n",
+   "\n-- make sure empty-body case is handled at execution time, too\nSET check_function_bodies = off;\n",
+   "CREATE FUNCTION test1 (anyelement) RETURNS anyarray LANGUAGE SQL\n    AS '';\n",
+   "SELECT test1(0);\n",
+   "RESET check_function_bodies;\n"
+  ]
+ },
+ "oracle": {
+  "kind": "error_absent",
+  "step": 154,
+  "sqlstate": "42P13"
+ },
+ "claimed": {
+  "fixed_by": "dbd437e670b88ca67f6b2477e853412a0e82a8cc",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness: src/test/regress/sql/test_setup.sql at F (the parallel schedule runs it before every test)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- CREATE_FUNCTION_SQL\n--\n-- Assorted tests using SQL-language functions\n--\n\n-- All objects made in this test are in temp_func_test schema\n\nCREATE USER regress_unpriv_user;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE SCHEMA temp_func_test;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "GRANT ALL ON SCHEMA temp_func_test TO public;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSET search_path TO temp_func_test, public;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n--\n-- Make sanity checks on the pg_proc entries created by CREATE FUNCTION\n--\n\n--\n-- ARGUMENT and RETURN TYPES\n--\nCREATE FUNCTION functest_A_1(text, date) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 = ''abcd'' AND $2 > ''2001-01-01''';\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE FUNCTION functest_A_2(text[]) RETURNS int LANGUAGE 'sql'\n       AS 'SELECT $1[1]::int';\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE FUNCTION functest_A_3() RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT false';\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SELECT proname, prorettype::regtype, proargtypes::regtype[] FROM pg_proc\n       WHERE oid in ('functest_A_1'::regproc,\n                     'functest_A_2'::regproc,\n                     'functest_A_3'::regproc) ORDER BY proname;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nSELECT functest_A_1('abcd', '2020-01-01');\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SELECT functest_A_2(ARRAY['1', '2', '3']);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT functest_A_3();\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n--\n-- IMMUTABLE | STABLE | VOLATILE\n--\nCREATE FUNCTION functest_B_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE FUNCTION functest_B_2(int) RETURNS bool LANGUAGE 'sql'\n       IMMUTABLE AS 'SELECT $1 > 0';\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "CREATE FUNCTION functest_B_3(int) RETURNS bool LANGUAGE 'sql'\n       STABLE AS 'SELECT $1 = 0';\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "CREATE FUNCTION functest_B_4(int) RETURNS bool LANGUAGE 'sql'\n       VOLATILE AS 'SELECT $1 < 0';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nALTER FUNCTION functest_B_2(int) VOLATILE;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "ALTER FUNCTION functest_B_3(int) COST 100;\t-- unrelated change, no effect\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n--\n-- SECURITY DEFINER | INVOKER\n--\nCREATE FUNCTION functest_C_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "CREATE FUNCTION functest_C_2(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY DEFINER AS 'SELECT $1 = 0';\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "CREATE FUNCTION functest_C_3(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY INVOKER AS 'SELECT $1 < 0';\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nALTER FUNCTION functest_C_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "ALTER FUNCTION functest_C_2(int) SECURITY INVOKER;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "ALTER FUNCTION functest_C_3(int) SECURITY DEFINER;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n--\n-- LEAKPROOF\n--\nCREATE FUNCTION functest_E_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 100';\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "CREATE FUNCTION functest_E_2(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 > 100';\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nALTER FUNCTION functest_E_1(int) LEAKPROOF;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "ALTER FUNCTION functest_E_2(int) STABLE;\t-- unrelated change, no effect\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nALTER FUNCTION functest_E_2(int) NOT LEAKPROOF;\t-- remove leakproof attribute\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- it takes superuser privilege to turn on leakproof, but not to turn off\nALTER FUNCTION functest_E_1(int) OWNER TO regress_unpriv_user;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "ALTER FUNCTION functest_E_2(int) OWNER TO regress_unpriv_user;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nSET SESSION AUTHORIZATION regress_unpriv_user;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SET search_path TO temp_func_test, public;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "ALTER FUNCTION functest_E_1(int) NOT LEAKPROOF;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "ALTER FUNCTION functest_E_2(int) LEAKPROOF;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nCREATE FUNCTION functest_E_3(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 < 200';\t-- fail\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nRESET SESSION AUTHORIZATION;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\n--\n-- CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT\n--\nCREATE FUNCTION functest_F_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 50';\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "CREATE FUNCTION functest_F_2(int) RETURNS bool LANGUAGE 'sql'\n       CALLED ON NULL INPUT AS 'SELECT $1 = 50';\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "CREATE FUNCTION functest_F_3(int) RETURNS bool LANGUAGE 'sql'\n       RETURNS NULL ON NULL INPUT AS 'SELECT $1 < 50';\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "CREATE FUNCTION functest_F_4(int) RETURNS bool LANGUAGE 'sql'\n       STRICT AS 'SELECT $1 = 50';\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nALTER FUNCTION functest_F_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "ALTER FUNCTION functest_F_2(int) STRICT;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "ALTER FUNCTION functest_F_3(int) CALLED ON NULL INPUT;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n\n-- pg_get_functiondef tests\n\nSELECT pg_get_functiondef('functest_A_1'::regproc);\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT pg_get_functiondef('functest_B_3'::regproc);\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT pg_get_functiondef('functest_C_3'::regproc);\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT pg_get_functiondef('functest_F_2'::regproc);\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n\n--\n-- SQL-standard body\n--\nCREATE FUNCTION functest_S_1(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN a = 'abcd' AND b > '2001-01-01';\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "CREATE FUNCTION functest_S_2(a text[]) RETURNS int\n    RETURN a[1]::int;\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "CREATE FUNCTION functest_S_3() RETURNS boolean\n    RETURN false;\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "CREATE FUNCTION functest_S_3a() RETURNS boolean\n    BEGIN ATOMIC\n        ;;RETURN false;;\n    END;\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nCREATE FUNCTION functest_S_10(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        SELECT a = 'abcd' AND b > '2001-01-01';\n    END;\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nCREATE FUNCTION functest_S_13() RETURNS boolean\n    BEGIN ATOMIC\n        SELECT 1;\n        SELECT false;\n    END;\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\n-- check display of function arguments in sub-SELECT\nCREATE TABLE functest1 (i int);\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "CREATE FUNCTION functest_S_16(a int, b int) RETURNS void\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        INSERT INTO functest1 SELECT a + $2;\n    END;\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\n-- error: duplicate function body\nCREATE FUNCTION functest_S_xxx(x int) RETURNS int\n    LANGUAGE SQL\n    AS $$ SELECT x * 2 $$\n    RETURN x * 3;\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- polymorphic arguments not allowed in this form\nCREATE FUNCTION functest_S_xx(x anyarray) RETURNS anyelement\n    LANGUAGE SQL\n    RETURN x[1];\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\n-- check reporting of parse-analysis errors\nCREATE FUNCTION functest_S_xx(x date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN x > 1;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\n-- tricky parsing\nCREATE FUNCTION functest_S_15(x int) RETURNS boolean\nLANGUAGE SQL\nBEGIN ATOMIC\n    select case when x % 2 = 0 then true else false end;\nEND;\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nSELECT functest_S_1('abcd', '2020-01-01');\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT functest_S_2(ARRAY['1', '2', '3']);\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "SELECT functest_S_3();\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\nSELECT functest_S_10('abcd', '2020-01-01');\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT functest_S_13();\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nSELECT pg_get_functiondef('functest_S_1'::regproc);\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "SELECT pg_get_functiondef('functest_S_2'::regproc);\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SELECT pg_get_functiondef('functest_S_3'::regproc);\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "SELECT pg_get_functiondef('functest_S_3a'::regproc);\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT pg_get_functiondef('functest_S_10'::regproc);\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "SELECT pg_get_functiondef('functest_S_13'::regproc);\n",
+   "offset": 226
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "SELECT pg_get_functiondef('functest_S_15'::regproc);\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "SELECT pg_get_functiondef('functest_S_16'::regproc);\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\nDROP TABLE functest1 CASCADE;\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\n-- test with views\nCREATE TABLE functest3 (a int);\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "INSERT INTO functest3 VALUES (1), (2);\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "CREATE VIEW functestv3 AS SELECT * FROM functest3;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\nCREATE FUNCTION functest_S_14() RETURNS bigint\n    RETURN (SELECT count(*) FROM functestv3);\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\nSELECT functest_S_14();\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\nDROP TABLE functest3 CASCADE;\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\n\n-- information_schema tests\n\nCREATE FUNCTION functest_IS_1(a int, b int default 1, c text default 'foo')\n    RETURNS int\n    LANGUAGE SQL\n    AS 'SELECT $1 + $2';\n",
+   "offset": 243
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\nCREATE FUNCTION functest_IS_2(out a int, b int default 1)\n    RETURNS int\n    LANGUAGE SQL\n    AS 'SELECT $1';\n",
+   "offset": 251
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\nCREATE FUNCTION functest_IS_3(a int default 1, out b int)\n    RETURNS int\n    LANGUAGE SQL\n    AS 'SELECT $1';\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\nSELECT routine_name, ordinal_position, parameter_name, parameter_default\n    FROM information_schema.parameters JOIN information_schema.routines USING (specific_schema, specific_name)\n    WHERE routine_schema = 'temp_func_test' AND routine_name ~ '^functest_is_'\n    ORDER BY 1, 2;\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\nDROP FUNCTION functest_IS_1(int, int, text), functest_IS_2(int), functest_IS_3(int);\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "\n-- routine usage views\n\nCREATE FUNCTION functest_IS_4a() RETURNS int LANGUAGE SQL AS 'SELECT 1';\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "CREATE FUNCTION functest_IS_4b(x int DEFAULT functest_IS_4a()) RETURNS int LANGUAGE SQL AS 'SELECT x';\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\nCREATE SEQUENCE functest1;\n",
+   "offset": 273
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "CREATE FUNCTION functest_IS_5(x int DEFAULT nextval('functest1'))\n    RETURNS int\n    LANGUAGE SQL\n    AS 'SELECT x';\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "\nCREATE FUNCTION functest_IS_6()\n    RETURNS int\n    LANGUAGE SQL\n    RETURN nextval('functest1');\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nCREATE TABLE functest2 (a int, b int);\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\nCREATE FUNCTION functest_IS_7()\n    RETURNS int\n    LANGUAGE SQL\n    RETURN (SELECT count(a) FROM functest2);\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nSELECT r0.routine_name, r1.routine_name\n  FROM information_schema.routine_routine_usage rru\n       JOIN information_schema.routines r0 ON r0.specific_name = rru.specific_name\n       JOIN information_schema.routines r1 ON r1.specific_name = rru.routine_name\n  WHERE r0.routine_schema = 'temp_func_test' AND\n        r1.routine_schema = 'temp_func_test'\n  ORDER BY 1, 2;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "SELECT routine_name, sequence_name FROM information_schema.routine_sequence_usage\n  WHERE routine_schema = 'temp_func_test'\n  ORDER BY 1, 2;\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "SELECT routine_name, table_name, column_name FROM information_schema.routine_column_usage\n  WHERE routine_schema = 'temp_func_test'\n  ORDER BY 1, 2;\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "SELECT routine_name, table_name FROM information_schema.routine_table_usage\n  WHERE routine_schema = 'temp_func_test'\n  ORDER BY 1, 2;\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\nDROP FUNCTION functest_IS_4a CASCADE;\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "DROP SEQUENCE functest1 CASCADE;\n",
+   "offset": 310
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "DROP TABLE functest2 CASCADE;\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "\n\n-- overload\nCREATE FUNCTION functest_B_2(bigint) RETURNS bool LANGUAGE 'sql'\n       IMMUTABLE AS 'SELECT $1 > 0';\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "\nDROP FUNCTION functest_b_1;\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "DROP FUNCTION functest_b_1;  -- error, not found\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "DROP FUNCTION functest_b_2;  -- error, ambiguous\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\n\n-- CREATE OR REPLACE tests\n\nCREATE FUNCTION functest1(a int) RETURNS int LANGUAGE SQL AS 'SELECT $1';\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "CREATE OR REPLACE FUNCTION functest1(a int) RETURNS int LANGUAGE SQL WINDOW AS 'SELECT $1';\n",
+   "offset": 326
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "CREATE OR REPLACE PROCEDURE functest1(a int) LANGUAGE SQL AS 'SELECT $1';\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "DROP FUNCTION functest1(a int);\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "\n\n-- early shutdown of set-returning functions\n\nCREATE FUNCTION functest_srf0() RETURNS SETOF int\nLANGUAGE SQL\nAS $$ SELECT i FROM generate_series(1, 100) i $$;\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\nSELECT functest_srf0() LIMIT 5;\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "\n\n-- inlining of set-returning functions\n\nCREATE TABLE functest3 (a int);\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "INSERT INTO functest3 VALUES (1), (2), (3);\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\nCREATE FUNCTION functest_sri1() RETURNS SETOF int\nLANGUAGE SQL\nSTABLE\nAS '\n    SELECT * FROM functest3;\n';\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\nSELECT * FROM functest_sri1();\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "EXPLAIN (verbose, costs off) SELECT * FROM functest_sri1();\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "\nCREATE FUNCTION functest_sri2() RETURNS SETOF int\nLANGUAGE SQL\nSTABLE\nBEGIN ATOMIC\n    SELECT * FROM functest3;\nEND;\n",
+   "offset": 354
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\nSELECT * FROM functest_sri2();\n",
+   "offset": 361
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "EXPLAIN (verbose, costs off) SELECT * FROM functest_sri2();\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "\nDROP TABLE functest3 CASCADE;\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\n\n-- Check behavior of VOID-returning SQL functions\n\nCREATE FUNCTION voidtest1(a int) RETURNS VOID LANGUAGE SQL AS\n$$ SELECT a + 1 $$;\n",
+   "offset": 366
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "SELECT voidtest1(42);\n",
+   "offset": 372
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\nCREATE FUNCTION voidtest2(a int, b int) RETURNS VOID LANGUAGE SQL AS\n$$ SELECT voidtest1(a + b) $$;\n",
+   "offset": 373
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "SELECT voidtest2(11,22);\n",
+   "offset": 376
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\n-- currently, we can inline voidtest2 but not voidtest1\nEXPLAIN (verbose, costs off) SELECT voidtest2(11,22);\n",
+   "offset": 377
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "\nCREATE TEMP TABLE sometable(f1 int);\n",
+   "offset": 380
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "\nCREATE FUNCTION voidtest3(a int) RETURNS VOID LANGUAGE SQL AS\n$$ INSERT INTO sometable VALUES(a + 1) $$;\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "SELECT voidtest3(17);\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\nCREATE FUNCTION voidtest4(a int) RETURNS VOID LANGUAGE SQL AS\n$$ INSERT INTO sometable VALUES(a - 1) RETURNING f1 $$;\n",
+   "offset": 386
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "SELECT voidtest4(39);\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\nTABLE sometable;\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "\nCREATE FUNCTION voidtest5(a int) RETURNS SETOF VOID LANGUAGE SQL AS\n$$ SELECT generate_series(1, a) $$ STABLE;\n",
+   "offset": 392
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "SELECT * FROM voidtest5(3);\n",
+   "offset": 395
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "\n-- DDL within a SQL function can now affect later statements in the function;\n-- though that doesn't work if check_function_bodies is on.\n\nSET check_function_bodies TO off;\n",
+   "offset": 396
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "\nCREATE FUNCTION create_and_insert() RETURNS VOID LANGUAGE sql AS $$\n  create table ddl_test (f1 int);\n  insert into ddl_test values (1.2);\n$$;\n",
+   "offset": 401
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "\nSELECT create_and_insert();\n",
+   "offset": 406
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\nTABLE ddl_test;\n",
+   "offset": 408
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "\nCREATE FUNCTION alter_and_insert() RETURNS VOID LANGUAGE sql AS $$\n  alter table ddl_test alter column f1 type numeric;\n  insert into ddl_test values (1.2);\n$$;\n",
+   "offset": 410
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\nSELECT alter_and_insert();\n",
+   "offset": 415
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "\nTABLE ddl_test;\n",
+   "offset": 417
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\nRESET check_function_bodies;\n",
+   "offset": 419
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "\n-- Regression tests for bugs:\n\n-- Check that arguments that are R/W expanded datums aren't corrupted by\n-- multiple uses.  This test knows that array_append() returns a R/W datum\n-- and will modify a R/W array input in-place.  We use SETOF to prevent\n-- inlining of the SQL function.\nCREATE FUNCTION double_append(anyarray, anyelement) RETURNS SETOF anyarray\nLANGUAGE SQL IMMUTABLE AS\n$$ SELECT array_append($1, $2) || array_append($1, $2) $$;\n",
+   "offset": 421
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "\nSELECT double_append(array_append(ARRAY[q1], q2), q3)\n  FROM (VALUES(1,2,3), (4,5,6)) v(q1,q2,q3);\n",
+   "offset": 431
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "\n-- Things that shouldn't work:\n\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'SELECT ''not an integer'';';\n",
+   "offset": 434
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'not even SQL';\n",
+   "offset": 439
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'SELECT 1, 2, 3;';\n",
+   "offset": 442
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'SELECT $2;';\n",
+   "offset": 445
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS 'a', 'b';\n",
+   "offset": 448
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "\nCREATE FUNCTION test1 (int) RETURNS int LANGUAGE SQL\n    AS '';\n",
+   "offset": 451
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "\n-- make sure empty-body case is handled at execution time, too\nSET check_function_bodies = off;\n",
+   "offset": 454
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "CREATE FUNCTION test1 (anyelement) RETURNS anyarray LANGUAGE SQL\n    AS '';\n",
+   "offset": 457
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "SELECT test1(0);\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "RESET check_function_bodies;\n",
+   "offset": 460
+  }
+ ],
+ "notes": "{\"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/create_function_sql.out\", \"first_judged_line\": 451, \"judged_steps\": [154, 155, 156, 157, 158], \"other_test_files\": [], \"runner_guard\": \"ok\", \"session_flags\": [\"set\", \"temp_object\"], \"set\": \"kerror\", \"steps_lines\": [1, 460], \"test_file\": \"src/test/regress/sql/create_function_sql.sql\", \"unechoed_steps\": []}"
+}
