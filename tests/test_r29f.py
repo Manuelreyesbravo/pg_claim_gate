@@ -44,6 +44,9 @@ class S1SpiInRegressLib(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root, True)
         ptree = os.path.join(root, "ptree")
         os.makedirs(os.path.join(ptree, "contrib", "spi") if with_spi else ptree)
+        if with_spi:            # round r30a: a module is installed only if its source is there
+            for m in B.SPI_REGRESS:
+                open(os.path.join(ptree, "contrib", "spi", f"{m}.c"), "w").close()
         base = _base()
         with mock.patch.dict(os.environ, {"PCG_HOME": root}):
             tmp = P.untrusted_dir("p" + "a" * 11) + ".tmp"

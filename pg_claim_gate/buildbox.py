@@ -52,6 +52,9 @@ REGRESS_LIB = "lib/pcg-regress"        # regress.so + spi modules of the PATCHED
 # round r29f (night L, Manu 10-12): the spi modules the regression tests load from PG_LIBDIR
 # (triggers.sql before mid-2025: autoinc, refint), as the base install's regress dir has them;
 # without them every patched run of such a base failed `triggers` (6 false BREAKS(tests)).
+# Round r30a (Hou pilot, 11-12): only the modules whose source the PATCHED tree has. master
+# dropped refint (5e90e0914cf, 2026-07-08); installing it unconditionally failed every patched
+# build on master as DOES_NOT_BUILD, a false verdict of the harness, not of the patch.
 SPI_REGRESS = ("autoinc", "refint")
 # The layout of REGRESS_LIB a finalized untrusted install was built with: an install of an
 # earlier layout is never reused (patched_build).
@@ -101,6 +104,8 @@ def build_spec(base_inst, ptree: str, tmp_prefix: str, flags, *, scratch: str,
     if os.path.isdir(spi):           # a tree without contrib/spi: its tests say so (BREAKS)
         steps.append(mk + ["-C", spi, ccv])
         for m in SPI_REGRESS:
+            if not os.path.isfile(os.path.join(spi, f"{m}.c")):
+                continue                 # not in this tree (refint after 5e90e0914cf)
             steps.append(["install", "-D", "-m", "755", os.path.join(spi, f"{m}.so"),
                           os.path.join(tmp_prefix, REGRESS_LIB, f"{m}.so")])
     from . import sandbox
@@ -382,6 +387,15 @@ def untrusted_log_path(key: str) -> str:
     return patches.untrusted_dir(key) + ".build.log"
 
 
+def failed_log_path(key: str) -> str:
+    """inst-untrusted/<key>.failed.build.log (round r30a): the output of a patched build that
+    did not finish as ok. Before r30a it was kept only with out_dir, so the real path lost it
+    and a false DOES_NOT_BUILD (Hou pilot, master) left nothing to diagnose but its sha256.
+    Untrusted text, never read into a verdict; overwritten by the next attempt."""
+    from . import patches
+    return patches.untrusted_dir(key) + ".failed.build.log"
+
+
 def patched_build(it: dict, base_inst, *, pstate: str, contrib=None, timeout_s: float = 2400.0,
                   snapshot=None, run=None, out_dir: str | None = None) -> dict:
     """Round r29e W3 (design-e2 6.3): one patched build of item it on the HELD base install.
@@ -499,6 +513,9 @@ def patched_build(it: dict, base_inst, *, pstate: str, contrib=None, timeout_s: 
                 # the host refuses what the build installed (design 6.3 step 4): DOES_NOT_BUILD
                 section["ok"], section["class"] = False, "build_failed"
                 section["install_refused"] = str(e)[:300]
+        if section["class"] != "ok":
+            with open(failed_log_path(key), "wb") as f:
+                f.write(log)
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
             with open(os.path.join(out_dir, f"{key}.build.out"), "wb") as f:
