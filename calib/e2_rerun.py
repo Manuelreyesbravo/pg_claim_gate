@@ -32,6 +32,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import e2_campaign as EC  # noqa: E402
+import export_rewrites  # noqa: E402
 from e2_campaign_c import sens_key  # noqa: E402
 
 REPORT_SCHEMA = "pg_claim_gate/e2-report-rerun/v1"
@@ -45,22 +46,22 @@ def _load(path: str) -> dict:
 
 def _orig(camp_dir: str) -> tuple:
     camp = _load(os.path.join(camp_dir, "campaign.json"))
-    with open(os.path.join(camp_dir, "campaign.json"), "rb") as f:
-        csha = hashlib.sha256(f.read()).hexdigest()
+    csha = export_rewrites.campaign_sha256(os.path.join(camp_dir, "campaign.json"))
     res = _load(os.path.join(camp_dir, "runs", "results.json")).get("results") or {}
     return camp, csha, res
 
 
-def _copy_claim(job: dict, out: str) -> tuple:
-    """(new path, bytes) of the job's claim copied into OUT/claims; its sha256 is checked."""
-    with open(job["claim"], "rb") as f:
+def _copy_claim(job: dict, out: str, camp_dir: str = "") -> tuple:
+    """(new path, bytes) of the job's claim copied into OUT/claims; its sha256 is checked. A
+    relative claim path (an exported campaign) is read from the campaign's directory."""
+    with open(os.path.join(camp_dir, job["claim"]), "rb") as f:
         raw = f.read()
     if hashlib.sha256(raw).hexdigest() != job["claim_sha256"]:
         raise ValueError(f"{job['id']}: claim file differs from the campaign's sha256")
     return os.path.join(os.path.abspath(out), "claims", os.path.basename(job["claim"])), raw
 
 
-def final_pair_jobs(camp: dict, res: dict, out: str) -> tuple:
+def final_pair_jobs(camp: dict, res: dict, out: str, camp_dir: str = "") -> tuple:
     """(jobs, files, skipped): pure apart from reading claim files."""
     jobs, files, skipped = [], {}, []
     for job in camp["jobs"]:
@@ -72,7 +73,7 @@ def final_pair_jobs(camp: dict, res: dict, out: str) -> tuple:
         if x is None or x not in at or (x - 1) not in at:
             skipped.append({"id": job["id"], "why": "the final pair is not both observed"})
             continue
-        path, raw = _copy_claim(job, out)
+        path, raw = _copy_claim(job, out, camp_dir)
         files[path] = raw
         hat, top = at[x - 1]["sha"], at[x]["sha"]
         inverse = job.get("direction", "inverse") == "inverse"
@@ -86,13 +87,13 @@ def final_pair_jobs(camp: dict, res: dict, out: str) -> tuple:
     return jobs, files, skipped
 
 
-def research_jobs(camp: dict, out: str, n: int = RESEARCH_N) -> tuple:
+def research_jobs(camp: dict, out: str, n: int = RESEARCH_N, camp_dir: str = "") -> tuple:
     """The rule's n jobs (sha256 of truth F ascending), copied with new ids."""
     cand = [j for j in camp["jobs"] if (j.get("truth") or {}).get("F")]
     pick = sorted(cand, key=lambda j: sens_key(j["truth"]["F"]))[:n]
     jobs, files = [], {}
     for job in pick:
-        path, raw = _copy_claim(job, out)
+        path, raw = _copy_claim(job, out, camp_dir)
         files[path] = raw
         nj = dict(job, id="rs-" + job["id"], claim=path)
         nj["truth"] = dict(job["truth"], of=job["id"])
@@ -119,12 +120,12 @@ def write(kind: str, camp_dir: str, out: str, name: str, n: int = RESEARCH_N, *,
             return 2
     camp, csha, res = _orig(camp_dir)
     if kind == "final-pair":
-        jobs, files, skipped = final_pair_jobs(camp, res, out)
+        jobs, files, skipped = final_pair_jobs(camp, res, out, camp_dir)
         rule = ("every FOUND or PRESENT_SINCE job of the original: one two-point job at its "
                 "final pair "
                 "(X^, X); none chosen by its outcome")
     else:
-        jobs, files = research_jobs(camp, out, n)
+        jobs, files = research_jobs(camp, out, n, camp_dir)
         skipped = []
         rule = (f"the {n} jobs with the smallest sha256 of truth F (design-e2 7.3 "
                 "sensitivity rule), registered after the first results were read")

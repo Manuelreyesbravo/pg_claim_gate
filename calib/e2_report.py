@@ -54,6 +54,7 @@ for _p in (ROOT, HERE):
         sys.path.insert(0, _p)
 
 import k1_run  # noqa: E402  (the E1 definitions, reused as they are)
+import export_rewrites  # noqa: E402
 from pg_claim_gate import verify  # noqa: E402
 
 SCHEMA = "pg_claim_gate/e2-report-twopoint/v1"
@@ -132,7 +133,7 @@ def collect(d: str, *, selection: str | None = None, claims_dir: str | None = No
     camp_path = os.path.join(d, "campaign.json")
     runs = os.path.join(d, "runs")
     camp = _load(camp_path)
-    camp_sha = _sha256_file(camp_path)
+    camp_sha = export_rewrites.campaign_sha256(camp_path)   # sealed sha256 of an export copy
     res = _load(os.path.join(runs, "results.json"))
     try:
         with open(os.path.join(runs, "journal.jsonl"), "rb") as f:

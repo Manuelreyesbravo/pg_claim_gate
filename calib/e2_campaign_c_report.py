@@ -404,6 +404,8 @@ def collect_blame(d: str, *, blame_set: str | None = None, claims_dir: str | Non
     if not jobs or len(got) != len(jobs) or not set(got) <= set(want):
         raise Refused(f"campaign Fs ({len(got)}) are not eligible core rows of the blame set")
     grid = IR.campaign_grid(camp, grid)
+    # an exported campaign names its claims relative to its directory (export_rewrites)
+    claims_dir = claims_dir or os.path.join(d, "claims")
     claims_cache, claims = {}, {}
     for j in jobs:
         tr = j["truth"]

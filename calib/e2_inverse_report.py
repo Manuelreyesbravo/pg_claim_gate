@@ -52,6 +52,7 @@ import random
 import statistics
 
 import e2_report as base
+import export_rewrites
 import k1_run
 from pg_claim_gate import bisect, sched
 
@@ -90,7 +91,7 @@ def load_runs(d: str) -> dict:
     camp_path = os.path.join(d, "campaign.json")
     runs = os.path.join(d, "runs")
     camp = base._load(camp_path)
-    camp_sha = base._sha256_file(camp_path)
+    camp_sha = export_rewrites.campaign_sha256(camp_path)   # sealed sha256 of an export copy
     res = base._load(os.path.join(runs, "results.json"))
     journal = _journal(os.path.join(runs, "journal.jsonl"))
     starts = [x for x in journal if x.get("type") == "start"]

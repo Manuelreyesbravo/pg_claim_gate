@@ -71,3 +71,20 @@ owns this file and rewrites it for the release.
   more probe (4 moves + 2 endpoints + at most 14 midpoints = 20 <= 24). A gallop is bounded by
   the grid's first commit (d747dc85aec5, 2023), so an older behaviour stays BOUNDS_INVALID
   (reason lo_back). Tests: tests/test_r30d.py.
+
+## E3 close (round r31, 2026-12-12): the results published
+
+- results/e3/ is published (allowlist in .gitignore): campaigns, claims, journals, per-check
+  verdicts and reports; the runner's pid and lock files stay out. Manifest results/e3/e3.sha256,
+  checked by tests/test_r31.py.
+- The campaigns named their claims by absolute path on the machine the runs used. The export
+  makes them relative (`claims/<name>.json`, which e2_run already resolved against the campaign's
+  directory) and lists each rewritten campaign with its sealed and exported sha256 in
+  results/e3/REWRITES.json. calib/export_rewrites.campaign_sha256 gives the sealed sha256 for a
+  listed copy; e2_inverse_report, e2_report, e2_flipcheck and e2_rerun use it where they compared
+  the campaign's own sha256 with the one its runs name. e2_flipcheck.collect, e2_rerun and
+  e2_campaign_c_report.collect_blame read a relative claim path from the campaign's directory.
+  The four reports generated again from the export are identical but for generated_utc.
+- results/e3/table-e3.md is written by results/e3/gen_table_e3.py from the published files only.
+- The tree manifest hard-run-e2/tree.sha256 is checked at fef5955 (EXPORT.md); the relicense
+  changed files it lists.

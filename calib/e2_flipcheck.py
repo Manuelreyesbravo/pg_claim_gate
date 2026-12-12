@@ -51,6 +51,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 import e2_campaign as EC  # noqa: E402
+import export_rewrites  # noqa: E402
 import k1_run  # noqa: E402
 import probe_sql  # noqa: E402
 import registry  # noqa: E402
@@ -250,7 +251,7 @@ def collect(d: str) -> dict:
                    .splitlines() if ln.strip()]
     except (OSError, ValueError) as e:
         raise Refused(f"{type(e).__name__}: {e}") from None
-    camp_sha = _sha(camp_raw)
+    camp_sha = export_rewrites.campaign_sha256(camp_path, camp_raw)   # sealed, for an export
     starts = [x for x in journal if x.get("type") == "start"]
     if not starts or any(s.get("campaign_sha256") != camp_sha for s in starts):
         raise Refused("journal start records do not name this campaign")
@@ -280,7 +281,7 @@ def collect(d: str) -> dict:
         if j.get("type") != "twopoint":
             raise Refused(f"job {j.get('id')} is not twopoint")
         tr = j.get("truth") or {}
-        cpath = j.get("claim") or ""
+        cpath = os.path.join(d, j.get("claim") or "")   # relative in an exported campaign
         try:
             raw = _read(cpath)
         except OSError:

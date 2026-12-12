@@ -18,7 +18,9 @@ to tell a reader, before they spend time on a report, what PostgreSQL itself say
 `results/e2/table-v5.md` lists every figure we state, each read by a script from a sealed run
 output; `results/e2/sources-v5.md` gives the sha256 of each of those outputs, and
 `results/e2/sources/` holds them. Read the table's "How to read these numbers" and "Not stated"
-sections before quoting a number. In short:
+sections before quoting a number. `results/e3/table-e3.md` does the same for the direct bisect
+after the `PRESENT_SINCE` rule, from the outputs in `results/e3/` (manifest `results/e3/e3.sha256`).
+In short:
 
 - Inverse bisect (find the commit where a committed fix's own test starts passing): EXACT 81 of
   88 on the registered set and 107 of 110 on a second, disjoint set; no case named a wrong commit.
@@ -27,6 +29,9 @@ sections before quoting a number. In short:
   behaviour. When the claim cannot run before X (the feature it uses is newer), the answer is
   `PRESENT_SINCE` X: present from X on, possibly older (since `bisect/v2`; the E2 direct-bisect
   figures in the table were measured under the earlier rule, which reported such an X as found).
+  On 18 new fixes chosen before any run (`results/e3/table-e3.md`), 11 got an answer: 2 named the
+  commit the fix cites, 9 gave a "present since" bound, 0 named a wrong commit (Wilson95 0% to
+  25.9%); 7 got no answer.
   When the good ref already shows the behaviour, `bisect --lo-back N` (off by default) looks
   further back, one more probe per move; raise `--max-steps` to match.
 - Two-point check (bug present at the fix's parent, gone at the fix) on 141 fixes no one had
