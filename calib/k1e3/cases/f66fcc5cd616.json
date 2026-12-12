@@ -1,0 +1,1093 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-f66fcc5cd616",
+ "source": {
+  "kind": "git",
+  "commit": "f66fcc5cd616da8d81a2d2f9b80a9f080796f4b6",
+  "date": "2023-12-01T10:22:13+05:30"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix an uninitialized access in hash_xlog_squeeze_page().",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- HASH_INDEX\n--\n\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "\nCREATE TABLE hash_i4_heap (\n\tseqno \t\tint4,\n\trandom \t\tint4\n);\n",
+   "\nCREATE TABLE hash_name_heap (\n\tseqno \t\tint4,\n\trandom \t\tname\n);\n",
+   "\nCREATE TABLE hash_txt_heap (\n\tseqno \t\tint4,\n\trandom \t\ttext\n);\n",
+   "\nCREATE TABLE hash_f8_heap (\n\tseqno\t\tint4,\n\trandom \t\tfloat8\n);\n",
+   "\n\\set filename :abs_srcdir '/data/hash.data'\n",
+   "COPY hash_i4_heap FROM :'filename';\n",
+   "COPY hash_name_heap FROM :'filename';\n",
+   "COPY hash_txt_heap FROM :'filename';\n",
+   "COPY hash_f8_heap FROM :'filename';\n",
+   "\n-- the data in this file has a lot of duplicates in the index key\n-- fields, leading to long bucket chains and lots of table expansion.\n-- this is therefore a stress test of the bucket overflow code (unlike\n-- the data in hash.data, which has unique index keys).\n--\n-- \\set filename :abs_srcdir '/data/hashovfl.data'\n-- COPY hash_ovfl_heap FROM :'filename';\n\nANALYZE hash_i4_heap;\n",
+   "ANALYZE hash_name_heap;\n",
+   "ANALYZE hash_txt_heap;\n",
+   "ANALYZE hash_f8_heap;\n",
+   "\nCREATE INDEX hash_i4_index ON hash_i4_heap USING hash (random int4_ops);\n",
+   "\nCREATE INDEX hash_name_index ON hash_name_heap USING hash (random name_ops);\n",
+   "\nCREATE INDEX hash_txt_index ON hash_txt_heap USING hash (random text_ops);\n",
+   "\nCREATE INDEX hash_f8_index ON hash_f8_heap USING hash (random float8_ops)\n  WITH (fillfactor=60);\n",
+   "\n--\n-- Also try building functional, expressional, and partial indexes on\n-- tables that already contain data.\n--\ncreate unique index hash_f8_index_1 on hash_f8_heap(abs(random));\n",
+   "create unique index hash_f8_index_2 on hash_f8_heap((seqno + 1), random);\n",
+   "create unique index hash_f8_index_3 on hash_f8_heap(random) where seqno > 1000;\n",
+   "\n--\n-- hash index\n-- grep 843938989 hash.data\n--\nSELECT * FROM hash_i4_heap\n   WHERE hash_i4_heap.random = 843938989;\n",
+   "\n--\n-- hash index\n-- grep 66766766 hash.data\n--\nSELECT * FROM hash_i4_heap\n   WHERE hash_i4_heap.random = 66766766;\n",
+   "\n--\n-- hash index\n-- grep 1505703298 hash.data\n--\nSELECT * FROM hash_name_heap\n   WHERE hash_name_heap.random = '1505703298'::name;\n",
+   "\n--\n-- hash index\n-- grep 7777777 hash.data\n--\nSELECT * FROM hash_name_heap\n   WHERE hash_name_heap.random = '7777777'::name;\n",
+   "\n--\n-- hash index\n-- grep 1351610853 hash.data\n--\nSELECT * FROM hash_txt_heap\n   WHERE hash_txt_heap.random = '1351610853'::text;\n",
+   "\n--\n-- hash index\n-- grep 111111112222222233333333 hash.data\n--\nSELECT * FROM hash_txt_heap\n   WHERE hash_txt_heap.random = '111111112222222233333333'::text;\n",
+   "\n--\n-- hash index\n-- grep 444705537 hash.data\n--\nSELECT * FROM hash_f8_heap\n   WHERE hash_f8_heap.random = '444705537'::float8;\n",
+   "\n--\n-- hash index\n-- grep 88888888 hash.data\n--\nSELECT * FROM hash_f8_heap\n   WHERE hash_f8_heap.random = '88888888'::float8;\n",
+   "\n--\n-- hash index\n-- grep '^90[^0-9]' hashovfl.data\n--\n-- SELECT count(*) AS i988 FROM hash_ovfl_heap\n--    WHERE x = 90;\n\n--\n-- hash index\n-- grep '^1000[^0-9]' hashovfl.data\n--\n-- SELECT count(*) AS i0 FROM hash_ovfl_heap\n--    WHERE x = 1000;\n\n--\n-- HASH\n--\nUPDATE hash_i4_heap\n   SET random = 1\n   WHERE hash_i4_heap.seqno = 1492;\n",
+   "\nSELECT h.seqno AS i1492, h.random AS i1\n   FROM hash_i4_heap h\n   WHERE h.random = 1;\n",
+   "\nUPDATE hash_i4_heap\n   SET seqno = 20000\n   WHERE hash_i4_heap.random = 1492795354;\n",
+   "\nSELECT h.seqno AS i20000\n   FROM hash_i4_heap h\n   WHERE h.random = 1492795354;\n",
+   "\nUPDATE hash_name_heap\n   SET random = '0123456789abcdef'::name\n   WHERE hash_name_heap.seqno = 6543;\n",
+   "\nSELECT h.seqno AS i6543, h.random AS c0_to_f\n   FROM hash_name_heap h\n   WHERE h.random = '0123456789abcdef'::name;\n",
+   "\nUPDATE hash_name_heap\n   SET seqno = 20000\n   WHERE hash_name_heap.random = '76652222'::name;\n",
+   "\n--\n-- this is the row we just replaced; index scan should return zero rows\n--\nSELECT h.seqno AS emptyset\n   FROM hash_name_heap h\n   WHERE h.random = '76652222'::name;\n",
+   "\nUPDATE hash_txt_heap\n   SET random = '0123456789abcdefghijklmnop'::text\n   WHERE hash_txt_heap.seqno = 4002;\n",
+   "\nSELECT h.seqno AS i4002, h.random AS c0_to_p\n   FROM hash_txt_heap h\n   WHERE h.random = '0123456789abcdefghijklmnop'::text;\n",
+   "\nUPDATE hash_txt_heap\n   SET seqno = 20000\n   WHERE hash_txt_heap.random = '959363399'::text;\n",
+   "\nSELECT h.seqno AS t20000\n   FROM hash_txt_heap h\n   WHERE h.random = '959363399'::text;\n",
+   "\nUPDATE hash_f8_heap\n   SET random = '-1234.1234'::float8\n   WHERE hash_f8_heap.seqno = 8906;\n",
+   "\nSELECT h.seqno AS i8096, h.random AS f1234_1234\n   FROM hash_f8_heap h\n   WHERE h.random = '-1234.1234'::float8;\n",
+   "\nUPDATE hash_f8_heap\n   SET seqno = 20000\n   WHERE hash_f8_heap.random = '488912369'::float8;\n",
+   "\nSELECT h.seqno AS f20000\n   FROM hash_f8_heap h\n   WHERE h.random = '488912369'::float8;\n",
+   "\n-- UPDATE hash_ovfl_heap\n--    SET x = 1000\n--   WHERE x = 90;\n\n-- this vacuums the index as well\n-- VACUUM hash_ovfl_heap;\n\n-- SELECT count(*) AS i0 FROM hash_ovfl_heap\n--   WHERE x = 90;\n\n-- SELECT count(*) AS i988 FROM hash_ovfl_heap\n--  WHERE x = 1000;\n\n--\n-- Cause some overflow insert and splits.\n--\nCREATE TABLE hash_split_heap (keycol INT);\n",
+   "INSERT INTO hash_split_heap SELECT 1 FROM generate_series(1, 500) a;\n",
+   "CREATE INDEX hash_split_index on hash_split_heap USING HASH (keycol);\n",
+   "INSERT INTO hash_split_heap SELECT 1 FROM generate_series(1, 5000) a;\n",
+   "\n-- Let's do a backward scan.\nBEGIN;\n",
+   "SET enable_seqscan = OFF;\n",
+   "SET enable_bitmapscan = OFF;\n",
+   "\nDECLARE c CURSOR FOR SELECT * from hash_split_heap WHERE keycol = 1;\n",
+   "MOVE FORWARD ALL FROM c;\n",
+   "MOVE BACKWARD 10000 FROM c;\n",
+   "MOVE BACKWARD ALL FROM c;\n",
+   "CLOSE c;\n",
+   "END;\n",
+   "\n-- DELETE, INSERT, VACUUM.\nDELETE FROM hash_split_heap WHERE keycol = 1;\n",
+   "INSERT INTO hash_split_heap SELECT a/2 FROM generate_series(1, 25000) a;\n",
+   "\nVACUUM hash_split_heap;\n",
+   "\n-- Rebuild the index using a different fillfactor\nALTER INDEX hash_split_index SET (fillfactor = 10);\n",
+   "REINDEX INDEX hash_split_index;\n",
+   "\n-- Clean up.\nDROP TABLE hash_split_heap;\n",
+   "\n-- Testcases for removing overflow pages.\nCREATE TABLE hash_cleanup_heap(keycol INT);\n",
+   "CREATE INDEX hash_cleanup_index on hash_cleanup_heap USING HASH (keycol);\n",
+   "\n-- Insert tuples to both the primary bucket page and overflow pages.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 500) as i;\n",
+   "\n-- Fill overflow pages by \"dead\" tuples.\nBEGIN;\n",
+   "INSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 1000) as i;\n",
+   "ROLLBACK;\n",
+   "\n-- Checkpoint will ensure that all hash buffers are cleaned before we try\n-- to remove overflow pages.\nCHECKPOINT;\n",
+   "\n-- This will squeeze the bucket and remove overflow pages.\nVACUUM hash_cleanup_heap;\n",
+   "\nTRUNCATE hash_cleanup_heap;\n",
+   "\n-- Insert a few tuples so that the primary bucket page doesn't get full and\n-- tuples can be moved to it.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 50) as i;\n",
+   "\n-- Fill overflow pages by \"dead\" tuples.\nBEGIN;\n",
+   "INSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 1500) as i;\n",
+   "ROLLBACK;\n",
+   "\n-- And insert some tuples again. During squeeze operation, these will be moved\n-- to the primary bucket allowing to test freeing intermediate overflow pages.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 500) as i;\n",
+   "\nCHECKPOINT;\n",
+   "VACUUM hash_cleanup_heap;\n",
+   "\nTRUNCATE hash_cleanup_heap;\n",
+   "\n-- Insert tuples to both the primary bucket page and overflow pages.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 500) as i;\n",
+   "-- Fill overflow pages by \"dead\" tuples.\nBEGIN;\n",
+   "INSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 1500) as i;\n",
+   "ROLLBACK;\n",
+   "-- And insert some tuples again. During squeeze operation, these will be moved\n-- to other overflow pages and also allow overflow pages filled by dead tuples\n-- to be freed. Note the main purpose of this test is to test the case where\n-- we don't need to move any tuple from the overflow page being freed.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 50) as i;\n",
+   "\nCHECKPOINT;\n",
+   "VACUUM hash_cleanup_heap;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "hash_index"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- HASH_INDEX\n--\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE TABLE hash_i4_heap (\n\tseqno \t\tint4,\n\trandom \t\tint4\n);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE hash_name_heap (\n\tseqno \t\tint4,\n\trandom \t\tname\n);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE TABLE hash_txt_heap (\n\tseqno \t\tint4,\n\trandom \t\ttext\n);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE hash_f8_heap (\n\tseqno\t\tint4,\n\trandom \t\tfloat8\n);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "\\set filename :abs_srcdir '/data/hash.data'\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "COPY hash_i4_heap FROM :'filename';\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "COPY hash_name_heap FROM :'filename';\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "COPY hash_txt_heap FROM :'filename';\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "COPY hash_f8_heap FROM :'filename';\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- the data in this file has a lot of duplicates in the index key\n-- fields, leading to long bucket chains and lots of table expansion.\n-- this is therefore a stress test of the bucket overflow code (unlike\n-- the data in hash.data, which has unique index keys).\n--\n-- \\set filename :abs_srcdir '/data/hashovfl.data'\n-- COPY hash_ovfl_heap FROM :'filename';\nANALYZE hash_i4_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "ANALYZE hash_name_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "ANALYZE hash_txt_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "ANALYZE hash_f8_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "CREATE INDEX hash_i4_index ON hash_i4_heap USING hash (random int4_ops);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "CREATE INDEX hash_name_index ON hash_name_heap USING hash (random name_ops);\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "CREATE INDEX hash_txt_index ON hash_txt_heap USING hash (random text_ops);\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "CREATE INDEX hash_f8_index ON hash_f8_heap USING hash (random float8_ops)\n  WITH (fillfactor=60);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "--\n-- Also try building functional, expressional, and partial indexes on\n-- tables that already contain data.\n--\ncreate unique index hash_f8_index_1 on hash_f8_heap(abs(random));\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "create unique index hash_f8_index_2 on hash_f8_heap((seqno + 1), random);\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "create unique index hash_f8_index_3 on hash_f8_heap(random) where seqno > 1000;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "--\n-- hash index\n-- grep 843938989 hash.data\n--\nSELECT * FROM hash_i4_heap\n   WHERE hash_i4_heap.random = 843938989;\n seqno |  random   \n-------+-----------\n    15 | 843938989\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "--\n-- hash index\n-- grep 66766766 hash.data\n--\nSELECT * FROM hash_i4_heap\n   WHERE hash_i4_heap.random = 66766766;\n seqno | random \n-------+--------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "--\n-- hash index\n-- grep 1505703298 hash.data\n--\nSELECT * FROM hash_name_heap\n   WHERE hash_name_heap.random = '1505703298'::name;\n seqno |   random   \n-------+------------\n  9838 | 1505703298\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "--\n-- hash index\n-- grep 7777777 hash.data\n--\nSELECT * FROM hash_name_heap\n   WHERE hash_name_heap.random = '7777777'::name;\n seqno | random \n-------+--------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "--\n-- hash index\n-- grep 1351610853 hash.data\n--\nSELECT * FROM hash_txt_heap\n   WHERE hash_txt_heap.random = '1351610853'::text;\n seqno |   random   \n-------+------------\n  5677 | 1351610853\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "--\n-- hash index\n-- grep 111111112222222233333333 hash.data\n--\nSELECT * FROM hash_txt_heap\n   WHERE hash_txt_heap.random = '111111112222222233333333'::text;\n seqno | random \n-------+--------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "--\n-- hash index\n-- grep 444705537 hash.data\n--\nSELECT * FROM hash_f8_heap\n   WHERE hash_f8_heap.random = '444705537'::float8;\n seqno |  random   \n-------+-----------\n  7853 | 444705537\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "--\n-- hash index\n-- grep 88888888 hash.data\n--\nSELECT * FROM hash_f8_heap\n   WHERE hash_f8_heap.random = '88888888'::float8;\n seqno | random \n-------+--------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "--\n-- hash index\n-- grep '^90[^0-9]' hashovfl.data\n--\n-- SELECT count(*) AS i988 FROM hash_ovfl_heap\n--    WHERE x = 90;\n--\n-- hash index\n-- grep '^1000[^0-9]' hashovfl.data\n--\n-- SELECT count(*) AS i0 FROM hash_ovfl_heap\n--    WHERE x = 1000;\n--\n-- HASH\n--\nUPDATE hash_i4_heap\n   SET random = 1\n   WHERE hash_i4_heap.seqno = 1492;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT h.seqno AS i1492, h.random AS i1\n   FROM hash_i4_heap h\n   WHERE h.random = 1;\n i1492 | i1 \n-------+----\n  1492 |  1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "UPDATE hash_i4_heap\n   SET seqno = 20000\n   WHERE hash_i4_heap.random = 1492795354;\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT h.seqno AS i20000\n   FROM hash_i4_heap h\n   WHERE h.random = 1492795354;\n i20000 \n--------\n  20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "UPDATE hash_name_heap\n   SET random = '0123456789abcdef'::name\n   WHERE hash_name_heap.seqno = 6543;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT h.seqno AS i6543, h.random AS c0_to_f\n   FROM hash_name_heap h\n   WHERE h.random = '0123456789abcdef'::name;\n i6543 |     c0_to_f      \n-------+------------------\n  6543 | 0123456789abcdef\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "UPDATE hash_name_heap\n   SET seqno = 20000\n   WHERE hash_name_heap.random = '76652222'::name;\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "--\n-- this is the row we just replaced; index scan should return zero rows\n--\nSELECT h.seqno AS emptyset\n   FROM hash_name_heap h\n   WHERE h.random = '76652222'::name;\n emptyset \n----------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "UPDATE hash_txt_heap\n   SET random = '0123456789abcdefghijklmnop'::text\n   WHERE hash_txt_heap.seqno = 4002;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT h.seqno AS i4002, h.random AS c0_to_p\n   FROM hash_txt_heap h\n   WHERE h.random = '0123456789abcdefghijklmnop'::text;\n i4002 |          c0_to_p           \n-------+----------------------------\n  4002 | 0123456789abcdefghijklmnop\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "UPDATE hash_txt_heap\n   SET seqno = 20000\n   WHERE hash_txt_heap.random = '959363399'::text;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT h.seqno AS t20000\n   FROM hash_txt_heap h\n   WHERE h.random = '959363399'::text;\n t20000 \n--------\n  20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "UPDATE hash_f8_heap\n   SET random = '-1234.1234'::float8\n   WHERE hash_f8_heap.seqno = 8906;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SELECT h.seqno AS i8096, h.random AS f1234_1234\n   FROM hash_f8_heap h\n   WHERE h.random = '-1234.1234'::float8;\n i8096 | f1234_1234 \n-------+------------\n  8906 | -1234.1234\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "UPDATE hash_f8_heap\n   SET seqno = 20000\n   WHERE hash_f8_heap.random = '488912369'::float8;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "SELECT h.seqno AS f20000\n   FROM hash_f8_heap h\n   WHERE h.random = '488912369'::float8;\n f20000 \n--------\n  20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- UPDATE hash_ovfl_heap\n--    SET x = 1000\n--   WHERE x = 90;\n-- this vacuums the index as well\n-- VACUUM hash_ovfl_heap;\n-- SELECT count(*) AS i0 FROM hash_ovfl_heap\n--   WHERE x = 90;\n-- SELECT count(*) AS i988 FROM hash_ovfl_heap\n--  WHERE x = 1000;\n--\n-- Cause some overflow insert and splits.\n--\nCREATE TABLE hash_split_heap (keycol INT);\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "INSERT INTO hash_split_heap SELECT 1 FROM generate_series(1, 500) a;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "CREATE INDEX hash_split_index on hash_split_heap USING HASH (keycol);\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "INSERT INTO hash_split_heap SELECT 1 FROM generate_series(1, 5000) a;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- Let's do a backward scan.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SET enable_seqscan = OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SET enable_bitmapscan = OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "DECLARE c CURSOR FOR SELECT * from hash_split_heap WHERE keycol = 1;\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "MOVE FORWARD ALL FROM c;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "MOVE BACKWARD 10000 FROM c;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "MOVE BACKWARD ALL FROM c;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "CLOSE c;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "END;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "-- DELETE, INSERT, VACUUM.\nDELETE FROM hash_split_heap WHERE keycol = 1;\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "INSERT INTO hash_split_heap SELECT a/2 FROM generate_series(1, 25000) a;\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "VACUUM hash_split_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- Rebuild the index using a different fillfactor\nALTER INDEX hash_split_index SET (fillfactor = 10);\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "REINDEX INDEX hash_split_index;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "-- Clean up.\nDROP TABLE hash_split_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "-- Testcases for removing overflow pages.\nCREATE TABLE hash_cleanup_heap(keycol INT);\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "CREATE INDEX hash_cleanup_index on hash_cleanup_heap USING HASH (keycol);\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "-- Insert tuples to both the primary bucket page and overflow pages.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 500) as i;\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "-- Fill overflow pages by \"dead\" tuples.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "INSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 1000) as i;\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "-- Checkpoint will ensure that all hash buffers are cleaned before we try\n-- to remove overflow pages.\nCHECKPOINT;\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "-- This will squeeze the bucket and remove overflow pages.\nVACUUM hash_cleanup_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "TRUNCATE hash_cleanup_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "-- Insert a few tuples so that the primary bucket page doesn't get full and\n-- tuples can be moved to it.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 50) as i;\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "-- Fill overflow pages by \"dead\" tuples.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "INSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 1500) as i;\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "-- And insert some tuples again. During squeeze operation, these will be moved\n-- to the primary bucket allowing to test freeing intermediate overflow pages.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 500) as i;\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "CHECKPOINT;\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "VACUUM hash_cleanup_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "TRUNCATE hash_cleanup_heap;\n",
+    "judged": true
+   },
+   {
+    "step": 81,
+    "expected": "-- Insert tuples to both the primary bucket page and overflow pages.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 500) as i;\n",
+    "judged": true
+   },
+   {
+    "step": 82,
+    "expected": "-- Fill overflow pages by \"dead\" tuples.\nBEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 83,
+    "expected": "INSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 1500) as i;\n",
+    "judged": true
+   },
+   {
+    "step": 84,
+    "expected": "ROLLBACK;\n",
+    "judged": true
+   },
+   {
+    "step": 85,
+    "expected": "-- And insert some tuples again. During squeeze operation, these will be moved\n-- to other overflow pages and also allow overflow pages filled by dead tuples\n-- to be freed. Note the main purpose of this test is to test the case where\n-- we don't need to move any tuple from the overflow page being freed.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 50) as i;\n",
+    "judged": true
+   },
+   {
+    "step": 86,
+    "expected": "CHECKPOINT;\n",
+    "judged": true
+   },
+   {
+    "step": 87,
+    "expected": "VACUUM hash_cleanup_heap;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "f66fcc5cd616da8d81a2d2f9b80a9f080796f4b6",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- HASH_INDEX\n--\n\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE TABLE hash_i4_heap (\n\tseqno \t\tint4,\n\trandom \t\tint4\n);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE TABLE hash_name_heap (\n\tseqno \t\tint4,\n\trandom \t\tname\n);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE TABLE hash_txt_heap (\n\tseqno \t\tint4,\n\trandom \t\ttext\n);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nCREATE TABLE hash_f8_heap (\n\tseqno\t\tint4,\n\trandom \t\tfloat8\n);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n\\set filename :abs_srcdir '/data/hash.data'\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "COPY hash_i4_heap FROM :'filename';\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "COPY hash_name_heap FROM :'filename';\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "COPY hash_txt_heap FROM :'filename';\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "COPY hash_f8_heap FROM :'filename';\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- the data in this file has a lot of duplicates in the index key\n-- fields, leading to long bucket chains and lots of table expansion.\n-- this is therefore a stress test of the bucket overflow code (unlike\n-- the data in hash.data, which has unique index keys).\n--\n-- \\set filename :abs_srcdir '/data/hashovfl.data'\n-- COPY hash_ovfl_heap FROM :'filename';\n\nANALYZE hash_i4_heap;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "ANALYZE hash_name_heap;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "ANALYZE hash_txt_heap;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "ANALYZE hash_f8_heap;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nCREATE INDEX hash_i4_index ON hash_i4_heap USING hash (random int4_ops);\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nCREATE INDEX hash_name_index ON hash_name_heap USING hash (random name_ops);\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nCREATE INDEX hash_txt_index ON hash_txt_heap USING hash (random text_ops);\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\nCREATE INDEX hash_f8_index ON hash_f8_heap USING hash (random float8_ops)\n  WITH (fillfactor=60);\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n--\n-- Also try building functional, expressional, and partial indexes on\n-- tables that already contain data.\n--\ncreate unique index hash_f8_index_1 on hash_f8_heap(abs(random));\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "create unique index hash_f8_index_2 on hash_f8_heap((seqno + 1), random);\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "create unique index hash_f8_index_3 on hash_f8_heap(random) where seqno > 1000;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n--\n-- hash index\n-- grep 843938989 hash.data\n--\nSELECT * FROM hash_i4_heap\n   WHERE hash_i4_heap.random = 843938989;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n--\n-- hash index\n-- grep 66766766 hash.data\n--\nSELECT * FROM hash_i4_heap\n   WHERE hash_i4_heap.random = 66766766;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n--\n-- hash index\n-- grep 1505703298 hash.data\n--\nSELECT * FROM hash_name_heap\n   WHERE hash_name_heap.random = '1505703298'::name;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n--\n-- hash index\n-- grep 7777777 hash.data\n--\nSELECT * FROM hash_name_heap\n   WHERE hash_name_heap.random = '7777777'::name;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n--\n-- hash index\n-- grep 1351610853 hash.data\n--\nSELECT * FROM hash_txt_heap\n   WHERE hash_txt_heap.random = '1351610853'::text;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n--\n-- hash index\n-- grep 111111112222222233333333 hash.data\n--\nSELECT * FROM hash_txt_heap\n   WHERE hash_txt_heap.random = '111111112222222233333333'::text;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\n--\n-- hash index\n-- grep 444705537 hash.data\n--\nSELECT * FROM hash_f8_heap\n   WHERE hash_f8_heap.random = '444705537'::float8;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\n--\n-- hash index\n-- grep 88888888 hash.data\n--\nSELECT * FROM hash_f8_heap\n   WHERE hash_f8_heap.random = '88888888'::float8;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n--\n-- hash index\n-- grep '^90[^0-9]' hashovfl.data\n--\n-- SELECT count(*) AS i988 FROM hash_ovfl_heap\n--    WHERE x = 90;\n\n--\n-- hash index\n-- grep '^1000[^0-9]' hashovfl.data\n--\n-- SELECT count(*) AS i0 FROM hash_ovfl_heap\n--    WHERE x = 1000;\n\n--\n-- HASH\n--\nUPDATE hash_i4_heap\n   SET random = 1\n   WHERE hash_i4_heap.seqno = 1492;\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nSELECT h.seqno AS i1492, h.random AS i1\n   FROM hash_i4_heap h\n   WHERE h.random = 1;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nUPDATE hash_i4_heap\n   SET seqno = 20000\n   WHERE hash_i4_heap.random = 1492795354;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nSELECT h.seqno AS i20000\n   FROM hash_i4_heap h\n   WHERE h.random = 1492795354;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nUPDATE hash_name_heap\n   SET random = '0123456789abcdef'::name\n   WHERE hash_name_heap.seqno = 6543;\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nSELECT h.seqno AS i6543, h.random AS c0_to_f\n   FROM hash_name_heap h\n   WHERE h.random = '0123456789abcdef'::name;\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nUPDATE hash_name_heap\n   SET seqno = 20000\n   WHERE hash_name_heap.random = '76652222'::name;\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n--\n-- this is the row we just replaced; index scan should return zero rows\n--\nSELECT h.seqno AS emptyset\n   FROM hash_name_heap h\n   WHERE h.random = '76652222'::name;\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nUPDATE hash_txt_heap\n   SET random = '0123456789abcdefghijklmnop'::text\n   WHERE hash_txt_heap.seqno = 4002;\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nSELECT h.seqno AS i4002, h.random AS c0_to_p\n   FROM hash_txt_heap h\n   WHERE h.random = '0123456789abcdefghijklmnop'::text;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nUPDATE hash_txt_heap\n   SET seqno = 20000\n   WHERE hash_txt_heap.random = '959363399'::text;\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nSELECT h.seqno AS t20000\n   FROM hash_txt_heap h\n   WHERE h.random = '959363399'::text;\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nUPDATE hash_f8_heap\n   SET random = '-1234.1234'::float8\n   WHERE hash_f8_heap.seqno = 8906;\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nSELECT h.seqno AS i8096, h.random AS f1234_1234\n   FROM hash_f8_heap h\n   WHERE h.random = '-1234.1234'::float8;\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nUPDATE hash_f8_heap\n   SET seqno = 20000\n   WHERE hash_f8_heap.random = '488912369'::float8;\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nSELECT h.seqno AS f20000\n   FROM hash_f8_heap h\n   WHERE h.random = '488912369'::float8;\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- UPDATE hash_ovfl_heap\n--    SET x = 1000\n--   WHERE x = 90;\n\n-- this vacuums the index as well\n-- VACUUM hash_ovfl_heap;\n\n-- SELECT count(*) AS i0 FROM hash_ovfl_heap\n--   WHERE x = 90;\n\n-- SELECT count(*) AS i988 FROM hash_ovfl_heap\n--  WHERE x = 1000;\n\n--\n-- Cause some overflow insert and splits.\n--\nCREATE TABLE hash_split_heap (keycol INT);\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "INSERT INTO hash_split_heap SELECT 1 FROM generate_series(1, 500) a;\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "CREATE INDEX hash_split_index on hash_split_heap USING HASH (keycol);\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "INSERT INTO hash_split_heap SELECT 1 FROM generate_series(1, 5000) a;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- Let's do a backward scan.\nBEGIN;\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SET enable_seqscan = OFF;\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SET enable_bitmapscan = OFF;\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nDECLARE c CURSOR FOR SELECT * from hash_split_heap WHERE keycol = 1;\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "MOVE FORWARD ALL FROM c;\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "MOVE BACKWARD 10000 FROM c;\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "MOVE BACKWARD ALL FROM c;\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "CLOSE c;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "END;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\n-- DELETE, INSERT, VACUUM.\nDELETE FROM hash_split_heap WHERE keycol = 1;\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "INSERT INTO hash_split_heap SELECT a/2 FROM generate_series(1, 25000) a;\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nVACUUM hash_split_heap;\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- Rebuild the index using a different fillfactor\nALTER INDEX hash_split_index SET (fillfactor = 10);\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "REINDEX INDEX hash_split_index;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\n-- Clean up.\nDROP TABLE hash_split_heap;\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\n-- Testcases for removing overflow pages.\nCREATE TABLE hash_cleanup_heap(keycol INT);\n",
+   "offset": 249
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "CREATE INDEX hash_cleanup_index on hash_cleanup_heap USING HASH (keycol);\n",
+   "offset": 252
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\n-- Insert tuples to both the primary bucket page and overflow pages.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 500) as i;\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\n-- Fill overflow pages by \"dead\" tuples.\nBEGIN;\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "INSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 1000) as i;\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "ROLLBACK;\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n-- Checkpoint will ensure that all hash buffers are cleaned before we try\n-- to remove overflow pages.\nCHECKPOINT;\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- This will squeeze the bucket and remove overflow pages.\nVACUUM hash_cleanup_heap;\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\nTRUNCATE hash_cleanup_heap;\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\n-- Insert a few tuples so that the primary bucket page doesn't get full and\n-- tuples can be moved to it.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 50) as i;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\n-- Fill overflow pages by \"dead\" tuples.\nBEGIN;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "INSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 1500) as i;\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "ROLLBACK;\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n-- And insert some tuples again. During squeeze operation, these will be moved\n-- to the primary bucket allowing to test freeing intermediate overflow pages.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 500) as i;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\nCHECKPOINT;\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "VACUUM hash_cleanup_heap;\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\nTRUNCATE hash_cleanup_heap;\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\n-- Insert tuples to both the primary bucket page and overflow pages.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 500) as i;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "-- Fill overflow pages by \"dead\" tuples.\nBEGIN;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "INSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 1500) as i;\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "ROLLBACK;\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "-- And insert some tuples again. During squeeze operation, these will be moved\n-- to other overflow pages and also allow overflow pages filled by dead tuples\n-- to be freed. Note the main purpose of this test is to test the case where\n-- we don't need to move any tuple from the overflow page being freed.\nINSERT INTO hash_cleanup_heap SELECT 1 FROM generate_series(1, 50) as i;\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\nCHECKPOINT;\n",
+   "offset": 300
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "VACUUM hash_cleanup_heap;\n",
+   "offset": 302
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/hash_index.out\", \"first_judged_line\": 286, \"judged_steps\": [80, 81, 82, 83, 84, 85, 86, 87], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"cursor\", \"psql_variable\", \"set\"], \"setup_files\": [], \"steps_lines\": [1, 302], \"test_file\": \"src/test/regress/sql/hash_index.sql\", \"unechoed_steps\": []}"
+}

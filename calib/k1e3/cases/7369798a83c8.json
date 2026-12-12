@@ -1,0 +1,480 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-7369798a83c8",
+ "source": {
+  "kind": "git",
+  "commit": "7369798a83c883a6314b8a8ed6d3063c508de784",
+  "date": "2023-09-13T19:14:09-07:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix tracking of temp table relation extensions as writes",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "--\n-- SELECT statements\n--\n\nCREATE EXTENSION pg_stat_statements;\nSET pg_stat_statements.track_utility = FALSE;\nSET pg_stat_statements.track_planning = TRUE;\nSELECT pg_stat_statements_reset();\n\n--\n-- simple and compound statements\n--\nSELECT 1 AS \"int\";\n\nSELECT 'hello'\n  -- multiline\n  AS \"text\";\n\nSELECT 'world' AS \"text\";\n\n-- transaction\nBEGIN;\nSELECT 1 AS \"int\";\nSELECT 'hello' AS \"text\";\nCOMMIT;\n\n-- compound transaction\nBEGIN \\;\nSELECT 2.0 AS \"float\" \\;\nSELECT 'world' AS \"text\" \\;\nCOMMIT;\n\n-- compound with empty statements and spurious leading spacing\n\\;\\;   SELECT 3 + 3 \\;\\;\\;   SELECT ' ' || ' !' \\;\\;   SELECT 1 + 4 \\;;\n\n-- non ;-terminated statements\nSELECT 1 + 1 + 1 AS \"add\" \\gset\nSELECT :add + 1 + 1 AS \"add\" \\;\nSELECT :add + 1 + 1 AS \"add\" \\gset\n\n-- set operator\nSELECT 1 AS i UNION SELECT 2 ORDER BY i;\n\n-- ? operator\nselect '{\"a\":1, \"b\":2}'::jsonb ? 'b';\n\n-- cte\nWITH t(f) AS (\n  VALUES (1.0), (2.0)\n)\n  SELECT f FROM t ORDER BY f;\n\n-- prepared statement with parameter\nPREPARE pgss_test (int) AS SELECT $1, 'test' LIMIT 1;\nEXECUTE pgss_test(1);\nDEALLOCATE pgss_test;\n\nSELECT calls, rows, query FROM pg_stat_statements ORDER BY query COLLATE \"C\";\nSELECT pg_stat_statements_reset();\n\n--\n-- queries with locking clauses\n--\nCREATE TABLE pgss_a (id integer PRIMARY KEY);\nCREATE TABLE pgss_b (id integer PRIMARY KEY, a_id integer REFERENCES pgss_a);\n\nSELECT pg_stat_statements_reset();\n\n-- control query\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id;\n\n-- test range tables\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR UPDATE;\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR UPDATE OF pgss_a;\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR UPDATE OF pgss_b;\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR UPDATE OF pgss_a, pgss_b; -- matches plain \"FOR UPDATE\"\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR UPDATE OF pgss_b, pgss_a;\n\n-- test strengths\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR NO KEY UPDATE;\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR SHARE;\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR KEY SHARE;\n\n-- test wait policies\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR UPDATE NOWAIT;\nSELECT * FROM pgss_a JOIN pgss_b ON pgss_b.a_id = pgss_a.id FOR UPDATE SKIP LOCKED;\n\nSELECT calls, query FROM pg_stat_statements ORDER BY query COLLATE \"C\";\n\nDROP TABLE pgss_a, pgss_b CASCADE;\n\n--\n-- access to pg_stat_statements_info view\n--\nSELECT pg_stat_statements_reset();\nSELECT dealloc FROM pg_stat_statements_info;\n\n-- FROM [ONLY]\nCREATE TABLE tbl_inh(id integer);\nCREATE TABLE tbl_inh_1() INHERITS (tbl_inh);\nINSERT INTO tbl_inh_1 SELECT 1;\n\nSELECT * FROM tbl_inh;\nSELECT * FROM ONLY tbl_inh;\n\nSELECT COUNT(*) FROM pg_stat_statements WHERE query LIKE '%FROM%tbl_inh%';\n\n-- WITH TIES\nCREATE TABLE limitoption AS SELECT 0 AS val FROM generate_series(1, 10);\nSELECT *\nFROM limitoption\nWHERE val < 2\nORDER BY val\nFETCH FIRST 2 ROWS WITH TIES;\n\nSELECT *\nFROM limitoption\nWHERE val < 2\nORDER BY val\nFETCH FIRST 2 ROW ONLY;\n\nSELECT COUNT(*) FROM pg_stat_statements WHERE query LIKE '%FETCH FIRST%';\n\n-- GROUP BY [DISTINCT]\nSELECT a, b, c\nFROM (VALUES (1, 2, 3), (4, NULL, 6), (7, 8, 9)) AS t (a, b, c)\nGROUP BY ROLLUP(a, b), rollup(a, c)\nORDER BY a, b, c;\nSELECT a, b, c\nFROM (VALUES (1, 2, 3), (4, NULL, 6), (7, 8, 9)) AS t (a, b, c)\nGROUP BY DISTINCT ROLLUP(a, b), rollup(a, c)\nORDER BY a, b, c;\n\nSELECT COUNT(*) FROM pg_stat_statements WHERE query LIKE '%GROUP BY%ROLLUP%';\n\n-- GROUPING SET agglevelsup\nSELECT (\n  SELECT (\n    SELECT GROUPING(a,b) FROM (VALUES (1)) v2(c)\n  ) FROM (VALUES (1,2)) v1(a,b) GROUP BY (a,b)\n) FROM (VALUES(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\nSELECT (\n  SELECT (\n    SELECT GROUPING(e,f) FROM (VALUES (1)) v2(c)\n  ) FROM (VALUES (1,2)) v1(a,b) GROUP BY (a,b)\n) FROM (VALUES(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);\n\nSELECT COUNT(*) FROM pg_stat_statements WHERE query LIKE '%SELECT GROUPING%';\nSELECT pg_stat_statements_reset();\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- DMLs on test table\n--\n\nSET pg_stat_statements.track_utility = FALSE;\n",
+   "\nCREATE TEMP TABLE pgss_dml_tab (a int, b char(20));\n",
+   "\nINSERT INTO pgss_dml_tab VALUES(generate_series(1, 10), 'aaa');\n",
+   "UPDATE pgss_dml_tab SET b = 'bbb' WHERE a > 7;\n",
+   "DELETE FROM pgss_dml_tab WHERE a > 9;\n",
+   "\n-- explicit transaction\nBEGIN;\n",
+   "UPDATE pgss_dml_tab SET b = '111' WHERE a = 1 ;\n",
+   "COMMIT;\n",
+   "\nBEGIN \\;\nUPDATE pgss_dml_tab SET b = '222' WHERE a = 2 \\;\nCOMMIT ;\n",
+   "\nUPDATE pgss_dml_tab SET b = '333' WHERE a = 3 \\;\nUPDATE pgss_dml_tab SET b = '444' WHERE a = 4 ;\n",
+   "\nBEGIN \\;\nUPDATE pgss_dml_tab SET b = '555' WHERE a = 5 \\;\nUPDATE pgss_dml_tab SET b = '666' WHERE a = 6 \\;\nCOMMIT ;\n",
+   "\n-- many INSERT values\nINSERT INTO pgss_dml_tab (a, b) VALUES (1, 'a'), (2, 'b'), (3, 'c');\n",
+   "\n-- SELECT with constants\nSELECT * FROM pgss_dml_tab WHERE a > 5 ORDER BY a ;\n",
+   "\nSELECT *\n  FROM pgss_dml_tab\n  WHERE a > 9\n  ORDER BY a ;\n",
+   "\n-- these two need to be done on a different table\n-- SELECT without constants\nSELECT * FROM pgss_dml_tab ORDER BY a;\n",
+   "\n-- SELECT with IN clause\nSELECT * FROM pgss_dml_tab WHERE a IN (1, 2, 3, 4, 5);\n",
+   "\nSELECT calls, rows, query FROM pg_stat_statements ORDER BY query COLLATE \"C\";\n",
+   "SELECT pg_stat_statements_reset();\n",
+   "\n-- MERGE\nMERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN UPDATE SET b = st.b || st.a::text;\n",
+   "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN UPDATE SET b = pgss_dml_tab.b || st.a::text;\n",
+   "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED AND length(st.b) > 1 THEN UPDATE SET b = pgss_dml_tab.b || st.a::text;\n",
+   "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT (a, b) VALUES (0, NULL);\n",
+   "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT VALUES (0, NULL);\t-- same as above\n",
+   "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT (b, a) VALUES (NULL, 0);\n",
+   "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT (a) VALUES (0);\n",
+   "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN DELETE;\n",
+   "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN DO NOTHING;\n",
+   "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN NOT MATCHED THEN DO NOTHING;\n",
+   "\nDROP TABLE pgss_dml_tab;\n",
+   "\nSELECT calls, rows, query FROM pg_stat_statements ORDER BY query COLLATE \"C\";\n",
+   "\n-- check that [temp] table relation extensions are tracked as writes\nCREATE TABLE pgss_extend_tab (a int, b text);\n",
+   "CREATE TEMP TABLE pgss_extend_temp_tab (a int, b text);\n",
+   "SELECT pg_stat_statements_reset();\n",
+   "INSERT INTO pgss_extend_tab (a, b) SELECT generate_series(1, 1000), 'something';\n",
+   "INSERT INTO pgss_extend_temp_tab (a, b) SELECT generate_series(1, 1000), 'something';\n",
+   "WITH sizes AS (\n  SELECT\n    pg_relation_size('pgss_extend_tab') / current_setting('block_size')::int8 AS rel_size,\n    pg_relation_size('pgss_extend_temp_tab') / current_setting('block_size')::int8 AS temp_rel_size\n)\nSELECT\n    SUM(local_blks_written) >= (SELECT temp_rel_size FROM sizes) AS temp_written_ok,\n    SUM(local_blks_dirtied) >= (SELECT temp_rel_size FROM sizes) AS temp_dirtied_ok,\n    SUM(shared_blks_written) >= (SELECT rel_size FROM sizes) AS written_ok,\n    SUM(shared_blks_dirtied) >= (SELECT rel_size FROM sizes) AS dirtied_ok\nFROM pg_stat_statements;\n"
+  ],
+  "extensions": [
+   "pg_stat_statements"
+  ],
+  "settings": {
+   "shared_preload_libraries": "pg_stat_statements",
+   "max_prepared_transactions": "5"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- DMLs on test table\n--\nSET pg_stat_statements.track_utility = FALSE;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE TEMP TABLE pgss_dml_tab (a int, b char(20));\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "INSERT INTO pgss_dml_tab VALUES(generate_series(1, 10), 'aaa');\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "UPDATE pgss_dml_tab SET b = 'bbb' WHERE a > 7;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "DELETE FROM pgss_dml_tab WHERE a > 9;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- explicit transaction\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "UPDATE pgss_dml_tab SET b = '111' WHERE a = 1 ;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "BEGIN \\;\nUPDATE pgss_dml_tab SET b = '222' WHERE a = 2 \\;\nCOMMIT ;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "UPDATE pgss_dml_tab SET b = '333' WHERE a = 3 \\;\nUPDATE pgss_dml_tab SET b = '444' WHERE a = 4 ;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "BEGIN \\;\nUPDATE pgss_dml_tab SET b = '555' WHERE a = 5 \\;\nUPDATE pgss_dml_tab SET b = '666' WHERE a = 6 \\;\nCOMMIT ;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- many INSERT values\nINSERT INTO pgss_dml_tab (a, b) VALUES (1, 'a'), (2, 'b'), (3, 'c');\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- SELECT with constants\nSELECT * FROM pgss_dml_tab WHERE a > 5 ORDER BY a ;\n a |          b           \n---+----------------------\n 6 | 666                 \n 7 | aaa                 \n 8 | bbb                 \n 9 | bbb                 \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT *\n  FROM pgss_dml_tab\n  WHERE a > 9\n  ORDER BY a ;\n a | b \n---+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- these two need to be done on a different table\n-- SELECT without constants\nSELECT * FROM pgss_dml_tab ORDER BY a;\n a |          b           \n---+----------------------\n 1 | a                   \n 1 | 111                 \n 2 | b                   \n 2 | 222                 \n 3 | c                   \n 3 | 333                 \n 4 | 444                 \n 5 | 555                 \n 6 | 666                 \n 7 | aaa                 \n 8 | bbb                 \n 9 | bbb                 \n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- SELECT with IN clause\nSELECT * FROM pgss_dml_tab WHERE a IN (1, 2, 3, 4, 5);\n a |          b           \n---+----------------------\n 1 | 111                 \n 2 | 222                 \n 3 | 333                 \n 4 | 444                 \n 5 | 555                 \n 1 | a                   \n 2 | b                   \n 3 | c                   \n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT calls, rows, query FROM pg_stat_statements ORDER BY query COLLATE \"C\";\n calls | rows |                                query                                \n-------+------+---------------------------------------------------------------------\n     1 |    1 | DELETE FROM pgss_dml_tab WHERE a > $1\n     1 |    3 | INSERT INTO pgss_dml_tab (a, b) VALUES ($1, $2), ($3, $4), ($5, $6)\n     1 |   10 | INSERT INTO pgss_dml_tab VALUES(generate_series($1, $2), $3)\n     1 |   12 | SELECT * FROM pgss_dml_tab ORDER BY a\n     2 |    4 | SELECT * FROM pgss_dml_tab WHERE a > $1 ORDER BY a\n     1 |    8 | SELECT * FROM pgss_dml_tab WHERE a IN ($1, $2, $3, $4, $5)\n     1 |    1 | SELECT pg_stat_statements_reset()\n     1 |    0 | SET pg_stat_statements.track_utility = FALSE\n     6 |    6 | UPDATE pgss_dml_tab SET b = $1 WHERE a = $2\n     1 |    3 | UPDATE pgss_dml_tab SET b = $1 WHERE a > $2\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT pg_stat_statements_reset();\n pg_stat_statements_reset \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- MERGE\nMERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN UPDATE SET b = st.b || st.a::text;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN UPDATE SET b = pgss_dml_tab.b || st.a::text;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED AND length(st.b) > 1 THEN UPDATE SET b = pgss_dml_tab.b || st.a::text;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT (a, b) VALUES (0, NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT VALUES (0, NULL);\t-- same as above\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT (b, a) VALUES (NULL, 0);\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT (a) VALUES (0);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN DELETE;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN DO NOTHING;\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN NOT MATCHED THEN DO NOTHING;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "DROP TABLE pgss_dml_tab;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT calls, rows, query FROM pg_stat_statements ORDER BY query COLLATE \"C\";\n calls | rows |                                          query                                          \n-------+------+-----------------------------------------------------------------------------------------\n     1 |    6 | MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= $1)+\n       |      |  WHEN MATCHED AND length(st.b) > $2 THEN UPDATE SET b = pgss_dml_tab.b || st.a::text\n     1 |    6 | MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= $1)+\n       |      |  WHEN MATCHED THEN DELETE\n     1 |    0 | MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= $1)+\n       |      |  WHEN MATCHED THEN DO NOTHING\n     1 |    6 | MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= $1)+\n       |      |  WHEN MATCHED THEN UPDATE SET b = pgss_dml_tab.b || st.a::text\n     1 |    6 | MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= $1)+\n       |      |  WHEN MATCHED THEN UPDATE SET b = st.b || st.a::text\n     1 |    0 | MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= $1)+\n       |      |  WHEN NOT MATCHED THEN DO NOTHING\n     1 |    0 | MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)               +\n       |      |  WHEN NOT MATCHED THEN INSERT (a) VALUES ($1)\n     2 |    0 | MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)               +\n       |      |  WHEN NOT MATCHED THEN INSERT (a, b) VALUES ($1, $2)\n     1 |    0 | MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)               +\n       |      |  WHEN NOT MATCHED THEN INSERT (b, a) VALUES ($1, $2)\n     1 |    1 | SELECT pg_stat_statements_reset()\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- check that [temp] table relation extensions are tracked as writes\nCREATE TABLE pgss_extend_tab (a int, b text);\n",
+    "judged": true
+   },
+   {
+    "step": 31,
+    "expected": "CREATE TEMP TABLE pgss_extend_temp_tab (a int, b text);\n",
+    "judged": true
+   },
+   {
+    "step": 32,
+    "expected": "SELECT pg_stat_statements_reset();\n pg_stat_statements_reset \n--------------------------\n \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO pgss_extend_tab (a, b) SELECT generate_series(1, 1000), 'something';\n",
+    "judged": true
+   },
+   {
+    "step": 34,
+    "expected": "INSERT INTO pgss_extend_temp_tab (a, b) SELECT generate_series(1, 1000), 'something';\n",
+    "judged": true
+   },
+   {
+    "step": 35,
+    "expected": "WITH sizes AS (\n  SELECT\n    pg_relation_size('pgss_extend_tab') / current_setting('block_size')::int8 AS rel_size,\n    pg_relation_size('pgss_extend_temp_tab') / current_setting('block_size')::int8 AS temp_rel_size\n)\nSELECT\n    SUM(local_blks_written) >= (SELECT temp_rel_size FROM sizes) AS temp_written_ok,\n    SUM(local_blks_dirtied) >= (SELECT temp_rel_size FROM sizes) AS temp_dirtied_ok,\n    SUM(shared_blks_written) >= (SELECT rel_size FROM sizes) AS written_ok,\n    SUM(shared_blks_dirtied) >= (SELECT rel_size FROM sizes) AS dirtied_ok\nFROM pg_stat_statements;\n temp_written_ok | temp_dirtied_ok | written_ok | dirtied_ok \n-----------------+-----------------+------------+------------\n t               | t               | t          | t\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "7369798a83c883a6314b8a8ed6d3063c508de784",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v3): contrib/pg_stat_statements/sql/select.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- DMLs on test table\n--\n\nSET pg_stat_statements.track_utility = FALSE;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE TEMP TABLE pgss_dml_tab (a int, b char(20));\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nINSERT INTO pgss_dml_tab VALUES(generate_series(1, 10), 'aaa');\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "UPDATE pgss_dml_tab SET b = 'bbb' WHERE a > 7;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "DELETE FROM pgss_dml_tab WHERE a > 9;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- explicit transaction\nBEGIN;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "UPDATE pgss_dml_tab SET b = '111' WHERE a = 1 ;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "COMMIT;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nBEGIN \\;\nUPDATE pgss_dml_tab SET b = '222' WHERE a = 2 \\;\nCOMMIT ;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nUPDATE pgss_dml_tab SET b = '333' WHERE a = 3 \\;\nUPDATE pgss_dml_tab SET b = '444' WHERE a = 4 ;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nBEGIN \\;\nUPDATE pgss_dml_tab SET b = '555' WHERE a = 5 \\;\nUPDATE pgss_dml_tab SET b = '666' WHERE a = 6 \\;\nCOMMIT ;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- many INSERT values\nINSERT INTO pgss_dml_tab (a, b) VALUES (1, 'a'), (2, 'b'), (3, 'c');\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- SELECT with constants\nSELECT * FROM pgss_dml_tab WHERE a > 5 ORDER BY a ;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nSELECT *\n  FROM pgss_dml_tab\n  WHERE a > 9\n  ORDER BY a ;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- these two need to be done on a different table\n-- SELECT without constants\nSELECT * FROM pgss_dml_tab ORDER BY a;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- SELECT with IN clause\nSELECT * FROM pgss_dml_tab WHERE a IN (1, 2, 3, 4, 5);\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nSELECT calls, rows, query FROM pg_stat_statements ORDER BY query COLLATE \"C\";\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT pg_stat_statements_reset();\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- MERGE\nMERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN UPDATE SET b = st.b || st.a::text;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN UPDATE SET b = pgss_dml_tab.b || st.a::text;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED AND length(st.b) > 1 THEN UPDATE SET b = pgss_dml_tab.b || st.a::text;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT (a, b) VALUES (0, NULL);\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT VALUES (0, NULL);\t-- same as above\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT (b, a) VALUES (NULL, 0);\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a)\n WHEN NOT MATCHED THEN INSERT (a) VALUES (0);\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN DELETE;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN MATCHED THEN DO NOTHING;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "MERGE INTO pgss_dml_tab USING pgss_dml_tab st ON (st.a = pgss_dml_tab.a AND st.a >= 4)\n WHEN NOT MATCHED THEN DO NOTHING;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nDROP TABLE pgss_dml_tab;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT calls, rows, query FROM pg_stat_statements ORDER BY query COLLATE \"C\";\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- check that [temp] table relation extensions are tracked as writes\nCREATE TABLE pgss_extend_tab (a int, b text);\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "CREATE TEMP TABLE pgss_extend_temp_tab (a int, b text);\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT pg_stat_statements_reset();\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "INSERT INTO pgss_extend_tab (a, b) SELECT generate_series(1, 1000), 'something';\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "INSERT INTO pgss_extend_temp_tab (a, b) SELECT generate_series(1, 1000), 'something';\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "WITH sizes AS (\n  SELECT\n    pg_relation_size('pgss_extend_tab') / current_setting('block_size')::int8 AS rel_size,\n    pg_relation_size('pgss_extend_temp_tab') / current_setting('block_size')::int8 AS temp_rel_size\n)\nSELECT\n    SUM(local_blks_written) >= (SELECT temp_rel_size FROM sizes) AS temp_written_ok,\n    SUM(local_blks_dirtied) >= (SELECT temp_rel_size FROM sizes) AS temp_dirtied_ok,\n    SUM(shared_blks_written) >= (SELECT rel_size FROM sizes) AS written_ok,\n    SUM(shared_blks_dirtied) >= (SELECT rel_size FROM sizes) AS dirtied_ok\nFROM pg_stat_statements;\n",
+   "offset": 83
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pg_stat_statements/expected/dml.out\", \"first_judged_line\": 76, \"judged_steps\": [30, 31, 32, 33, 34, 35], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"open_transaction\", \"set\", \"temp_object\"], \"setup_files\": [\"contrib/pg_stat_statements/sql/select.sql\"], \"steps_lines\": [1, 93], \"test_file\": \"contrib/pg_stat_statements/sql/dml.sql\", \"unechoed_steps\": []}"
+}

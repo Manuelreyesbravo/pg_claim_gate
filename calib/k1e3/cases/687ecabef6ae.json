@@ -1,0 +1,613 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-687ecabef6ae",
+ "source": {
+  "kind": "git",
+  "commit": "687ecabef6aecfc4bd51f5f241ecda17c5ffd90e",
+  "date": "2026-12-11T15:43:12+07:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Visit all needed quadrants in SP-GiST quad_point_ops \"~=\" scans",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Test SP-GiST indexes.\n--\n-- There are other tests to test different SP-GiST opclasses. This is for\n-- testing SP-GiST code itself.\n\ncreate table spgist_point_tbl(id int4, p point);\n",
+   "create index spgist_point_idx on spgist_point_tbl using spgist(p) with (fillfactor = 75);\n",
+   "\n-- Test vacuum-root operation. It gets invoked when the root is also a leaf,\n-- i.e. the index is very small.\ninsert into spgist_point_tbl (id, p)\nselect g, point(g*10, g*10) from generate_series(1, 10) g;\n",
+   "delete from spgist_point_tbl where id < 5;\n",
+   "vacuum spgist_point_tbl;\n",
+   "\n-- Insert more data, to make the index a few levels deep.\ninsert into spgist_point_tbl (id, p)\nselect g,      point(g*10, g*10) from generate_series(1, 10000) g;\n",
+   "insert into spgist_point_tbl (id, p)\nselect g+100000, point(g*10+1, g*10+1) from generate_series(1, 10000) g;\n",
+   "\n-- To test vacuum, delete some entries from all over the index.\ndelete from spgist_point_tbl where id % 2 = 1;\n",
+   "\n-- And also delete some concentration of values. (SP-GiST doesn't currently\n-- attempt to delete pages even when they become empty, but if it did, this\n-- would exercise it)\ndelete from spgist_point_tbl where id < 10000;\n",
+   "\nvacuum spgist_point_tbl;\n",
+   "\n-- Test rescan paths (cf. bug #15378)\n-- use box and && rather than point, so that rescan happens when the\n-- traverse stack is non-empty\n\ncreate table spgist_box_tbl(id serial, b box);\n",
+   "insert into spgist_box_tbl(b)\nselect box(point(i,j),point(i+s,j+s))\n  from generate_series(1,100,5) i,\n       generate_series(1,100,5) j,\n       generate_series(1,10) s;\n",
+   "create index spgist_box_idx on spgist_box_tbl using spgist (b);\n",
+   "\nselect count(*)\n  from (values (point(5,5)),(point(8,8)),(point(12,12))) v(p)\n where exists(select * from spgist_box_tbl b where b.b && box(v.p,v.p));\n",
+   "\n-- The point opclass's choose method only uses the spgMatchNode action,\n-- so the other actions are not tested by the above. Create an index using\n-- text opclass, which uses the others actions.\n\ncreate table spgist_text_tbl(id int4, t text);\n",
+   "create index spgist_text_idx on spgist_text_tbl using spgist(t);\n",
+   "\ninsert into spgist_text_tbl (id, t)\nselect g, 'f' || repeat('o', 100) || g from generate_series(1, 10000) g\nunion all\nselect g, 'baaaaaaaaaaaaaar' || g from generate_series(1, 1000) g;\n",
+   "\n-- Do a lot of insertions that have to split an existing node. Hopefully\n-- one of these will cause the page to run out of space, causing the inner\n-- tuple to be moved to another page.\ninsert into spgist_text_tbl (id, t)\nselect -g, 'f' || repeat('o', 100-g) || 'surprise' from generate_series(1, 100) g;\n",
+   "\n-- Test out-of-range fillfactor values\ncreate index spgist_point_idx2 on spgist_point_tbl using spgist(p) with (fillfactor = 9);\n",
+   "create index spgist_point_idx2 on spgist_point_tbl using spgist(p) with (fillfactor = 101);\n",
+   "\n-- Modify fillfactor in existing index\nalter index spgist_point_idx set (fillfactor = 90);\n",
+   "reindex index spgist_point_idx;\n",
+   "\n-- Test index over a domain\ncreate domain spgist_text as varchar;\n",
+   "create table spgist_domain_tbl (f1 spgist_text);\n",
+   "create index spgist_domain_idx on spgist_domain_tbl using spgist(f1);\n",
+   "insert into spgist_domain_tbl values('fee'), ('fi'), ('fo'), ('fum');\n",
+   "explain (costs off)\nselect * from spgist_domain_tbl where f1 = 'fo';\n",
+   "select * from spgist_domain_tbl where f1 = 'fo';\n",
+   "\n-- test an unlogged table, mostly to get coverage of spgistbuildempty\ncreate unlogged table spgist_unlogged_tbl(id serial, b box);\n",
+   "create index spgist_unlogged_idx on spgist_unlogged_tbl using spgist (b);\n",
+   "insert into spgist_unlogged_tbl(b)\nselect box(point(i,j))\n  from generate_series(1,100,5) i,\n       generate_series(1,10,5) j;\n",
+   "-- leave this table around, to help in testing dump/restore\n\n-- Bug #19597: coverage of getQuadrant for a point just over EPSILON from the centroid\ncreate table spgist_quad_fp_tbl(p point);\n",
+   "insert into spgist_quad_fp_tbl select point(i, 5) from generate_series(1, 300) i;\n",
+   "create index spgist_quad_fp_idx on spgist_quad_fp_tbl using spgist(p);\n",
+   "insert into spgist_quad_fp_tbl values (point(3, 5 + 1e-6));\n",
+   "\n-- Bug #19597: needs exact comparison on one axis, within EPSILON on the other\ninsert into spgist_quad_fp_tbl values (point(114 - 5e-7, 5 + 1e-6));\n",
+   "set enable_seqscan = off;\n",
+   "select count(*) from spgist_quad_fp_tbl\n  where p <@ box(point(113.999999, 5.0000004), point(113.9999999, 5.0000016));\n",
+   "\n-- test top of box within EPSILON of the centroid\ninsert into spgist_quad_fp_tbl values (point(200, 5 - 5e-6));\n",
+   "select count(*) from spgist_quad_fp_tbl\n  where p <@ box(point(0, 4.99999), point(400, 4.9999995));\n",
+   "\n-- test ~= match in a different quadrant from the query point\ninsert into spgist_quad_fp_tbl values (point(0, 5 + 1.5e-6));\n",
+   "select count(*) from spgist_quad_fp_tbl where p ~= point(0, 5 + 6e-7);\n",
+   "\n-- near zero, ~= can accept points slightly more than EPSILON apart\ncreate table spgist_quad_round_tbl(p point);\n",
+   "insert into spgist_quad_round_tbl\n  select point(-i, 1.9073486328125e-06) from generate_series(1, 300) i;\n",
+   "create index spgist_quad_round_idx on spgist_quad_round_tbl using spgist(p);\n",
+   "insert into spgist_quad_round_tbl values (point(0, 9.073486328125e-07));\n",
+   "select count(*) from spgist_quad_round_tbl\n  where p ~= point(0, -9.26513671875e-08);\n",
+   "drop table spgist_quad_round_tbl;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "spgist"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Test SP-GiST indexes.\n--\n-- There are other tests to test different SP-GiST opclasses. This is for\n-- testing SP-GiST code itself.\ncreate table spgist_point_tbl(id int4, p point);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "create index spgist_point_idx on spgist_point_tbl using spgist(p) with (fillfactor = 75);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- Test vacuum-root operation. It gets invoked when the root is also a leaf,\n-- i.e. the index is very small.\ninsert into spgist_point_tbl (id, p)\nselect g, point(g*10, g*10) from generate_series(1, 10) g;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "delete from spgist_point_tbl where id < 5;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "vacuum spgist_point_tbl;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- Insert more data, to make the index a few levels deep.\ninsert into spgist_point_tbl (id, p)\nselect g,      point(g*10, g*10) from generate_series(1, 10000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "insert into spgist_point_tbl (id, p)\nselect g+100000, point(g*10+1, g*10+1) from generate_series(1, 10000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- To test vacuum, delete some entries from all over the index.\ndelete from spgist_point_tbl where id % 2 = 1;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- And also delete some concentration of values. (SP-GiST doesn't currently\n-- attempt to delete pages even when they become empty, but if it did, this\n-- would exercise it)\ndelete from spgist_point_tbl where id < 10000;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "vacuum spgist_point_tbl;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- Test rescan paths (cf. bug #15378)\n-- use box and && rather than point, so that rescan happens when the\n-- traverse stack is non-empty\ncreate table spgist_box_tbl(id serial, b box);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "insert into spgist_box_tbl(b)\nselect box(point(i,j),point(i+s,j+s))\n  from generate_series(1,100,5) i,\n       generate_series(1,100,5) j,\n       generate_series(1,10) s;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "create index spgist_box_idx on spgist_box_tbl using spgist (b);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "select count(*)\n  from (values (point(5,5)),(point(8,8)),(point(12,12))) v(p)\n where exists(select * from spgist_box_tbl b where b.b && box(v.p,v.p));\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- The point opclass's choose method only uses the spgMatchNode action,\n-- so the other actions are not tested by the above. Create an index using\n-- text opclass, which uses the others actions.\ncreate table spgist_text_tbl(id int4, t text);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "create index spgist_text_idx on spgist_text_tbl using spgist(t);\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "insert into spgist_text_tbl (id, t)\nselect g, 'f' || repeat('o', 100) || g from generate_series(1, 10000) g\nunion all\nselect g, 'baaaaaaaaaaaaaar' || g from generate_series(1, 1000) g;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- Do a lot of insertions that have to split an existing node. Hopefully\n-- one of these will cause the page to run out of space, causing the inner\n-- tuple to be moved to another page.\ninsert into spgist_text_tbl (id, t)\nselect -g, 'f' || repeat('o', 100-g) || 'surprise' from generate_series(1, 100) g;\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- Test out-of-range fillfactor values\ncreate index spgist_point_idx2 on spgist_point_tbl using spgist(p) with (fillfactor = 9);\nERROR:  value 9 out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are between \"10\" and \"100\".\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "create index spgist_point_idx2 on spgist_point_tbl using spgist(p) with (fillfactor = 101);\nERROR:  value 101 out of bounds for option \"fillfactor\"\nDETAIL:  Valid values are between \"10\" and \"100\".\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- Modify fillfactor in existing index\nalter index spgist_point_idx set (fillfactor = 90);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "reindex index spgist_point_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- Test index over a domain\ncreate domain spgist_text as varchar;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "create table spgist_domain_tbl (f1 spgist_text);\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "create index spgist_domain_idx on spgist_domain_tbl using spgist(f1);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "insert into spgist_domain_tbl values('fee'), ('fi'), ('fo'), ('fum');\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "explain (costs off)\nselect * from spgist_domain_tbl where f1 = 'fo';\n                  QUERY PLAN                   \n-----------------------------------------------\n Bitmap Heap Scan on spgist_domain_tbl\n   Recheck Cond: ((f1)::text = 'fo'::text)\n   ->  Bitmap Index Scan on spgist_domain_idx\n         Index Cond: ((f1)::text = 'fo'::text)\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "select * from spgist_domain_tbl where f1 = 'fo';\n f1 \n----\n fo\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "-- test an unlogged table, mostly to get coverage of spgistbuildempty\ncreate unlogged table spgist_unlogged_tbl(id serial, b box);\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "create index spgist_unlogged_idx on spgist_unlogged_tbl using spgist (b);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "insert into spgist_unlogged_tbl(b)\nselect box(point(i,j))\n  from generate_series(1,100,5) i,\n       generate_series(1,10,5) j;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- leave this table around, to help in testing dump/restore\n-- Bug #19597: coverage of getQuadrant for a point just over EPSILON from the centroid\ncreate table spgist_quad_fp_tbl(p point);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "insert into spgist_quad_fp_tbl select point(i, 5) from generate_series(1, 300) i;\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "create index spgist_quad_fp_idx on spgist_quad_fp_tbl using spgist(p);\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "insert into spgist_quad_fp_tbl values (point(3, 5 + 1e-6));\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- Bug #19597: needs exact comparison on one axis, within EPSILON on the other\ninsert into spgist_quad_fp_tbl values (point(114 - 5e-7, 5 + 1e-6));\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "set enable_seqscan = off;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "select count(*) from spgist_quad_fp_tbl\n  where p <@ box(point(113.999999, 5.0000004), point(113.9999999, 5.0000016));\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- test top of box within EPSILON of the centroid\ninsert into spgist_quad_fp_tbl values (point(200, 5 - 5e-6));\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "select count(*) from spgist_quad_fp_tbl\n  where p <@ box(point(0, 4.99999), point(400, 4.9999995));\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "-- test ~= match in a different quadrant from the query point\ninsert into spgist_quad_fp_tbl values (point(0, 5 + 1.5e-6));\n",
+    "judged": true
+   },
+   {
+    "step": 41,
+    "expected": "select count(*) from spgist_quad_fp_tbl where p ~= point(0, 5 + 6e-7);\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 42,
+    "expected": "-- near zero, ~= can accept points slightly more than EPSILON apart\ncreate table spgist_quad_round_tbl(p point);\n",
+    "judged": true
+   },
+   {
+    "step": 43,
+    "expected": "insert into spgist_quad_round_tbl\n  select point(-i, 1.9073486328125e-06) from generate_series(1, 300) i;\n",
+    "judged": true
+   },
+   {
+    "step": 44,
+    "expected": "create index spgist_quad_round_idx on spgist_quad_round_tbl using spgist(p);\n",
+    "judged": true
+   },
+   {
+    "step": 45,
+    "expected": "insert into spgist_quad_round_tbl values (point(0, 9.073486328125e-07));\n",
+    "judged": true
+   },
+   {
+    "step": 46,
+    "expected": "select count(*) from spgist_quad_round_tbl\n  where p ~= point(0, -9.26513671875e-08);\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 47,
+    "expected": "drop table spgist_quad_round_tbl;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "687ecabef6aecfc4bd51f5f241ecda17c5ffd90e",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Test SP-GiST indexes.\n--\n-- There are other tests to test different SP-GiST opclasses. This is for\n-- testing SP-GiST code itself.\n\ncreate table spgist_point_tbl(id int4, p point);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "create index spgist_point_idx on spgist_point_tbl using spgist(p) with (fillfactor = 75);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- Test vacuum-root operation. It gets invoked when the root is also a leaf,\n-- i.e. the index is very small.\ninsert into spgist_point_tbl (id, p)\nselect g, point(g*10, g*10) from generate_series(1, 10) g;\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "delete from spgist_point_tbl where id < 5;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "vacuum spgist_point_tbl;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- Insert more data, to make the index a few levels deep.\ninsert into spgist_point_tbl (id, p)\nselect g,      point(g*10, g*10) from generate_series(1, 10000) g;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "insert into spgist_point_tbl (id, p)\nselect g+100000, point(g*10+1, g*10+1) from generate_series(1, 10000) g;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- To test vacuum, delete some entries from all over the index.\ndelete from spgist_point_tbl where id % 2 = 1;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- And also delete some concentration of values. (SP-GiST doesn't currently\n-- attempt to delete pages even when they become empty, but if it did, this\n-- would exercise it)\ndelete from spgist_point_tbl where id < 10000;\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nvacuum spgist_point_tbl;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- Test rescan paths (cf. bug #15378)\n-- use box and && rather than point, so that rescan happens when the\n-- traverse stack is non-empty\n\ncreate table spgist_box_tbl(id serial, b box);\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "insert into spgist_box_tbl(b)\nselect box(point(i,j),point(i+s,j+s))\n  from generate_series(1,100,5) i,\n       generate_series(1,100,5) j,\n       generate_series(1,10) s;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "create index spgist_box_idx on spgist_box_tbl using spgist (b);\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nselect count(*)\n  from (values (point(5,5)),(point(8,8)),(point(12,12))) v(p)\n where exists(select * from spgist_box_tbl b where b.b && box(v.p,v.p));\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- The point opclass's choose method only uses the spgMatchNode action,\n-- so the other actions are not tested by the above. Create an index using\n-- text opclass, which uses the others actions.\n\ncreate table spgist_text_tbl(id int4, t text);\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "create index spgist_text_idx on spgist_text_tbl using spgist(t);\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\ninsert into spgist_text_tbl (id, t)\nselect g, 'f' || repeat('o', 100) || g from generate_series(1, 10000) g\nunion all\nselect g, 'baaaaaaaaaaaaaar' || g from generate_series(1, 1000) g;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- Do a lot of insertions that have to split an existing node. Hopefully\n-- one of these will cause the page to run out of space, causing the inner\n-- tuple to be moved to another page.\ninsert into spgist_text_tbl (id, t)\nselect -g, 'f' || repeat('o', 100-g) || 'surprise' from generate_series(1, 100) g;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- Test out-of-range fillfactor values\ncreate index spgist_point_idx2 on spgist_point_tbl using spgist(p) with (fillfactor = 9);\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "create index spgist_point_idx2 on spgist_point_tbl using spgist(p) with (fillfactor = 101);\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\n-- Modify fillfactor in existing index\nalter index spgist_point_idx set (fillfactor = 90);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "reindex index spgist_point_idx;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- Test index over a domain\ncreate domain spgist_text as varchar;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "create table spgist_domain_tbl (f1 spgist_text);\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "create index spgist_domain_idx on spgist_domain_tbl using spgist(f1);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "insert into spgist_domain_tbl values('fee'), ('fi'), ('fo'), ('fum');\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "explain (costs off)\nselect * from spgist_domain_tbl where f1 = 'fo';\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "select * from spgist_domain_tbl where f1 = 'fo';\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\n-- test an unlogged table, mostly to get coverage of spgistbuildempty\ncreate unlogged table spgist_unlogged_tbl(id serial, b box);\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "create index spgist_unlogged_idx on spgist_unlogged_tbl using spgist (b);\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "insert into spgist_unlogged_tbl(b)\nselect box(point(i,j))\n  from generate_series(1,100,5) i,\n       generate_series(1,10,5) j;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "-- leave this table around, to help in testing dump/restore\n\n-- Bug #19597: coverage of getQuadrant for a point just over EPSILON from the centroid\ncreate table spgist_quad_fp_tbl(p point);\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "insert into spgist_quad_fp_tbl select point(i, 5) from generate_series(1, 300) i;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "create index spgist_quad_fp_idx on spgist_quad_fp_tbl using spgist(p);\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "insert into spgist_quad_fp_tbl values (point(3, 5 + 1e-6));\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- Bug #19597: needs exact comparison on one axis, within EPSILON on the other\ninsert into spgist_quad_fp_tbl values (point(114 - 5e-7, 5 + 1e-6));\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "set enable_seqscan = off;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "select count(*) from spgist_quad_fp_tbl\n  where p <@ box(point(113.999999, 5.0000004), point(113.9999999, 5.0000016));\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- test top of box within EPSILON of the centroid\ninsert into spgist_quad_fp_tbl values (point(200, 5 - 5e-6));\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "select count(*) from spgist_quad_fp_tbl\n  where p <@ box(point(0, 4.99999), point(400, 4.9999995));\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n-- test ~= match in a different quadrant from the query point\ninsert into spgist_quad_fp_tbl values (point(0, 5 + 1.5e-6));\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "select count(*) from spgist_quad_fp_tbl where p ~= point(0, 5 + 6e-7);\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\n-- near zero, ~= can accept points slightly more than EPSILON apart\ncreate table spgist_quad_round_tbl(p point);\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "insert into spgist_quad_round_tbl\n  select point(-i, 1.9073486328125e-06) from generate_series(1, 300) i;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "create index spgist_quad_round_idx on spgist_quad_round_tbl using spgist(p);\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "insert into spgist_quad_round_tbl values (point(0, 9.073486328125e-07));\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "select count(*) from spgist_quad_round_tbl\n  where p ~= point(0, -9.26513671875e-08);\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "drop table spgist_quad_round_tbl;\n",
+   "offset": 122
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/spgist.out\", \"first_judged_line\": 109, \"judged_steps\": [40, 41, 42, 43, 44, 45, 46, 47], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 122], \"test_file\": \"src/test/regress/sql/spgist.sql\", \"unechoed_steps\": []}"
+}

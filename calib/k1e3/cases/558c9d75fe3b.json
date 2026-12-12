@@ -1,0 +1,3097 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-558c9d75fe3b",
+ "source": {
+  "kind": "git",
+  "commit": "558c9d75fe3b38508296840e606737c664fc3b70",
+  "date": "2023-04-14T11:02:38+12:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix PHJ match bit initialization.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- exercises for the hash join code\n--\n\nbegin;\n",
+   "\nset local min_parallel_table_scan_size = 0;\n",
+   "set local parallel_setup_cost = 0;\n",
+   "set local enable_hashjoin = on;\n",
+   "\n-- Extract bucket and batch counts from an explain analyze plan.  In\n-- general we can't make assertions about how many batches (or\n-- buckets) will be required because it can vary, but we can in some\n-- special cases and we can check for growth.\ncreate or replace function find_hash(node json)\nreturns json language plpgsql\nas\n$$\ndeclare\n  x json;\n  child json;\nbegin\n  if node->>'Node Type' = 'Hash' then\n    return node;\n  else\n    for child in select json_array_elements(node->'Plans')\n    loop\n      x := find_hash(child);\n      if x is not null then\n        return x;\n      end if;\n    end loop;\n    return null;\n  end if;\nend;\n$$;\n",
+   "create or replace function hash_join_batches(query text)\nreturns table (original int, final int) language plpgsql\nas\n$$\ndeclare\n  whole_plan json;\n  hash_node json;\nbegin\n  for whole_plan in\n    execute 'explain (analyze, format ''json'') ' || query\n  loop\n    hash_node := find_hash(json_extract_path(whole_plan, '0', 'Plan'));\n    original := hash_node->>'Original Hash Batches';\n    final := hash_node->>'Hash Batches';\n    return next;\n  end loop;\nend;\n$$;\n",
+   "\n-- Make a simple relation with well distributed keys and correctly\n-- estimated size.\ncreate table simple as\n  select generate_series(1, 20000) AS id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';\n",
+   "alter table simple set (parallel_workers = 2);\n",
+   "analyze simple;\n",
+   "\n-- Make a relation whose size we will under-estimate.  We want stats\n-- to say 1000 rows, but actually there are 20,000 rows.\ncreate table bigger_than_it_looks as\n  select generate_series(1, 20000) as id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';\n",
+   "alter table bigger_than_it_looks set (autovacuum_enabled = 'false');\n",
+   "alter table bigger_than_it_looks set (parallel_workers = 2);\n",
+   "analyze bigger_than_it_looks;\n",
+   "update pg_class set reltuples = 1000 where relname = 'bigger_than_it_looks';\n",
+   "\n-- Make a relation whose size we underestimate and that also has a\n-- kind of skew that breaks our batching scheme.  We want stats to say\n-- 2 rows, but actually there are 20,000 rows with the same key.\ncreate table extremely_skewed (id int, t text);\n",
+   "alter table extremely_skewed set (autovacuum_enabled = 'false');\n",
+   "alter table extremely_skewed set (parallel_workers = 2);\n",
+   "analyze extremely_skewed;\n",
+   "insert into extremely_skewed\n  select 42 as id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n  from generate_series(1, 20000);\n",
+   "update pg_class\n  set reltuples = 2, relpages = pg_relation_size('extremely_skewed') / 8192\n  where relname = 'extremely_skewed';\n",
+   "\n-- Make a relation with a couple of enormous tuples.\ncreate table wide as select generate_series(1, 2) as id, rpad('', 320000, 'x') as t;\n",
+   "alter table wide set (parallel_workers = 2);\n",
+   "\n-- The \"optimal\" case: the hash table fits in memory; we plan for 1\n-- batch, we stick to that number, and peak memory usage stays within\n-- our work_mem budget\n\n-- non-parallel\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 0;\n",
+   "set local work_mem = '4MB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "select count(*) from simple r join simple s using (id);\n",
+   "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "set local work_mem = '4MB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "set local enable_parallel_hash = off;\n",
+   "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "select count(*) from simple r join simple s using (id);\n",
+   "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "set local work_mem = '4MB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "set local enable_parallel_hash = on;\n",
+   "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "select count(*) from simple r join simple s using (id);\n",
+   "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- The \"good\" case: batches required, but we plan the right number; we\n-- plan for some number of batches, and we stick to that number, and\n-- peak memory usage says within our work_mem budget\n\n-- non-parallel\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 0;\n",
+   "set local work_mem = '128kB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "select count(*) from simple r join simple s using (id);\n",
+   "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "set local work_mem = '128kB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "set local enable_parallel_hash = off;\n",
+   "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "select count(*) from simple r join simple s using (id);\n",
+   "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "set local work_mem = '192kB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "set local enable_parallel_hash = on;\n",
+   "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "select count(*) from simple r join simple s using (id);\n",
+   "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "-- parallel full multi-batch hash join\nselect count(*) from simple r full outer join simple s using (id);\n",
+   "rollback to settings;\n",
+   "\n-- The \"bad\" case: during execution we need to increase number of\n-- batches; in this case we plan for 1 batch, and increase at least a\n-- couple of times, and peak memory usage stays within our work_mem\n-- budget\n\n-- non-parallel\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 0;\n",
+   "set local work_mem = '128kB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "explain (costs off)\n  select count(*) FROM simple r JOIN bigger_than_it_looks s USING (id);\n",
+   "select count(*) FROM simple r JOIN bigger_than_it_looks s USING (id);\n",
+   "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) FROM simple r JOIN bigger_than_it_looks s USING (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "set local work_mem = '128kB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "set local enable_parallel_hash = off;\n",
+   "explain (costs off)\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n",
+   "select count(*) from simple r join bigger_than_it_looks s using (id);\n",
+   "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 1;\n",
+   "set local work_mem = '192kB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "set local enable_parallel_hash = on;\n",
+   "explain (costs off)\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n",
+   "select count(*) from simple r join bigger_than_it_looks s using (id);\n",
+   "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- The \"ugly\" case: increasing the number of batches during execution\n-- doesn't help, so stop trying to fit in work_mem and hope for the\n-- best; in this case we plan for 1 batch, increases just once and\n-- then stop increasing because that didn't help at all, so we blow\n-- right through the work_mem budget and hope for the best...\n\n-- non-parallel\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 0;\n",
+   "set local work_mem = '128kB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "explain (costs off)\n  select count(*) from simple r join extremely_skewed s using (id);\n",
+   "select count(*) from simple r join extremely_skewed s using (id);\n",
+   "select * from hash_join_batches(\n$$\n  select count(*) from simple r join extremely_skewed s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "set local work_mem = '128kB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "set local enable_parallel_hash = off;\n",
+   "explain (costs off)\n  select count(*) from simple r join extremely_skewed s using (id);\n",
+   "select count(*) from simple r join extremely_skewed s using (id);\n",
+   "select * from hash_join_batches(\n$$\n  select count(*) from simple r join extremely_skewed s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 1;\n",
+   "set local work_mem = '128kB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "set local enable_parallel_hash = on;\n",
+   "explain (costs off)\n  select count(*) from simple r join extremely_skewed s using (id);\n",
+   "select count(*) from simple r join extremely_skewed s using (id);\n",
+   "select * from hash_join_batches(\n$$\n  select count(*) from simple r join extremely_skewed s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- A couple of other hash join tests unrelated to work_mem management.\n\n-- Check that EXPLAIN ANALYZE has data even if the leader doesn't participate\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "set local work_mem = '4MB';\n",
+   "set local hash_mem_multiplier = 1.0;\n",
+   "set local parallel_leader_participation = off;\n",
+   "select * from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- Exercise rescans.  We'll turn off parallel_leader_participation so\n-- that we can check that instrumentation comes back correctly.\n\ncreate table join_foo as select generate_series(1, 3) as id, 'xxxxx'::text as t;\n",
+   "alter table join_foo set (parallel_workers = 0);\n",
+   "create table join_bar as select generate_series(1, 10000) as id, 'xxxxx'::text as t;\n",
+   "alter table join_bar set (parallel_workers = 2);\n",
+   "\n-- multi-batch with rescan, parallel-oblivious\nsavepoint settings;\n",
+   "set enable_parallel_hash = off;\n",
+   "set parallel_leader_participation = off;\n",
+   "set min_parallel_table_scan_size = 0;\n",
+   "set parallel_setup_cost = 0;\n",
+   "set parallel_tuple_cost = 0;\n",
+   "set max_parallel_workers_per_gather = 2;\n",
+   "set enable_material = off;\n",
+   "set enable_mergejoin = off;\n",
+   "set work_mem = '64kB';\n",
+   "set hash_mem_multiplier = 1.0;\n",
+   "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- single-batch with rescan, parallel-oblivious\nsavepoint settings;\n",
+   "set enable_parallel_hash = off;\n",
+   "set parallel_leader_participation = off;\n",
+   "set min_parallel_table_scan_size = 0;\n",
+   "set parallel_setup_cost = 0;\n",
+   "set parallel_tuple_cost = 0;\n",
+   "set max_parallel_workers_per_gather = 2;\n",
+   "set enable_material = off;\n",
+   "set enable_mergejoin = off;\n",
+   "set work_mem = '4MB';\n",
+   "set hash_mem_multiplier = 1.0;\n",
+   "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- multi-batch with rescan, parallel-aware\nsavepoint settings;\n",
+   "set enable_parallel_hash = on;\n",
+   "set parallel_leader_participation = off;\n",
+   "set min_parallel_table_scan_size = 0;\n",
+   "set parallel_setup_cost = 0;\n",
+   "set parallel_tuple_cost = 0;\n",
+   "set max_parallel_workers_per_gather = 2;\n",
+   "set enable_material = off;\n",
+   "set enable_mergejoin = off;\n",
+   "set work_mem = '64kB';\n",
+   "set hash_mem_multiplier = 1.0;\n",
+   "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- single-batch with rescan, parallel-aware\nsavepoint settings;\n",
+   "set enable_parallel_hash = on;\n",
+   "set parallel_leader_participation = off;\n",
+   "set min_parallel_table_scan_size = 0;\n",
+   "set parallel_setup_cost = 0;\n",
+   "set parallel_tuple_cost = 0;\n",
+   "set max_parallel_workers_per_gather = 2;\n",
+   "set enable_material = off;\n",
+   "set enable_mergejoin = off;\n",
+   "set work_mem = '4MB';\n",
+   "set hash_mem_multiplier = 1.0;\n",
+   "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n",
+   "rollback to settings;\n",
+   "\n-- A full outer join where every record is matched.\n\n-- non-parallel\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 0;\n",
+   "explain (costs off)\n     select  count(*) from simple r full outer join simple s using (id);\n",
+   "select  count(*) from simple r full outer join simple s using (id);\n",
+   "rollback to settings;\n",
+   "\n-- parallelism not possible with parallel-oblivious full hash join\nsavepoint settings;\n",
+   "set enable_parallel_hash = off;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "explain (costs off)\n     select  count(*) from simple r full outer join simple s using (id);\n",
+   "select  count(*) from simple r full outer join simple s using (id);\n",
+   "rollback to settings;\n",
+   "\n-- parallelism is possible with parallel-aware full hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "explain (costs off)\n     select  count(*) from simple r full outer join simple s using (id);\n",
+   "select  count(*) from simple r full outer join simple s using (id);\n",
+   "rollback to settings;\n",
+   "\n-- A full outer join where every record is not matched.\n\n-- non-parallel\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 0;\n",
+   "explain (costs off)\n     select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "rollback to settings;\n",
+   "\n-- parallelism not possible with parallel-oblivious full hash join\nsavepoint settings;\n",
+   "set enable_parallel_hash = off;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "explain (costs off)\n     select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "rollback to settings;\n",
+   "\n-- parallelism is possible with parallel-aware full hash join\nsavepoint settings;\n",
+   "set local max_parallel_workers_per_gather = 2;\n",
+   "explain (costs off)\n     select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "rollback to settings;\n",
+   "\n\n-- exercise special code paths for huge tuples (note use of non-strict\n-- expression and left join required to get the detoasted tuple into\n-- the hash table)\n\n-- parallel with parallel-aware hash join (hits ExecParallelHashLoadTuple and\n-- sts_puttuple oversized tuple cases because it's multi-batch)\nsavepoint settings;\n",
+   "set max_parallel_workers_per_gather = 2;\n",
+   "set enable_parallel_hash = on;\n",
+   "set work_mem = '128kB';\n",
+   "set hash_mem_multiplier = 1.0;\n",
+   "explain (costs off)\n  select length(max(s.t))\n  from wide left join (select id, coalesce(t, '') || '' as t from wide) s using (id);\n",
+   "select length(max(s.t))\nfrom wide left join (select id, coalesce(t, '') || '' as t from wide) s using (id);\n",
+   "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select length(max(s.t))\n  from wide left join (select id, coalesce(t, '') || '' as t from wide) s using (id);\n$$);\n",
+   "rollback to settings;\n",
+   "\n\n-- Hash join reuses the HOT status bit to indicate match status. This can only\n-- be guaranteed to produce correct results if all the hash join tuple match\n-- bits are reset before reuse. This is done upon loading them into the\n-- hashtable.\nSAVEPOINT settings;\n",
+   "SET enable_parallel_hash = on;\n",
+   "SET min_parallel_table_scan_size = 0;\n",
+   "SET parallel_setup_cost = 0;\n",
+   "SET parallel_tuple_cost = 0;\n",
+   "CREATE TABLE hjtest_matchbits_t1(id int);\n",
+   "CREATE TABLE hjtest_matchbits_t2(id int);\n",
+   "INSERT INTO hjtest_matchbits_t1 VALUES (1);\n",
+   "INSERT INTO hjtest_matchbits_t2 VALUES (2);\n",
+   "-- Update should create a HOT tuple. If this status bit isn't cleared, we won't\n-- correctly emit the NULL-extended unmatching tuple in full hash join.\nUPDATE hjtest_matchbits_t2 set id = 2;\n",
+   "SELECT * FROM hjtest_matchbits_t1 t1 FULL JOIN hjtest_matchbits_t2 t2 ON t1.id = t2.id;\n",
+   "-- Test serial full hash join.\n-- Resetting parallel_setup_cost should force a serial plan.\n-- Just to be safe, however, set enable_parallel_hash to off, as parallel full\n-- hash joins are only supported with shared hashtables.\nRESET parallel_setup_cost;\n",
+   "SET enable_parallel_hash = off;\n",
+   "SELECT * FROM hjtest_matchbits_t1 t1 FULL JOIN hjtest_matchbits_t2 t2 ON t1.id = t2.id;\n",
+   "ROLLBACK TO settings;\n",
+   "\nrollback;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "join_hash"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- exercises for the hash join code\n--\nbegin;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "set local min_parallel_table_scan_size = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "set local parallel_setup_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "set local enable_hashjoin = on;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- Extract bucket and batch counts from an explain analyze plan.  In\n-- general we can't make assertions about how many batches (or\n-- buckets) will be required because it can vary, but we can in some\n-- special cases and we can check for growth.\ncreate or replace function find_hash(node json)\nreturns json language plpgsql\nas\n$$\ndeclare\n  x json;\n  child json;\nbegin\n  if node->>'Node Type' = 'Hash' then\n    return node;\n  else\n    for child in select json_array_elements(node->'Plans')\n    loop\n      x := find_hash(child);\n      if x is not null then\n        return x;\n      end if;\n    end loop;\n    return null;\n  end if;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "create or replace function hash_join_batches(query text)\nreturns table (original int, final int) language plpgsql\nas\n$$\ndeclare\n  whole_plan json;\n  hash_node json;\nbegin\n  for whole_plan in\n    execute 'explain (analyze, format ''json'') ' || query\n  loop\n    hash_node := find_hash(json_extract_path(whole_plan, '0', 'Plan'));\n    original := hash_node->>'Original Hash Batches';\n    final := hash_node->>'Hash Batches';\n    return next;\n  end loop;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- Make a simple relation with well distributed keys and correctly\n-- estimated size.\ncreate table simple as\n  select generate_series(1, 20000) AS id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "alter table simple set (parallel_workers = 2);\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "analyze simple;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- Make a relation whose size we will under-estimate.  We want stats\n-- to say 1000 rows, but actually there are 20,000 rows.\ncreate table bigger_than_it_looks as\n  select generate_series(1, 20000) as id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "alter table bigger_than_it_looks set (autovacuum_enabled = 'false');\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "alter table bigger_than_it_looks set (parallel_workers = 2);\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "analyze bigger_than_it_looks;\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "update pg_class set reltuples = 1000 where relname = 'bigger_than_it_looks';\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- Make a relation whose size we underestimate and that also has a\n-- kind of skew that breaks our batching scheme.  We want stats to say\n-- 2 rows, but actually there are 20,000 rows with the same key.\ncreate table extremely_skewed (id int, t text);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "alter table extremely_skewed set (autovacuum_enabled = 'false');\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "alter table extremely_skewed set (parallel_workers = 2);\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "analyze extremely_skewed;\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "insert into extremely_skewed\n  select 42 as id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n  from generate_series(1, 20000);\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "update pg_class\n  set reltuples = 2, relpages = pg_relation_size('extremely_skewed') / 8192\n  where relname = 'extremely_skewed';\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- Make a relation with a couple of enormous tuples.\ncreate table wide as select generate_series(1, 2) as id, rpad('', 320000, 'x') as t;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "alter table wide set (parallel_workers = 2);\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- The \"optimal\" case: the hash table fits in memory; we plan for 1\n-- batch, we stick to that number, and peak memory usage stays within\n-- our work_mem budget\n-- non-parallel\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "set local max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "set local work_mem = '4MB';\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n               QUERY PLAN               \n----------------------------------------\n Aggregate\n   ->  Hash Join\n         Hash Cond: (r.id = s.id)\n         ->  Seq Scan on simple r\n         ->  Hash\n               ->  Seq Scan on simple s\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "select count(*) from simple r join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n initially_multibatch | increased_batches \n----------------------+-------------------\n f                    | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "set local work_mem = '4MB';\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "set local enable_parallel_hash = off;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n                      QUERY PLAN                       \n-------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Partial Aggregate\n               ->  Hash Join\n                     Hash Cond: (r.id = s.id)\n                     ->  Parallel Seq Scan on simple r\n                     ->  Hash\n                           ->  Seq Scan on simple s\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "select count(*) from simple r join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n initially_multibatch | increased_batches \n----------------------+-------------------\n f                    | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "set local work_mem = '4MB';\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "set local enable_parallel_hash = on;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Partial Aggregate\n               ->  Parallel Hash Join\n                     Hash Cond: (r.id = s.id)\n                     ->  Parallel Seq Scan on simple r\n                     ->  Parallel Hash\n                           ->  Parallel Seq Scan on simple s\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "select count(*) from simple r join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n initially_multibatch | increased_batches \n----------------------+-------------------\n f                    | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "-- The \"good\" case: batches required, but we plan the right number; we\n-- plan for some number of batches, and we stick to that number, and\n-- peak memory usage says within our work_mem budget\n-- non-parallel\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "set local max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "set local work_mem = '128kB';\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n               QUERY PLAN               \n----------------------------------------\n Aggregate\n   ->  Hash Join\n         Hash Cond: (r.id = s.id)\n         ->  Seq Scan on simple r\n         ->  Hash\n               ->  Seq Scan on simple s\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "select count(*) from simple r join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n initially_multibatch | increased_batches \n----------------------+-------------------\n t                    | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "set local work_mem = '128kB';\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "set local enable_parallel_hash = off;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n                      QUERY PLAN                       \n-------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Partial Aggregate\n               ->  Hash Join\n                     Hash Cond: (r.id = s.id)\n                     ->  Parallel Seq Scan on simple r\n                     ->  Hash\n                           ->  Seq Scan on simple s\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "select count(*) from simple r join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n initially_multibatch | increased_batches \n----------------------+-------------------\n t                    | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "set local work_mem = '192kB';\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "set local enable_parallel_hash = on;\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Partial Aggregate\n               ->  Parallel Hash Join\n                     Hash Cond: (r.id = s.id)\n                     ->  Parallel Seq Scan on simple r\n                     ->  Parallel Hash\n                           ->  Parallel Seq Scan on simple s\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "select count(*) from simple r join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n initially_multibatch | increased_batches \n----------------------+-------------------\n t                    | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "-- parallel full multi-batch hash join\nselect count(*) from simple r full outer join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "-- The \"bad\" case: during execution we need to increase number of\n-- batches; in this case we plan for 1 batch, and increase at least a\n-- couple of times, and peak memory usage stays within our work_mem\n-- budget\n-- non-parallel\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "set local max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "set local work_mem = '128kB';\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "explain (costs off)\n  select count(*) FROM simple r JOIN bigger_than_it_looks s USING (id);\n                      QUERY PLAN                      \n------------------------------------------------------\n Aggregate\n   ->  Hash Join\n         Hash Cond: (r.id = s.id)\n         ->  Seq Scan on simple r\n         ->  Hash\n               ->  Seq Scan on bigger_than_it_looks s\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "select count(*) FROM simple r JOIN bigger_than_it_looks s USING (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) FROM simple r JOIN bigger_than_it_looks s USING (id);\n$$);\n initially_multibatch | increased_batches \n----------------------+-------------------\n f                    | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "set local work_mem = '128kB';\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "set local enable_parallel_hash = off;\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "explain (costs off)\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n                            QUERY PLAN                            \n------------------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Partial Aggregate\n               ->  Hash Join\n                     Hash Cond: (r.id = s.id)\n                     ->  Parallel Seq Scan on simple r\n                     ->  Hash\n                           ->  Seq Scan on bigger_than_it_looks s\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "select count(*) from simple r join bigger_than_it_looks s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n$$);\n initially_multibatch | increased_batches \n----------------------+-------------------\n f                    | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "set local max_parallel_workers_per_gather = 1;\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "set local work_mem = '192kB';\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "set local enable_parallel_hash = on;\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "explain (costs off)\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n                                QUERY PLAN                                 \n---------------------------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 1\n         ->  Partial Aggregate\n               ->  Parallel Hash Join\n                     Hash Cond: (r.id = s.id)\n                     ->  Parallel Seq Scan on simple r\n                     ->  Parallel Hash\n                           ->  Parallel Seq Scan on bigger_than_it_looks s\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "select count(*) from simple r join bigger_than_it_looks s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n$$);\n initially_multibatch | increased_batches \n----------------------+-------------------\n f                    | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "-- The \"ugly\" case: increasing the number of batches during execution\n-- doesn't help, so stop trying to fit in work_mem and hope for the\n-- best; in this case we plan for 1 batch, increases just once and\n-- then stop increasing because that didn't help at all, so we blow\n-- right through the work_mem budget and hope for the best...\n-- non-parallel\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "set local max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "set local work_mem = '128kB';\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "explain (costs off)\n  select count(*) from simple r join extremely_skewed s using (id);\n                    QUERY PLAN                    \n--------------------------------------------------\n Aggregate\n   ->  Hash Join\n         Hash Cond: (r.id = s.id)\n         ->  Seq Scan on simple r\n         ->  Hash\n               ->  Seq Scan on extremely_skewed s\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "select count(*) from simple r join extremely_skewed s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "select * from hash_join_batches(\n$$\n  select count(*) from simple r join extremely_skewed s using (id);\n$$);\n original | final \n----------+-------\n        1 |     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "set local work_mem = '128kB';\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "set local enable_parallel_hash = off;\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "explain (costs off)\n  select count(*) from simple r join extremely_skewed s using (id);\n                       QUERY PLAN                       \n--------------------------------------------------------\n Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Hash Join\n               Hash Cond: (r.id = s.id)\n               ->  Parallel Seq Scan on simple r\n               ->  Hash\n                     ->  Seq Scan on extremely_skewed s\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "select count(*) from simple r join extremely_skewed s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "select * from hash_join_batches(\n$$\n  select count(*) from simple r join extremely_skewed s using (id);\n$$);\n original | final \n----------+-------\n        1 |     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "set local max_parallel_workers_per_gather = 1;\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "set local work_mem = '128kB';\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "set local enable_parallel_hash = on;\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "explain (costs off)\n  select count(*) from simple r join extremely_skewed s using (id);\n                              QUERY PLAN                               \n-----------------------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 1\n         ->  Partial Aggregate\n               ->  Parallel Hash Join\n                     Hash Cond: (r.id = s.id)\n                     ->  Parallel Seq Scan on simple r\n                     ->  Parallel Hash\n                           ->  Parallel Seq Scan on extremely_skewed s\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "select count(*) from simple r join extremely_skewed s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "select * from hash_join_batches(\n$$\n  select count(*) from simple r join extremely_skewed s using (id);\n$$);\n original | final \n----------+-------\n        1 |     4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "-- A couple of other hash join tests unrelated to work_mem management.\n-- Check that EXPLAIN ANALYZE has data even if the leader doesn't participate\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "set local work_mem = '4MB';\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "set local hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "set local parallel_leader_participation = off;\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "select * from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n original | final \n----------+-------\n        1 |     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "-- Exercise rescans.  We'll turn off parallel_leader_participation so\n-- that we can check that instrumentation comes back correctly.\ncreate table join_foo as select generate_series(1, 3) as id, 'xxxxx'::text as t;\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "alter table join_foo set (parallel_workers = 0);\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "create table join_bar as select generate_series(1, 10000) as id, 'xxxxx'::text as t;\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "alter table join_bar set (parallel_workers = 2);\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "-- multi-batch with rescan, parallel-oblivious\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "set enable_parallel_hash = off;\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "set parallel_leader_participation = off;\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "set min_parallel_table_scan_size = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "set parallel_setup_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "set parallel_tuple_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "set max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "set enable_material = off;\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "set enable_mergejoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "set work_mem = '64kB';\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "set hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n                                     QUERY PLAN                                     \n------------------------------------------------------------------------------------\n Aggregate\n   ->  Nested Loop Left Join\n         Join Filter: ((join_foo.id < (b1.id + 1)) AND (join_foo.id > (b1.id - 1)))\n         ->  Seq Scan on join_foo\n         ->  Gather\n               Workers Planned: 2\n               ->  Hash Join\n                     Hash Cond: (b1.id = b2.id)\n                     ->  Parallel Seq Scan on join_bar b1\n                     ->  Hash\n                           ->  Seq Scan on join_bar b2\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n multibatch \n------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 152,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 153,
+    "expected": "-- single-batch with rescan, parallel-oblivious\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "set enable_parallel_hash = off;\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "set parallel_leader_participation = off;\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "set min_parallel_table_scan_size = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 157,
+    "expected": "set parallel_setup_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 158,
+    "expected": "set parallel_tuple_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 159,
+    "expected": "set max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 160,
+    "expected": "set enable_material = off;\n",
+    "judged": false
+   },
+   {
+    "step": 161,
+    "expected": "set enable_mergejoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 162,
+    "expected": "set work_mem = '4MB';\n",
+    "judged": false
+   },
+   {
+    "step": 163,
+    "expected": "set hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 164,
+    "expected": "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n                                     QUERY PLAN                                     \n------------------------------------------------------------------------------------\n Aggregate\n   ->  Nested Loop Left Join\n         Join Filter: ((join_foo.id < (b1.id + 1)) AND (join_foo.id > (b1.id - 1)))\n         ->  Seq Scan on join_foo\n         ->  Gather\n               Workers Planned: 2\n               ->  Hash Join\n                     Hash Cond: (b1.id = b2.id)\n                     ->  Parallel Seq Scan on join_bar b1\n                     ->  Hash\n                           ->  Seq Scan on join_bar b2\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 165,
+    "expected": "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 166,
+    "expected": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n multibatch \n------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 167,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 168,
+    "expected": "-- multi-batch with rescan, parallel-aware\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 169,
+    "expected": "set enable_parallel_hash = on;\n",
+    "judged": false
+   },
+   {
+    "step": 170,
+    "expected": "set parallel_leader_participation = off;\n",
+    "judged": false
+   },
+   {
+    "step": 171,
+    "expected": "set min_parallel_table_scan_size = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 172,
+    "expected": "set parallel_setup_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 173,
+    "expected": "set parallel_tuple_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 174,
+    "expected": "set max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 175,
+    "expected": "set enable_material = off;\n",
+    "judged": false
+   },
+   {
+    "step": 176,
+    "expected": "set enable_mergejoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 177,
+    "expected": "set work_mem = '64kB';\n",
+    "judged": false
+   },
+   {
+    "step": 178,
+    "expected": "set hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 179,
+    "expected": "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n                                     QUERY PLAN                                     \n------------------------------------------------------------------------------------\n Aggregate\n   ->  Nested Loop Left Join\n         Join Filter: ((join_foo.id < (b1.id + 1)) AND (join_foo.id > (b1.id - 1)))\n         ->  Seq Scan on join_foo\n         ->  Gather\n               Workers Planned: 2\n               ->  Parallel Hash Join\n                     Hash Cond: (b1.id = b2.id)\n                     ->  Parallel Seq Scan on join_bar b1\n                     ->  Parallel Hash\n                           ->  Parallel Seq Scan on join_bar b2\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 180,
+    "expected": "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 181,
+    "expected": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n multibatch \n------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 182,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 183,
+    "expected": "-- single-batch with rescan, parallel-aware\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 184,
+    "expected": "set enable_parallel_hash = on;\n",
+    "judged": false
+   },
+   {
+    "step": 185,
+    "expected": "set parallel_leader_participation = off;\n",
+    "judged": false
+   },
+   {
+    "step": 186,
+    "expected": "set min_parallel_table_scan_size = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 187,
+    "expected": "set parallel_setup_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 188,
+    "expected": "set parallel_tuple_cost = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 189,
+    "expected": "set max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 190,
+    "expected": "set enable_material = off;\n",
+    "judged": false
+   },
+   {
+    "step": 191,
+    "expected": "set enable_mergejoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 192,
+    "expected": "set work_mem = '4MB';\n",
+    "judged": false
+   },
+   {
+    "step": 193,
+    "expected": "set hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 194,
+    "expected": "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n                                     QUERY PLAN                                     \n------------------------------------------------------------------------------------\n Aggregate\n   ->  Nested Loop Left Join\n         Join Filter: ((join_foo.id < (b1.id + 1)) AND (join_foo.id > (b1.id - 1)))\n         ->  Seq Scan on join_foo\n         ->  Gather\n               Workers Planned: 2\n               ->  Parallel Hash Join\n                     Hash Cond: (b1.id = b2.id)\n                     ->  Parallel Seq Scan on join_bar b1\n                     ->  Parallel Hash\n                           ->  Parallel Seq Scan on join_bar b2\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 195,
+    "expected": "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 196,
+    "expected": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n multibatch \n------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 197,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 198,
+    "expected": "-- A full outer join where every record is matched.\n-- non-parallel\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 199,
+    "expected": "set local max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 200,
+    "expected": "explain (costs off)\n     select  count(*) from simple r full outer join simple s using (id);\n               QUERY PLAN               \n----------------------------------------\n Aggregate\n   ->  Hash Full Join\n         Hash Cond: (r.id = s.id)\n         ->  Seq Scan on simple r\n         ->  Hash\n               ->  Seq Scan on simple s\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 201,
+    "expected": "select  count(*) from simple r full outer join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 202,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 203,
+    "expected": "-- parallelism not possible with parallel-oblivious full hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 204,
+    "expected": "set enable_parallel_hash = off;\n",
+    "judged": false
+   },
+   {
+    "step": 205,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 206,
+    "expected": "explain (costs off)\n     select  count(*) from simple r full outer join simple s using (id);\n               QUERY PLAN               \n----------------------------------------\n Aggregate\n   ->  Hash Full Join\n         Hash Cond: (r.id = s.id)\n         ->  Seq Scan on simple r\n         ->  Hash\n               ->  Seq Scan on simple s\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 207,
+    "expected": "select  count(*) from simple r full outer join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 208,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 209,
+    "expected": "-- parallelism is possible with parallel-aware full hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 210,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 211,
+    "expected": "explain (costs off)\n     select  count(*) from simple r full outer join simple s using (id);\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Partial Aggregate\n               ->  Parallel Hash Full Join\n                     Hash Cond: (r.id = s.id)\n                     ->  Parallel Seq Scan on simple r\n                     ->  Parallel Hash\n                           ->  Parallel Seq Scan on simple s\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 212,
+    "expected": "select  count(*) from simple r full outer join simple s using (id);\n count \n-------\n 20000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 213,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 214,
+    "expected": "-- A full outer join where every record is not matched.\n-- non-parallel\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 215,
+    "expected": "set local max_parallel_workers_per_gather = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 216,
+    "expected": "explain (costs off)\n     select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n               QUERY PLAN               \n----------------------------------------\n Aggregate\n   ->  Hash Full Join\n         Hash Cond: ((0 - s.id) = r.id)\n         ->  Seq Scan on simple s\n         ->  Hash\n               ->  Seq Scan on simple r\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 217,
+    "expected": "select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n count \n-------\n 40000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 218,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 219,
+    "expected": "-- parallelism not possible with parallel-oblivious full hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 220,
+    "expected": "set enable_parallel_hash = off;\n",
+    "judged": false
+   },
+   {
+    "step": 221,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 222,
+    "expected": "explain (costs off)\n     select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n               QUERY PLAN               \n----------------------------------------\n Aggregate\n   ->  Hash Full Join\n         Hash Cond: ((0 - s.id) = r.id)\n         ->  Seq Scan on simple s\n         ->  Hash\n               ->  Seq Scan on simple r\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 223,
+    "expected": "select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n count \n-------\n 40000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 224,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 225,
+    "expected": "-- parallelism is possible with parallel-aware full hash join\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 226,
+    "expected": "set local max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 227,
+    "expected": "explain (costs off)\n     select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Partial Aggregate\n               ->  Parallel Hash Full Join\n                     Hash Cond: ((0 - s.id) = r.id)\n                     ->  Parallel Seq Scan on simple s\n                     ->  Parallel Hash\n                           ->  Parallel Seq Scan on simple r\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 228,
+    "expected": "select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n count \n-------\n 40000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 229,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 230,
+    "expected": "-- exercise special code paths for huge tuples (note use of non-strict\n-- expression and left join required to get the detoasted tuple into\n-- the hash table)\n-- parallel with parallel-aware hash join (hits ExecParallelHashLoadTuple and\n-- sts_puttuple oversized tuple cases because it's multi-batch)\nsavepoint settings;\n",
+    "judged": false
+   },
+   {
+    "step": 231,
+    "expected": "set max_parallel_workers_per_gather = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 232,
+    "expected": "set enable_parallel_hash = on;\n",
+    "judged": false
+   },
+   {
+    "step": 233,
+    "expected": "set work_mem = '128kB';\n",
+    "judged": false
+   },
+   {
+    "step": 234,
+    "expected": "set hash_mem_multiplier = 1.0;\n",
+    "judged": false
+   },
+   {
+    "step": 235,
+    "expected": "explain (costs off)\n  select length(max(s.t))\n  from wide left join (select id, coalesce(t, '') || '' as t from wide) s using (id);\n                           QUERY PLAN                           \n----------------------------------------------------------------\n Finalize Aggregate\n   ->  Gather\n         Workers Planned: 2\n         ->  Partial Aggregate\n               ->  Parallel Hash Left Join\n                     Hash Cond: (wide.id = wide_1.id)\n                     ->  Parallel Seq Scan on wide\n                     ->  Parallel Hash\n                           ->  Parallel Seq Scan on wide wide_1\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 236,
+    "expected": "select length(max(s.t))\nfrom wide left join (select id, coalesce(t, '') || '' as t from wide) s using (id);\n length \n--------\n 320000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 237,
+    "expected": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select length(max(s.t))\n  from wide left join (select id, coalesce(t, '') || '' as t from wide) s using (id);\n$$);\n multibatch \n------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 238,
+    "expected": "rollback to settings;\n",
+    "judged": false
+   },
+   {
+    "step": 239,
+    "expected": "-- Hash join reuses the HOT status bit to indicate match status. This can only\n-- be guaranteed to produce correct results if all the hash join tuple match\n-- bits are reset before reuse. This is done upon loading them into the\n-- hashtable.\nSAVEPOINT settings;\n",
+    "judged": true
+   },
+   {
+    "step": 240,
+    "expected": "SET enable_parallel_hash = on;\n",
+    "judged": true
+   },
+   {
+    "step": 241,
+    "expected": "SET min_parallel_table_scan_size = 0;\n",
+    "judged": true
+   },
+   {
+    "step": 242,
+    "expected": "SET parallel_setup_cost = 0;\n",
+    "judged": true
+   },
+   {
+    "step": 243,
+    "expected": "SET parallel_tuple_cost = 0;\n",
+    "judged": true
+   },
+   {
+    "step": 244,
+    "expected": "CREATE TABLE hjtest_matchbits_t1(id int);\n",
+    "judged": true
+   },
+   {
+    "step": 245,
+    "expected": "CREATE TABLE hjtest_matchbits_t2(id int);\n",
+    "judged": true
+   },
+   {
+    "step": 246,
+    "expected": "INSERT INTO hjtest_matchbits_t1 VALUES (1);\n",
+    "judged": true
+   },
+   {
+    "step": 247,
+    "expected": "INSERT INTO hjtest_matchbits_t2 VALUES (2);\n",
+    "judged": true
+   },
+   {
+    "step": 248,
+    "expected": "-- Update should create a HOT tuple. If this status bit isn't cleared, we won't\n-- correctly emit the NULL-extended unmatching tuple in full hash join.\nUPDATE hjtest_matchbits_t2 set id = 2;\n",
+    "judged": true
+   },
+   {
+    "step": 249,
+    "expected": "SELECT * FROM hjtest_matchbits_t1 t1 FULL JOIN hjtest_matchbits_t2 t2 ON t1.id = t2.id;\n id | id \n----+----\n  1 |   \n    |  2\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 250,
+    "expected": "-- Test serial full hash join.\n-- Resetting parallel_setup_cost should force a serial plan.\n-- Just to be safe, however, set enable_parallel_hash to off, as parallel full\n-- hash joins are only supported with shared hashtables.\nRESET parallel_setup_cost;\n",
+    "judged": true
+   },
+   {
+    "step": 251,
+    "expected": "SET enable_parallel_hash = off;\n",
+    "judged": true
+   },
+   {
+    "step": 252,
+    "expected": "SELECT * FROM hjtest_matchbits_t1 t1 FULL JOIN hjtest_matchbits_t2 t2 ON t1.id = t2.id;\n id | id \n----+----\n  1 |   \n    |  2\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 253,
+    "expected": "ROLLBACK TO settings;\n",
+    "judged": true
+   },
+   {
+    "step": 254,
+    "expected": "rollback;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "558c9d75fe3b38508296840e606737c664fc3b70",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- exercises for the hash join code\n--\n\nbegin;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nset local min_parallel_table_scan_size = 0;\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "set local parallel_setup_cost = 0;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "set local enable_hashjoin = on;\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- Extract bucket and batch counts from an explain analyze plan.  In\n-- general we can't make assertions about how many batches (or\n-- buckets) will be required because it can vary, but we can in some\n-- special cases and we can check for growth.\ncreate or replace function find_hash(node json)\nreturns json language plpgsql\nas\n$$\ndeclare\n  x json;\n  child json;\nbegin\n  if node->>'Node Type' = 'Hash' then\n    return node;\n  else\n    for child in select json_array_elements(node->'Plans')\n    loop\n      x := find_hash(child);\n      if x is not null then\n        return x;\n      end if;\n    end loop;\n    return null;\n  end if;\nend;\n$$;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "create or replace function hash_join_batches(query text)\nreturns table (original int, final int) language plpgsql\nas\n$$\ndeclare\n  whole_plan json;\n  hash_node json;\nbegin\n  for whole_plan in\n    execute 'explain (analyze, format ''json'') ' || query\n  loop\n    hash_node := find_hash(json_extract_path(whole_plan, '0', 'Plan'));\n    original := hash_node->>'Original Hash Batches';\n    final := hash_node->>'Hash Batches';\n    return next;\n  end loop;\nend;\n$$;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- Make a simple relation with well distributed keys and correctly\n-- estimated size.\ncreate table simple as\n  select generate_series(1, 20000) AS id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "alter table simple set (parallel_workers = 2);\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "analyze simple;\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- Make a relation whose size we will under-estimate.  We want stats\n-- to say 1000 rows, but actually there are 20,000 rows.\ncreate table bigger_than_it_looks as\n  select generate_series(1, 20000) as id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "alter table bigger_than_it_looks set (autovacuum_enabled = 'false');\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "alter table bigger_than_it_looks set (parallel_workers = 2);\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "analyze bigger_than_it_looks;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "update pg_class set reltuples = 1000 where relname = 'bigger_than_it_looks';\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- Make a relation whose size we underestimate and that also has a\n-- kind of skew that breaks our batching scheme.  We want stats to say\n-- 2 rows, but actually there are 20,000 rows with the same key.\ncreate table extremely_skewed (id int, t text);\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "alter table extremely_skewed set (autovacuum_enabled = 'false');\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "alter table extremely_skewed set (parallel_workers = 2);\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "analyze extremely_skewed;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "insert into extremely_skewed\n  select 42 as id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n  from generate_series(1, 20000);\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "update pg_class\n  set reltuples = 2, relpages = pg_relation_size('extremely_skewed') / 8192\n  where relname = 'extremely_skewed';\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\n-- Make a relation with a couple of enormous tuples.\ncreate table wide as select generate_series(1, 2) as id, rpad('', 320000, 'x') as t;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "alter table wide set (parallel_workers = 2);\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- The \"optimal\" case: the hash table fits in memory; we plan for 1\n-- batch, we stick to that number, and peak memory usage stays within\n-- our work_mem budget\n\n-- non-parallel\nsavepoint settings;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "set local max_parallel_workers_per_gather = 0;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "set local work_mem = '4MB';\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "select count(*) from simple r join simple s using (id);\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "rollback to settings;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "set local work_mem = '4MB';\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "set local enable_parallel_hash = off;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "select count(*) from simple r join simple s using (id);\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "rollback to settings;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "set local work_mem = '4MB';\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "set local enable_parallel_hash = on;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "select count(*) from simple r join simple s using (id);\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "rollback to settings;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\n-- The \"good\" case: batches required, but we plan the right number; we\n-- plan for some number of batches, and we stick to that number, and\n-- peak memory usage says within our work_mem budget\n\n-- non-parallel\nsavepoint settings;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "set local max_parallel_workers_per_gather = 0;\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "set local work_mem = '128kB';\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "select count(*) from simple r join simple s using (id);\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "rollback to settings;\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "set local work_mem = '128kB';\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "set local enable_parallel_hash = off;\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "select count(*) from simple r join simple s using (id);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "rollback to settings;\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "set local work_mem = '192kB';\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "set local enable_parallel_hash = on;\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "explain (costs off)\n  select count(*) from simple r join simple s using (id);\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "select count(*) from simple r join simple s using (id);\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "-- parallel full multi-batch hash join\nselect count(*) from simple r full outer join simple s using (id);\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "rollback to settings;\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\n-- The \"bad\" case: during execution we need to increase number of\n-- batches; in this case we plan for 1 batch, and increase at least a\n-- couple of times, and peak memory usage stays within our work_mem\n-- budget\n\n-- non-parallel\nsavepoint settings;\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "set local max_parallel_workers_per_gather = 0;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "set local work_mem = '128kB';\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "explain (costs off)\n  select count(*) FROM simple r JOIN bigger_than_it_looks s USING (id);\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "select count(*) FROM simple r JOIN bigger_than_it_looks s USING (id);\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) FROM simple r JOIN bigger_than_it_looks s USING (id);\n$$);\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "rollback to settings;\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\n-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "set local work_mem = '128kB';\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "set local enable_parallel_hash = off;\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "explain (costs off)\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "select count(*) from simple r join bigger_than_it_looks s using (id);\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n$$);\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "rollback to settings;\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\n-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "set local max_parallel_workers_per_gather = 1;\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "set local work_mem = '192kB';\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "set local enable_parallel_hash = on;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "explain (costs off)\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "select count(*) from simple r join bigger_than_it_looks s using (id);\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "select original > 1 as initially_multibatch, final > original as increased_batches\n  from hash_join_batches(\n$$\n  select count(*) from simple r join bigger_than_it_looks s using (id);\n$$);\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "rollback to settings;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\n-- The \"ugly\" case: increasing the number of batches during execution\n-- doesn't help, so stop trying to fit in work_mem and hope for the\n-- best; in this case we plan for 1 batch, increases just once and\n-- then stop increasing because that didn't help at all, so we blow\n-- right through the work_mem budget and hope for the best...\n\n-- non-parallel\nsavepoint settings;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "set local max_parallel_workers_per_gather = 0;\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "set local work_mem = '128kB';\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "explain (costs off)\n  select count(*) from simple r join extremely_skewed s using (id);\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "select count(*) from simple r join extremely_skewed s using (id);\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "select * from hash_join_batches(\n$$\n  select count(*) from simple r join extremely_skewed s using (id);\n$$);\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "rollback to settings;\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\n-- parallel with parallel-oblivious hash join\nsavepoint settings;\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "set local work_mem = '128kB';\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "set local enable_parallel_hash = off;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "explain (costs off)\n  select count(*) from simple r join extremely_skewed s using (id);\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "select count(*) from simple r join extremely_skewed s using (id);\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "select * from hash_join_batches(\n$$\n  select count(*) from simple r join extremely_skewed s using (id);\n$$);\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "rollback to settings;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\n-- parallel with parallel-aware hash join\nsavepoint settings;\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "set local max_parallel_workers_per_gather = 1;\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "set local work_mem = '128kB';\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "set local enable_parallel_hash = on;\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "explain (costs off)\n  select count(*) from simple r join extremely_skewed s using (id);\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "select count(*) from simple r join extremely_skewed s using (id);\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "select * from hash_join_batches(\n$$\n  select count(*) from simple r join extremely_skewed s using (id);\n$$);\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "rollback to settings;\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\n-- A couple of other hash join tests unrelated to work_mem management.\n\n-- Check that EXPLAIN ANALYZE has data even if the leader doesn't participate\nsavepoint settings;\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 300
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "set local work_mem = '4MB';\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "set local hash_mem_multiplier = 1.0;\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "set local parallel_leader_participation = off;\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "select * from hash_join_batches(\n$$\n  select count(*) from simple r join simple s using (id);\n$$);\n",
+   "offset": 304
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "rollback to settings;\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\n-- Exercise rescans.  We'll turn off parallel_leader_participation so\n-- that we can check that instrumentation comes back correctly.\n\ncreate table join_foo as select generate_series(1, 3) as id, 'xxxxx'::text as t;\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "alter table join_foo set (parallel_workers = 0);\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "create table join_bar as select generate_series(1, 10000) as id, 'xxxxx'::text as t;\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "alter table join_bar set (parallel_workers = 2);\n",
+   "offset": 316
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\n-- multi-batch with rescan, parallel-oblivious\nsavepoint settings;\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "set enable_parallel_hash = off;\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "set parallel_leader_participation = off;\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "set min_parallel_table_scan_size = 0;\n",
+   "offset": 322
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "set parallel_setup_cost = 0;\n",
+   "offset": 323
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "set parallel_tuple_cost = 0;\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "set max_parallel_workers_per_gather = 2;\n",
+   "offset": 325
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "set enable_material = off;\n",
+   "offset": 326
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "set enable_mergejoin = off;\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "set work_mem = '64kB';\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "set hash_mem_multiplier = 1.0;\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "rollback to settings;\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "\n-- single-batch with rescan, parallel-oblivious\nsavepoint settings;\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "set enable_parallel_hash = off;\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "set parallel_leader_participation = off;\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "set min_parallel_table_scan_size = 0;\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "set parallel_setup_cost = 0;\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "set parallel_tuple_cost = 0;\n",
+   "offset": 352
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "set max_parallel_workers_per_gather = 2;\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "set enable_material = off;\n",
+   "offset": 354
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "set enable_mergejoin = off;\n",
+   "offset": 355
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "set work_mem = '4MB';\n",
+   "offset": 356
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "set hash_mem_multiplier = 1.0;\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "offset": 358
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "offset": 362
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n",
+   "offset": 365
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "rollback to settings;\n",
+   "offset": 372
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "\n-- multi-batch with rescan, parallel-aware\nsavepoint settings;\n",
+   "offset": 373
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "set enable_parallel_hash = on;\n",
+   "offset": 376
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "set parallel_leader_participation = off;\n",
+   "offset": 377
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "set min_parallel_table_scan_size = 0;\n",
+   "offset": 378
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "set parallel_setup_cost = 0;\n",
+   "offset": 379
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "set parallel_tuple_cost = 0;\n",
+   "offset": 380
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "set max_parallel_workers_per_gather = 2;\n",
+   "offset": 381
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "set enable_material = off;\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "set enable_mergejoin = off;\n",
+   "offset": 383
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "set work_mem = '64kB';\n",
+   "offset": 384
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "set hash_mem_multiplier = 1.0;\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "offset": 386
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n",
+   "offset": 393
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "rollback to settings;\n",
+   "offset": 400
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "\n-- single-batch with rescan, parallel-aware\nsavepoint settings;\n",
+   "offset": 401
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "set enable_parallel_hash = on;\n",
+   "offset": 404
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "set parallel_leader_participation = off;\n",
+   "offset": 405
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "set min_parallel_table_scan_size = 0;\n",
+   "offset": 406
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "set parallel_setup_cost = 0;\n",
+   "offset": 407
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "set parallel_tuple_cost = 0;\n",
+   "offset": 408
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "set max_parallel_workers_per_gather = 2;\n",
+   "offset": 409
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "set enable_material = off;\n",
+   "offset": 410
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "set enable_mergejoin = off;\n",
+   "offset": 411
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "set work_mem = '4MB';\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "set hash_mem_multiplier = 1.0;\n",
+   "offset": 413
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "explain (costs off)\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "offset": 414
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "select count(*) from join_foo\n  left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n  on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n",
+   "offset": 418
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select count(*) from join_foo\n    left join (select b1.id, b1.t from join_bar b1 join join_bar b2 using (id)) ss\n    on join_foo.id < ss.id + 1 and join_foo.id > ss.id - 1;\n$$);\n",
+   "offset": 421
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "rollback to settings;\n",
+   "offset": 428
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "\n-- A full outer join where every record is matched.\n\n-- non-parallel\nsavepoint settings;\n",
+   "offset": 429
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "set local max_parallel_workers_per_gather = 0;\n",
+   "offset": 434
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "explain (costs off)\n     select  count(*) from simple r full outer join simple s using (id);\n",
+   "offset": 435
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "select  count(*) from simple r full outer join simple s using (id);\n",
+   "offset": 437
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "rollback to settings;\n",
+   "offset": 438
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "\n-- parallelism not possible with parallel-oblivious full hash join\nsavepoint settings;\n",
+   "offset": 439
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "set enable_parallel_hash = off;\n",
+   "offset": 442
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 443
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "explain (costs off)\n     select  count(*) from simple r full outer join simple s using (id);\n",
+   "offset": 444
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "select  count(*) from simple r full outer join simple s using (id);\n",
+   "offset": 446
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "rollback to settings;\n",
+   "offset": 447
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "\n-- parallelism is possible with parallel-aware full hash join\nsavepoint settings;\n",
+   "offset": 448
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 451
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "explain (costs off)\n     select  count(*) from simple r full outer join simple s using (id);\n",
+   "offset": 452
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "select  count(*) from simple r full outer join simple s using (id);\n",
+   "offset": 454
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "rollback to settings;\n",
+   "offset": 455
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "\n-- A full outer join where every record is not matched.\n\n-- non-parallel\nsavepoint settings;\n",
+   "offset": 456
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "set local max_parallel_workers_per_gather = 0;\n",
+   "offset": 461
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "explain (costs off)\n     select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "offset": 462
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "offset": 464
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "rollback to settings;\n",
+   "offset": 465
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "\n-- parallelism not possible with parallel-oblivious full hash join\nsavepoint settings;\n",
+   "offset": 466
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "set enable_parallel_hash = off;\n",
+   "offset": 469
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 470
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "explain (costs off)\n     select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "offset": 471
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "offset": 473
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "rollback to settings;\n",
+   "offset": 474
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "\n-- parallelism is possible with parallel-aware full hash join\nsavepoint settings;\n",
+   "offset": 475
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "set local max_parallel_workers_per_gather = 2;\n",
+   "offset": 478
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "explain (costs off)\n     select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "offset": 479
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "select  count(*) from simple r full outer join simple s on (r.id = 0 - s.id);\n",
+   "offset": 481
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "rollback to settings;\n",
+   "offset": 482
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "\n\n-- exercise special code paths for huge tuples (note use of non-strict\n-- expression and left join required to get the detoasted tuple into\n-- the hash table)\n\n-- parallel with parallel-aware hash join (hits ExecParallelHashLoadTuple and\n-- sts_puttuple oversized tuple cases because it's multi-batch)\nsavepoint settings;\n",
+   "offset": 483
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "set max_parallel_workers_per_gather = 2;\n",
+   "offset": 492
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "set enable_parallel_hash = on;\n",
+   "offset": 493
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "set work_mem = '128kB';\n",
+   "offset": 494
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "set hash_mem_multiplier = 1.0;\n",
+   "offset": 495
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "explain (costs off)\n  select length(max(s.t))\n  from wide left join (select id, coalesce(t, '') || '' as t from wide) s using (id);\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "select length(max(s.t))\nfrom wide left join (select id, coalesce(t, '') || '' as t from wide) s using (id);\n",
+   "offset": 499
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "select final > 1 as multibatch\n  from hash_join_batches(\n$$\n  select length(max(s.t))\n  from wide left join (select id, coalesce(t, '') || '' as t from wide) s using (id);\n$$);\n",
+   "offset": 501
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "rollback to settings;\n",
+   "offset": 507
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "\n\n-- Hash join reuses the HOT status bit to indicate match status. This can only\n-- be guaranteed to produce correct results if all the hash join tuple match\n-- bits are reset before reuse. This is done upon loading them into the\n-- hashtable.\nSAVEPOINT settings;\n",
+   "offset": 508
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "SET enable_parallel_hash = on;\n",
+   "offset": 515
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "SET min_parallel_table_scan_size = 0;\n",
+   "offset": 516
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "SET parallel_setup_cost = 0;\n",
+   "offset": 517
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "SET parallel_tuple_cost = 0;\n",
+   "offset": 518
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "CREATE TABLE hjtest_matchbits_t1(id int);\n",
+   "offset": 519
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "CREATE TABLE hjtest_matchbits_t2(id int);\n",
+   "offset": 520
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "INSERT INTO hjtest_matchbits_t1 VALUES (1);\n",
+   "offset": 521
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "INSERT INTO hjtest_matchbits_t2 VALUES (2);\n",
+   "offset": 522
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "-- Update should create a HOT tuple. If this status bit isn't cleared, we won't\n-- correctly emit the NULL-extended unmatching tuple in full hash join.\nUPDATE hjtest_matchbits_t2 set id = 2;\n",
+   "offset": 523
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "SELECT * FROM hjtest_matchbits_t1 t1 FULL JOIN hjtest_matchbits_t2 t2 ON t1.id = t2.id;\n",
+   "offset": 526
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "-- Test serial full hash join.\n-- Resetting parallel_setup_cost should force a serial plan.\n-- Just to be safe, however, set enable_parallel_hash to off, as parallel full\n-- hash joins are only supported with shared hashtables.\nRESET parallel_setup_cost;\n",
+   "offset": 527
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "SET enable_parallel_hash = off;\n",
+   "offset": 532
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "SELECT * FROM hjtest_matchbits_t1 t1 FULL JOIN hjtest_matchbits_t2 t2 ON t1.id = t2.id;\n",
+   "offset": 533
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "ROLLBACK TO settings;\n",
+   "offset": 534
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "\nrollback;\n",
+   "offset": 535
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/join_hash.out\", \"first_judged_line\": 508, \"judged_steps\": [239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 536], \"test_file\": \"src/test/regress/sql/join_hash.sql\", \"unechoed_steps\": []}"
+}

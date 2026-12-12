@@ -1,0 +1,1309 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-0c9fc1a96be7",
+ "source": {
+  "kind": "git",
+  "commit": "0c9fc1a96be7054cae5d79a724407426da3cdd8e",
+  "date": "2026-11-19T16:10:00-05:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix SP-GiST index-only scans with non-returnable keys.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- SP-GiST index tests\n--\n\nCREATE TABLE quad_point_tbl AS\n    SELECT point(unique1,unique2) AS p FROM tenk1;\n",
+   "\nINSERT INTO quad_point_tbl\n    SELECT '(333.0,400.0)'::point FROM generate_series(1,1000);\n",
+   "\nINSERT INTO quad_point_tbl VALUES (NULL), (NULL), (NULL);\n",
+   "\nCREATE INDEX sp_quad_ind ON quad_point_tbl USING spgist (p);\n",
+   "\nCREATE TABLE kd_point_tbl AS SELECT * FROM quad_point_tbl;\n",
+   "\nCREATE INDEX sp_kd_ind ON kd_point_tbl USING spgist (p kd_point_ops);\n",
+   "\nCREATE TABLE radix_text_tbl AS\n    SELECT name AS t FROM road WHERE name !~ '^[0-9]';\n",
+   "\nINSERT INTO radix_text_tbl\n    SELECT 'P0123456789abcdef' FROM generate_series(1,1000);\n",
+   "INSERT INTO radix_text_tbl VALUES ('P0123456789abcde');\n",
+   "INSERT INTO radix_text_tbl VALUES ('P0123456789abcdefF');\n",
+   "\nCREATE INDEX sp_radix_ind ON radix_text_tbl USING spgist (t);\n",
+   "\n-- get non-indexed results for comparison purposes\n\nSET enable_seqscan = ON;\n",
+   "SET enable_indexscan = OFF;\n",
+   "SET enable_bitmapscan = OFF;\n",
+   "\nSELECT count(*) FROM quad_point_tbl WHERE p IS NULL;\n",
+   "\nSELECT count(*) FROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "\nSELECT count(*) FROM quad_point_tbl;\n",
+   "\nSELECT count(*) FROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "\nSELECT count(*) FROM quad_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "\nSELECT count(*) FROM quad_point_tbl WHERE p << '(5000, 4000)';\n",
+   "\nSELECT count(*) FROM quad_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "\nSELECT count(*) FROM quad_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "\nSELECT count(*) FROM quad_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "\nSELECT count(*) FROM quad_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "\nCREATE TEMP TABLE quad_point_tbl_ord_seq1 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl;\n",
+   "\nCREATE TEMP TABLE quad_point_tbl_ord_seq2 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "\nCREATE TEMP TABLE quad_point_tbl_ord_seq3 AS\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t = 'P0123456789abcdef';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t = 'P0123456789abcde';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t = 'P0123456789abcdefF';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t <    'Aztec                         Ct  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t ~<~  'Aztec                         Ct  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t <=   'Aztec                         Ct  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t ~<=~ 'Aztec                         Ct  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t =    'Aztec                         Ct  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t =    'Worth                         St  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t >=   'Worth                         St  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t ~>=~ 'Worth                         St  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t >    'Worth                         St  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t ~>~  'Worth                         St  ';\n",
+   "\nSELECT count(*) FROM radix_text_tbl WHERE t ^@  'Worth';\n",
+   "\n-- Now check the results from plain indexscan\nSET enable_seqscan = OFF;\n",
+   "SET enable_indexscan = ON;\n",
+   "SET enable_bitmapscan = OFF;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p IS NULL;\n",
+   "SELECT count(*) FROM quad_point_tbl WHERE p IS NULL;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "SELECT count(*) FROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl;\n",
+   "SELECT count(*) FROM quad_point_tbl;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "SELECT count(*) FROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "SELECT count(*) FROM quad_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p << '(5000, 4000)';\n",
+   "SELECT count(*) FROM quad_point_tbl WHERE p << '(5000, 4000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "SELECT count(*) FROM quad_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "SELECT count(*) FROM quad_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "SELECT count(*) FROM quad_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "SELECT count(*) FROM quad_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl;\n",
+   "CREATE TEMP TABLE quad_point_tbl_ord_idx1 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl;\n",
+   "SELECT * FROM quad_point_tbl_ord_seq1 seq FULL JOIN quad_point_tbl_ord_idx1 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "CREATE TEMP TABLE quad_point_tbl_ord_idx2 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "SELECT * FROM quad_point_tbl_ord_seq2 seq FULL JOIN quad_point_tbl_ord_idx2 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "CREATE TEMP TABLE quad_point_tbl_ord_idx3 AS\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "SELECT * FROM quad_point_tbl_ord_seq3 seq FULL JOIN quad_point_tbl_ord_idx3 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "SELECT count(*) FROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "SELECT count(*) FROM kd_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p << '(5000, 4000)';\n",
+   "SELECT count(*) FROM kd_point_tbl WHERE p << '(5000, 4000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "SELECT count(*) FROM kd_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "SELECT count(*) FROM kd_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "SELECT count(*) FROM kd_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "SELECT count(*) FROM kd_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl;\n",
+   "CREATE TEMP TABLE kd_point_tbl_ord_idx1 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl;\n",
+   "SELECT * FROM quad_point_tbl_ord_seq1 seq FULL JOIN kd_point_tbl_ord_idx1 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "CREATE TEMP TABLE kd_point_tbl_ord_idx2 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "SELECT * FROM quad_point_tbl_ord_seq2 seq FULL JOIN kd_point_tbl_ord_idx2 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM kd_point_tbl WHERE p IS NOT NULL;\n",
+   "CREATE TEMP TABLE kd_point_tbl_ord_idx3 AS\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM kd_point_tbl WHERE p IS NOT NULL;\n",
+   "SELECT * FROM quad_point_tbl_ord_seq3 seq FULL JOIN kd_point_tbl_ord_idx3 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "\n-- test KNN scan with included columns\n-- the distance numbers are not exactly the same across platforms\nSET extra_float_digits = 0;\n",
+   "CREATE INDEX ON quad_point_tbl_ord_seq1 USING spgist(p) INCLUDE(dist);\n",
+   "EXPLAIN (COSTS OFF)\nSELECT p, dist FROM quad_point_tbl_ord_seq1 ORDER BY p <-> '0,0' LIMIT 10;\n",
+   "SELECT p, dist FROM quad_point_tbl_ord_seq1 ORDER BY p <-> '0,0' LIMIT 10;\n",
+   "RESET extra_float_digits;\n",
+   "\n-- test index-only scan of an included column when the opclass (poly_ops)\n-- cannot return the key column\nCREATE TEMP TABLE spgist_poly_include (id int, p polygon);\n",
+   "INSERT INTO spgist_poly_include\n  VALUES (7, polygon(box(point(1,1), point(2,2))));\n",
+   "CREATE INDEX spgist_poly_include_idx ON spgist_poly_include\n  USING spgist (p) INCLUDE (id);\n",
+   "EXPLAIN (COSTS OFF)\nSELECT id FROM spgist_poly_include;\n",
+   "SELECT id FROM spgist_poly_include;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "create_index_spgist"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- SP-GiST index tests\n--\nCREATE TABLE quad_point_tbl AS\n    SELECT point(unique1,unique2) AS p FROM tenk1;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "INSERT INTO quad_point_tbl\n    SELECT '(333.0,400.0)'::point FROM generate_series(1,1000);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "INSERT INTO quad_point_tbl VALUES (NULL), (NULL), (NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE INDEX sp_quad_ind ON quad_point_tbl USING spgist (p);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE kd_point_tbl AS SELECT * FROM quad_point_tbl;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE INDEX sp_kd_ind ON kd_point_tbl USING spgist (p kd_point_ops);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE TABLE radix_text_tbl AS\n    SELECT name AS t FROM road WHERE name !~ '^[0-9]';\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "INSERT INTO radix_text_tbl\n    SELECT 'P0123456789abcdef' FROM generate_series(1,1000);\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "INSERT INTO radix_text_tbl VALUES ('P0123456789abcde');\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "INSERT INTO radix_text_tbl VALUES ('P0123456789abcdefF');\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE INDEX sp_radix_ind ON radix_text_tbl USING spgist (t);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- get non-indexed results for comparison purposes\nSET enable_seqscan = ON;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SET enable_indexscan = OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SET enable_bitmapscan = OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p IS NULL;\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p IS NOT NULL;\n count \n-------\n 11000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT count(*) FROM quad_point_tbl;\n count \n-------\n 11003\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n count \n-------\n  1057\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n count \n-------\n  1057\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p << '(5000, 4000)';\n count \n-------\n  6000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p >> '(5000, 4000)';\n count \n-------\n  4999\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p <<| '(5000, 4000)';\n count \n-------\n  5000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p |>> '(5000, 4000)';\n count \n-------\n  5999\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p ~= '(4585, 365)';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "CREATE TEMP TABLE quad_point_tbl_ord_seq1 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl;\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "CREATE TEMP TABLE quad_point_tbl_ord_seq2 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "CREATE TEMP TABLE quad_point_tbl_ord_seq3 AS\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM quad_point_tbl WHERE p IS NOT NULL;\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t = 'P0123456789abcdef';\n count \n-------\n  1000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t = 'P0123456789abcde';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t = 'P0123456789abcdefF';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t <    'Aztec                         Ct  ';\n count \n-------\n   272\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t ~<~  'Aztec                         Ct  ';\n count \n-------\n   272\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t <=   'Aztec                         Ct  ';\n count \n-------\n   273\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t ~<=~ 'Aztec                         Ct  ';\n count \n-------\n   273\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t =    'Aztec                         Ct  ';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t =    'Worth                         St  ';\n count \n-------\n     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t >=   'Worth                         St  ';\n count \n-------\n    50\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t ~>=~ 'Worth                         St  ';\n count \n-------\n    50\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t >    'Worth                         St  ';\n count \n-------\n    48\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t ~>~  'Worth                         St  ';\n count \n-------\n    48\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT count(*) FROM radix_text_tbl WHERE t ^@  'Worth';\n count \n-------\n     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- Now check the results from plain indexscan\nSET enable_seqscan = OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SET enable_indexscan = ON;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "SET enable_bitmapscan = OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p IS NULL;\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p IS NULL)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p IS NULL;\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p IS NOT NULL;\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p IS NOT NULL)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p IS NOT NULL;\n count \n-------\n 11000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl;\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "SELECT count(*) FROM quad_point_tbl;\n count \n-------\n 11003\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p <@ '(1000,1000),(200,200)'::box)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n count \n-------\n  1057\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p <@ '(1000,1000),(200,200)'::box)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n count \n-------\n  1057\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p << '(5000, 4000)';\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p << '(5000,4000)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p << '(5000, 4000)';\n count \n-------\n  6000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p >> '(5000, 4000)';\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p >> '(5000,4000)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p >> '(5000, 4000)';\n count \n-------\n  4999\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p <<| '(5000, 4000)';\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p <<| '(5000,4000)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p <<| '(5000, 4000)';\n count \n-------\n  5000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p |>> '(5000, 4000)';\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p |>> '(5000,4000)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p |>> '(5000, 4000)';\n count \n-------\n  5999\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p ~= '(4585, 365)';\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p ~= '(4585,365)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "SELECT count(*) FROM quad_point_tbl WHERE p ~= '(4585, 365)';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl;\n                                 QUERY PLAN                                 \n----------------------------------------------------------------------------\n WindowAgg\n   Window: w1 AS (ORDER BY (p <-> '(0,0)'::point) ROWS UNBOUNDED PRECEDING)\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Order By: (p <-> '(0,0)'::point)\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "CREATE TEMP TABLE quad_point_tbl_ord_idx1 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl;\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "SELECT * FROM quad_point_tbl_ord_seq1 seq FULL JOIN quad_point_tbl_ord_idx1 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n n | dist | p | n | dist | p \n---+------+---+---+------+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n                                 QUERY PLAN                                 \n----------------------------------------------------------------------------\n WindowAgg\n   Window: w1 AS (ORDER BY (p <-> '(0,0)'::point) ROWS UNBOUNDED PRECEDING)\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p <@ '(1000,1000),(200,200)'::box)\n         Order By: (p <-> '(0,0)'::point)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "CREATE TEMP TABLE quad_point_tbl_ord_idx2 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "SELECT * FROM quad_point_tbl_ord_seq2 seq FULL JOIN quad_point_tbl_ord_idx2 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n n | dist | p | n | dist | p \n---+------+---+---+------+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM quad_point_tbl WHERE p IS NOT NULL;\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n WindowAgg\n   Window: w1 AS (ORDER BY (p <-> '(333,400)'::point) ROWS UNBOUNDED PRECEDING)\n   ->  Index Only Scan using sp_quad_ind on quad_point_tbl\n         Index Cond: (p IS NOT NULL)\n         Order By: (p <-> '(333,400)'::point)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "CREATE TEMP TABLE quad_point_tbl_ord_idx3 AS\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM quad_point_tbl WHERE p IS NOT NULL;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "SELECT * FROM quad_point_tbl_ord_seq3 seq FULL JOIN quad_point_tbl_ord_idx3 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n n | dist | p | n | dist | p \n---+------+---+---+------+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n                       QUERY PLAN                        \n---------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Index Cond: (p <@ '(1000,1000),(200,200)'::box)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "SELECT count(*) FROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n count \n-------\n  1057\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n                       QUERY PLAN                        \n---------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Index Cond: (p <@ '(1000,1000),(200,200)'::box)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "SELECT count(*) FROM kd_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n count \n-------\n  1057\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p << '(5000, 4000)';\n                      QUERY PLAN                       \n-------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Index Cond: (p << '(5000,4000)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "SELECT count(*) FROM kd_point_tbl WHERE p << '(5000, 4000)';\n count \n-------\n  6000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p >> '(5000, 4000)';\n                      QUERY PLAN                       \n-------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Index Cond: (p >> '(5000,4000)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "SELECT count(*) FROM kd_point_tbl WHERE p >> '(5000, 4000)';\n count \n-------\n  4999\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p <<| '(5000, 4000)';\n                      QUERY PLAN                       \n-------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Index Cond: (p <<| '(5000,4000)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "SELECT count(*) FROM kd_point_tbl WHERE p <<| '(5000, 4000)';\n count \n-------\n  5000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p |>> '(5000, 4000)';\n                      QUERY PLAN                       \n-------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Index Cond: (p |>> '(5000,4000)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "SELECT count(*) FROM kd_point_tbl WHERE p |>> '(5000, 4000)';\n count \n-------\n  5999\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p ~= '(4585, 365)';\n                      QUERY PLAN                       \n-------------------------------------------------------\n Aggregate\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Index Cond: (p ~= '(4585,365)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "SELECT count(*) FROM kd_point_tbl WHERE p ~= '(4585, 365)';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl;\n                                 QUERY PLAN                                 \n----------------------------------------------------------------------------\n WindowAgg\n   Window: w1 AS (ORDER BY (p <-> '(0,0)'::point) ROWS UNBOUNDED PRECEDING)\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Order By: (p <-> '(0,0)'::point)\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "CREATE TEMP TABLE kd_point_tbl_ord_idx1 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl;\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "SELECT * FROM quad_point_tbl_ord_seq1 seq FULL JOIN kd_point_tbl_ord_idx1 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n n | dist | p | n | dist | p \n---+------+---+---+------+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n                                 QUERY PLAN                                 \n----------------------------------------------------------------------------\n WindowAgg\n   Window: w1 AS (ORDER BY (p <-> '(0,0)'::point) ROWS UNBOUNDED PRECEDING)\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Index Cond: (p <@ '(1000,1000),(200,200)'::box)\n         Order By: (p <-> '(0,0)'::point)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "CREATE TEMP TABLE kd_point_tbl_ord_idx2 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "SELECT * FROM quad_point_tbl_ord_seq2 seq FULL JOIN kd_point_tbl_ord_idx2 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n n | dist | p | n | dist | p \n---+------+---+---+------+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM kd_point_tbl WHERE p IS NOT NULL;\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n WindowAgg\n   Window: w1 AS (ORDER BY (p <-> '(333,400)'::point) ROWS UNBOUNDED PRECEDING)\n   ->  Index Only Scan using sp_kd_ind on kd_point_tbl\n         Index Cond: (p IS NOT NULL)\n         Order By: (p <-> '(333,400)'::point)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "CREATE TEMP TABLE kd_point_tbl_ord_idx3 AS\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM kd_point_tbl WHERE p IS NOT NULL;\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "SELECT * FROM quad_point_tbl_ord_seq3 seq FULL JOIN kd_point_tbl_ord_idx3 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n n | dist | p | n | dist | p \n---+------+---+---+------+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "-- test KNN scan with included columns\n-- the distance numbers are not exactly the same across platforms\nSET extra_float_digits = 0;\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "CREATE INDEX ON quad_point_tbl_ord_seq1 USING spgist(p) INCLUDE(dist);\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT p, dist FROM quad_point_tbl_ord_seq1 ORDER BY p <-> '0,0' LIMIT 10;\n                                        QUERY PLAN                                         \n-------------------------------------------------------------------------------------------\n Limit\n   ->  Index Only Scan using quad_point_tbl_ord_seq1_p_dist_idx on quad_point_tbl_ord_seq1\n         Order By: (p <-> '(0,0)'::point)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "SELECT p, dist FROM quad_point_tbl_ord_seq1 ORDER BY p <-> '0,0' LIMIT 10;\n     p     |       dist       \n-----------+------------------\n (59,21)   | 62.6258732474047\n (88,104)  | 136.235090927411\n (39,143)  | 148.222805262888\n (139,160) | 211.945747775227\n (209,38)  |  212.42645786248\n (157,156) | 221.325552072055\n (175,150) | 230.488611432322\n (236,34)  | 238.436574375661\n (263,28)  | 264.486294540946\n (322,53)  |  326.33265236565\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "RESET extra_float_digits;\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "-- test index-only scan of an included column when the opclass (poly_ops)\n-- cannot return the key column\nCREATE TEMP TABLE spgist_poly_include (id int, p polygon);\n",
+    "judged": true
+   },
+   {
+    "step": 102,
+    "expected": "INSERT INTO spgist_poly_include\n  VALUES (7, polygon(box(point(1,1), point(2,2))));\n",
+    "judged": true
+   },
+   {
+    "step": 103,
+    "expected": "CREATE INDEX spgist_poly_include_idx ON spgist_poly_include\n  USING spgist (p) INCLUDE (id);\n",
+    "judged": true
+   },
+   {
+    "step": 104,
+    "expected": "EXPLAIN (COSTS OFF)\nSELECT id FROM spgist_poly_include;\n                              QUERY PLAN                              \n----------------------------------------------------------------------\n Index Only Scan using spgist_poly_include_idx on spgist_poly_include\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 105,
+    "expected": "SELECT id FROM spgist_poly_include;\n id \n----\n  7\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "0c9fc1a96be7054cae5d79a724407426da3cdd8e",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- SP-GiST index tests\n--\n\nCREATE TABLE quad_point_tbl AS\n    SELECT point(unique1,unique2) AS p FROM tenk1;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nINSERT INTO quad_point_tbl\n    SELECT '(333.0,400.0)'::point FROM generate_series(1,1000);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nINSERT INTO quad_point_tbl VALUES (NULL), (NULL), (NULL);\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE INDEX sp_quad_ind ON quad_point_tbl USING spgist (p);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nCREATE TABLE kd_point_tbl AS SELECT * FROM quad_point_tbl;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nCREATE INDEX sp_kd_ind ON kd_point_tbl USING spgist (p kd_point_ops);\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nCREATE TABLE radix_text_tbl AS\n    SELECT name AS t FROM road WHERE name !~ '^[0-9]';\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nINSERT INTO radix_text_tbl\n    SELECT 'P0123456789abcdef' FROM generate_series(1,1000);\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "INSERT INTO radix_text_tbl VALUES ('P0123456789abcde');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "INSERT INTO radix_text_tbl VALUES ('P0123456789abcdefF');\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nCREATE INDEX sp_radix_ind ON radix_text_tbl USING spgist (t);\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- get non-indexed results for comparison purposes\n\nSET enable_seqscan = ON;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SET enable_indexscan = OFF;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SET enable_bitmapscan = OFF;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nSELECT count(*) FROM quad_point_tbl WHERE p IS NULL;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nSELECT count(*) FROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nSELECT count(*) FROM quad_point_tbl;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\nSELECT count(*) FROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nSELECT count(*) FROM quad_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\nSELECT count(*) FROM quad_point_tbl WHERE p << '(5000, 4000)';\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nSELECT count(*) FROM quad_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\nSELECT count(*) FROM quad_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nSELECT count(*) FROM quad_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nSELECT count(*) FROM quad_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nCREATE TEMP TABLE quad_point_tbl_ord_seq1 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nCREATE TEMP TABLE quad_point_tbl_ord_seq2 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nCREATE TEMP TABLE quad_point_tbl_ord_seq3 AS\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t = 'P0123456789abcdef';\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t = 'P0123456789abcde';\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t = 'P0123456789abcdefF';\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t <    'Aztec                         Ct  ';\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t ~<~  'Aztec                         Ct  ';\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t <=   'Aztec                         Ct  ';\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t ~<=~ 'Aztec                         Ct  ';\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t =    'Aztec                         Ct  ';\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t =    'Worth                         St  ';\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t >=   'Worth                         St  ';\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t ~>=~ 'Worth                         St  ';\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t >    'Worth                         St  ';\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t ~>~  'Worth                         St  ';\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nSELECT count(*) FROM radix_text_tbl WHERE t ^@  'Worth';\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- Now check the results from plain indexscan\nSET enable_seqscan = OFF;\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SET enable_indexscan = ON;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SET enable_bitmapscan = OFF;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p IS NULL;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT count(*) FROM quad_point_tbl WHERE p IS NULL;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT count(*) FROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT count(*) FROM quad_point_tbl;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT count(*) FROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT count(*) FROM quad_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p << '(5000, 4000)';\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT count(*) FROM quad_point_tbl WHERE p << '(5000, 4000)';\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT count(*) FROM quad_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT count(*) FROM quad_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT count(*) FROM quad_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM quad_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "SELECT count(*) FROM quad_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "CREATE TEMP TABLE quad_point_tbl_ord_idx1 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl;\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SELECT * FROM quad_point_tbl_ord_seq1 seq FULL JOIN quad_point_tbl_ord_idx1 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "CREATE TEMP TABLE quad_point_tbl_ord_idx2 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM quad_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT * FROM quad_point_tbl_ord_seq2 seq FULL JOIN quad_point_tbl_ord_idx2 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "CREATE TEMP TABLE quad_point_tbl_ord_idx3 AS\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM quad_point_tbl WHERE p IS NOT NULL;\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT * FROM quad_point_tbl_ord_seq3 seq FULL JOIN quad_point_tbl_ord_idx3 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "SELECT count(*) FROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "SELECT count(*) FROM kd_point_tbl WHERE box '(200,200,1000,1000)' @> p;\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p << '(5000, 4000)';\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "SELECT count(*) FROM kd_point_tbl WHERE p << '(5000, 4000)';\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "SELECT count(*) FROM kd_point_tbl WHERE p >> '(5000, 4000)';\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "SELECT count(*) FROM kd_point_tbl WHERE p <<| '(5000, 4000)';\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "SELECT count(*) FROM kd_point_tbl WHERE p |>> '(5000, 4000)';\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT count(*) FROM kd_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "SELECT count(*) FROM kd_point_tbl WHERE p ~= '(4585, 365)';\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl;\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "CREATE TEMP TABLE kd_point_tbl_ord_idx1 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SELECT * FROM quad_point_tbl_ord_seq1 seq FULL JOIN kd_point_tbl_ord_idx1 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "CREATE TEMP TABLE kd_point_tbl_ord_idx2 AS\nSELECT row_number() OVER (ORDER BY p <-> '0,0') n, p <-> '0,0' dist, p\nFROM kd_point_tbl WHERE p <@ box '(200,200,1000,1000)';\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "SELECT * FROM quad_point_tbl_ord_seq2 seq FULL JOIN kd_point_tbl_ord_idx2 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "\nEXPLAIN (COSTS OFF)\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM kd_point_tbl WHERE p IS NOT NULL;\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "CREATE TEMP TABLE kd_point_tbl_ord_idx3 AS\nSELECT row_number() OVER (ORDER BY p <-> '333,400') n, p <-> '333,400' dist, p\nFROM kd_point_tbl WHERE p IS NOT NULL;\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "SELECT * FROM quad_point_tbl_ord_seq3 seq FULL JOIN kd_point_tbl_ord_idx3 idx\nON seq.n = idx.n\nWHERE seq.dist IS DISTINCT FROM idx.dist;\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\n-- test KNN scan with included columns\n-- the distance numbers are not exactly the same across platforms\nSET extra_float_digits = 0;\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "CREATE INDEX ON quad_point_tbl_ord_seq1 USING spgist(p) INCLUDE(dist);\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT p, dist FROM quad_point_tbl_ord_seq1 ORDER BY p <-> '0,0' LIMIT 10;\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "SELECT p, dist FROM quad_point_tbl_ord_seq1 ORDER BY p <-> '0,0' LIMIT 10;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "RESET extra_float_digits;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\n-- test index-only scan of an included column when the opclass (poly_ops)\n-- cannot return the key column\nCREATE TEMP TABLE spgist_poly_include (id int, p polygon);\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "INSERT INTO spgist_poly_include\n  VALUES (7, polygon(box(point(1,1), point(2,2))));\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "CREATE INDEX spgist_poly_include_idx ON spgist_poly_include\n  USING spgist (p) INCLUDE (id);\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "EXPLAIN (COSTS OFF)\nSELECT id FROM spgist_poly_include;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "SELECT id FROM spgist_poly_include;\n",
+   "offset": 246
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/create_index_spgist.out\", \"first_judged_line\": 236, \"judged_steps\": [101, 102, 103, 104, 105], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 246], \"test_file\": \"src/test/regress/sql/create_index_spgist.sql\", \"unechoed_steps\": []}"
+}

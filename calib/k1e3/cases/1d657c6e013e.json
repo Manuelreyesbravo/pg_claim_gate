@@ -1,0 +1,2017 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-1d657c6e013e",
+ "source": {
+  "kind": "git",
+  "commit": "1d657c6e013e152ed37b42a22ee9f291179ee50f",
+  "date": "2026-11-11T09:29:16+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix uninitialized cache use in gtsvector_picksplit()",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "\n--\n-- Sanity checks for text search catalogs\n--\n-- NB: we assume the oidjoins test will have caught any dangling links,\n-- that is OID or REGPROC fields that are not zero and do not match some\n-- row in the linked-to table.  However, if we want to enforce that a link\n-- field can't be 0, we have to check it here.\n\n-- Find unexpected zero link entries\n\nSELECT oid, prsname\nFROM pg_ts_parser\nWHERE prsnamespace = 0 OR prsstart = 0 OR prstoken = 0 OR prsend = 0 OR\n      -- prsheadline is optional\n      prslextype = 0;\n",
+   "\nSELECT oid, dictname\nFROM pg_ts_dict\nWHERE dictnamespace = 0 OR dictowner = 0 OR dicttemplate = 0;\n",
+   "\nSELECT oid, tmplname\nFROM pg_ts_template\nWHERE tmplnamespace = 0 OR tmpllexize = 0;  -- tmplinit is optional\n",
+   "\nSELECT oid, cfgname\nFROM pg_ts_config\nWHERE cfgnamespace = 0 OR cfgowner = 0 OR cfgparser = 0;\n",
+   "\nSELECT mapcfg, maptokentype, mapseqno\nFROM pg_ts_config_map\nWHERE mapcfg = 0 OR mapdict = 0;\n",
+   "\n-- Look for pg_ts_config_map entries that aren't one of parser's token types\nSELECT * FROM\n  ( SELECT oid AS cfgid, (ts_token_type(cfgparser)).tokid AS tokid\n    FROM pg_ts_config ) AS tt\nRIGHT JOIN pg_ts_config_map AS m\n    ON (tt.cfgid=m.mapcfg AND tt.tokid=m.maptokentype)\nWHERE\n    tt.cfgid IS NULL OR tt.tokid IS NULL;\n",
+   "\n-- Load some test data\nCREATE TABLE test_tsvector(\n\tt text,\n\ta tsvector\n);\n",
+   "\n\\set filename :abs_srcdir '/data/tsearch.data'\n",
+   "COPY test_tsvector FROM :'filename';\n",
+   "\nANALYZE test_tsvector;\n",
+   "\n-- test basic text search behavior without indexes, then with\n\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\ncreate index wowidx on test_tsvector using gist (a);\n",
+   "\nSET enable_seqscan=OFF;\n",
+   "SET enable_indexscan=ON;\n",
+   "SET enable_bitmapscan=OFF;\n",
+   "\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\nSET enable_indexscan=OFF;\n",
+   "SET enable_bitmapscan=ON;\n",
+   "\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\n-- Test siglen parameter of GiST tsvector_ops\nCREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(foo=1));\n",
+   "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=0));\n",
+   "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=2048));\n",
+   "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100,foo='bar'));\n",
+   "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100, siglen = 200));\n",
+   "\nCREATE INDEX wowidx2 ON test_tsvector USING gist (a tsvector_ops(siglen=1));\n",
+   "\n\\d test_tsvector\n",
+   "\nDROP INDEX wowidx;\n",
+   "\nEXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\nDROP INDEX wowidx2;\n",
+   "\nCREATE INDEX wowidx ON test_tsvector USING gist (a tsvector_ops(siglen=484));\n",
+   "\n\\d test_tsvector\n",
+   "\nEXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "\nRESET enable_seqscan;\n",
+   "RESET enable_indexscan;\n",
+   "RESET enable_bitmapscan;\n",
+   "\nDROP INDEX wowidx;\n",
+   "\n-- Check picksplit with only two entries.\nCREATE TABLE test_tsvector_wide (a tsvector, b text);\n",
+   "-- The EXTERNAL INCLUDE column means that two index tuples do not fit on\n-- one leaf page.  The second INSERT splits that page.\nALTER TABLE test_tsvector_wide ALTER COLUMN b SET STORAGE EXTERNAL;\n",
+   "CREATE INDEX ON test_tsvector_wide USING gist (a) INCLUDE (b);\n",
+   "INSERT INTO test_tsvector_wide VALUES ('foo', repeat('x', 5000));\n",
+   "INSERT INTO test_tsvector_wide SELECT 'bar', b FROM test_tsvector_wide;\n",
+   "SET enable_seqscan = off;\n",
+   "SELECT count(*) FROM test_tsvector_wide WHERE a @@ 'bar';\n",
+   "RESET enable_seqscan;\n",
+   "DROP TABLE test_tsvector_wide;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "tsearch"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "--\n-- Sanity checks for text search catalogs\n--\n-- NB: we assume the oidjoins test will have caught any dangling links,\n-- that is OID or REGPROC fields that are not zero and do not match some\n-- row in the linked-to table.  However, if we want to enforce that a link\n-- field can't be 0, we have to check it here.\n-- Find unexpected zero link entries\nSELECT oid, prsname\nFROM pg_ts_parser\nWHERE prsnamespace = 0 OR prsstart = 0 OR prstoken = 0 OR prsend = 0 OR\n      -- prsheadline is optional\n      prslextype = 0;\n oid | prsname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SELECT oid, dictname\nFROM pg_ts_dict\nWHERE dictnamespace = 0 OR dictowner = 0 OR dicttemplate = 0;\n oid | dictname \n-----+----------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT oid, tmplname\nFROM pg_ts_template\nWHERE tmplnamespace = 0 OR tmpllexize = 0;  -- tmplinit is optional\n oid | tmplname \n-----+----------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SELECT oid, cfgname\nFROM pg_ts_config\nWHERE cfgnamespace = 0 OR cfgowner = 0 OR cfgparser = 0;\n oid | cfgname \n-----+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT mapcfg, maptokentype, mapseqno\nFROM pg_ts_config_map\nWHERE mapcfg = 0 OR mapdict = 0;\n mapcfg | maptokentype | mapseqno \n--------+--------------+----------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- Look for pg_ts_config_map entries that aren't one of parser's token types\nSELECT * FROM\n  ( SELECT oid AS cfgid, (ts_token_type(cfgparser)).tokid AS tokid\n    FROM pg_ts_config ) AS tt\nRIGHT JOIN pg_ts_config_map AS m\n    ON (tt.cfgid=m.mapcfg AND tt.tokid=m.maptokentype)\nWHERE\n    tt.cfgid IS NULL OR tt.tokid IS NULL;\n cfgid | tokid | mapcfg | maptokentype | mapseqno | mapdict \n-------+-------+--------+--------------+----------+---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- Load some test data\nCREATE TABLE test_tsvector(\n\tt text,\n\ta tsvector\n);\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "\\set filename :abs_srcdir '/data/tsearch.data'\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "COPY test_tsvector FROM :'filename';\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "ANALYZE test_tsvector;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- test basic text search behavior without indexes, then with\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n count \n-------\n    17\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n count \n-------\n    98\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n count \n-------\n    23\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n count \n-------\n    39\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n count \n-------\n   494\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n count \n-------\n   432\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n count \n-------\n    56\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n count \n-------\n    58\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n count \n-------\n   452\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n count \n-------\n   450\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "create index wowidx on test_tsvector using gist (a);\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SET enable_seqscan=OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SET enable_indexscan=ON;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "SET enable_bitmapscan=OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "explain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n                      QUERY PLAN                       \n-------------------------------------------------------\n Aggregate\n   ->  Index Scan using wowidx on test_tsvector\n         Index Cond: (a @@ '''wr'' | ''qh'''::tsquery)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n count \n-------\n    17\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n count \n-------\n    98\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n count \n-------\n    23\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n count \n-------\n    39\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n count \n-------\n   494\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n count \n-------\n   432\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n count \n-------\n    56\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n count \n-------\n    58\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n count \n-------\n   452\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n count \n-------\n   450\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "SET enable_indexscan=OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "SET enable_bitmapscan=ON;\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "explain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Aggregate\n   ->  Bitmap Heap Scan on test_tsvector\n         Recheck Cond: (a @@ '''wr'' | ''qh'''::tsquery)\n         ->  Bitmap Index Scan on wowidx\n               Index Cond: (a @@ '''wr'' | ''qh'''::tsquery)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n count \n-------\n    17\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n count \n-------\n    98\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n count \n-------\n    23\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n count \n-------\n    39\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n count \n-------\n   494\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n count \n-------\n   432\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n count \n-------\n    56\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n count \n-------\n    58\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n count \n-------\n   452\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n count \n-------\n   450\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "-- Test siglen parameter of GiST tsvector_ops\nCREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(foo=1));\nERROR:  unrecognized parameter \"foo\"\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=0));\nERROR:  value 0 out of bounds for option \"siglen\"\nDETAIL:  Valid values are between \"1\" and \"2024\".\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=2048));\nERROR:  value 2048 out of bounds for option \"siglen\"\nDETAIL:  Valid values are between \"1\" and \"2024\".\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100,foo='bar'));\nERROR:  unrecognized parameter \"foo\"\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100, siglen = 200));\nERROR:  parameter \"siglen\" specified more than once\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "CREATE INDEX wowidx2 ON test_tsvector USING gist (a tsvector_ops(siglen=1));\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "\\d test_tsvector\n            Table \"public.test_tsvector\"\n Column |   Type   | Collation | Nullable | Default \n--------+----------+-----------+----------+---------\n t      | text     |           |          | \n a      | tsvector |           |          | \nIndexes:\n    \"wowidx\" gist (a)\n    \"wowidx2\" gist (a tsvector_ops (siglen='1'))\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "DROP INDEX wowidx;\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "EXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Aggregate\n   ->  Bitmap Heap Scan on test_tsvector\n         Recheck Cond: (a @@ '''wr'' | ''qh'''::tsquery)\n         ->  Bitmap Index Scan on wowidx2\n               Index Cond: (a @@ '''wr'' | ''qh'''::tsquery)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n count \n-------\n    17\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n count \n-------\n    98\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n count \n-------\n    23\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n count \n-------\n    39\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n count \n-------\n   494\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n count \n-------\n   432\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n count \n-------\n    56\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n count \n-------\n    58\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n count \n-------\n   452\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n count \n-------\n   450\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "DROP INDEX wowidx2;\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "CREATE INDEX wowidx ON test_tsvector USING gist (a tsvector_ops(siglen=484));\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "\\d test_tsvector\n            Table \"public.test_tsvector\"\n Column |   Type   | Collation | Nullable | Default \n--------+----------+-----------+----------+---------\n t      | text     |           |          | \n a      | tsvector |           |          | \nIndexes:\n    \"wowidx\" gist (a tsvector_ops (siglen='484'))\n\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "EXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Aggregate\n   ->  Bitmap Heap Scan on test_tsvector\n         Recheck Cond: (a @@ '''wr'' | ''qh'''::tsquery)\n         ->  Bitmap Index Scan on wowidx\n               Index Cond: (a @@ '''wr'' | ''qh'''::tsquery)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n count \n-------\n    17\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n count \n-------\n    98\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n count \n-------\n    23\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n count \n-------\n    39\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n count \n-------\n   494\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n count \n-------\n   158\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n count \n-------\n     3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n count \n-------\n   432\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n count \n-------\n     6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n count \n-------\n   508\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n count \n-------\n   507\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n count \n-------\n    56\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n count \n-------\n    58\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n count \n-------\n   452\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n count \n-------\n   450\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 152,
+    "expected": "RESET enable_seqscan;\n",
+    "judged": false
+   },
+   {
+    "step": 153,
+    "expected": "RESET enable_indexscan;\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "RESET enable_bitmapscan;\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "DROP INDEX wowidx;\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "-- Check picksplit with only two entries.\nCREATE TABLE test_tsvector_wide (a tsvector, b text);\n",
+    "judged": true
+   },
+   {
+    "step": 157,
+    "expected": "-- The EXTERNAL INCLUDE column means that two index tuples do not fit on\n-- one leaf page.  The second INSERT splits that page.\nALTER TABLE test_tsvector_wide ALTER COLUMN b SET STORAGE EXTERNAL;\n",
+    "judged": true
+   },
+   {
+    "step": 158,
+    "expected": "CREATE INDEX ON test_tsvector_wide USING gist (a) INCLUDE (b);\n",
+    "judged": true
+   },
+   {
+    "step": 159,
+    "expected": "INSERT INTO test_tsvector_wide VALUES ('foo', repeat('x', 5000));\n",
+    "judged": true
+   },
+   {
+    "step": 160,
+    "expected": "INSERT INTO test_tsvector_wide SELECT 'bar', b FROM test_tsvector_wide;\n",
+    "judged": true
+   },
+   {
+    "step": 161,
+    "expected": "SET enable_seqscan = off;\n",
+    "judged": true
+   },
+   {
+    "step": 162,
+    "expected": "SELECT count(*) FROM test_tsvector_wide WHERE a @@ 'bar';\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 163,
+    "expected": "RESET enable_seqscan;\n",
+    "judged": true
+   },
+   {
+    "step": 164,
+    "expected": "DROP TABLE test_tsvector_wide;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "1d657c6e013e152ed37b42a22ee9f291179ee50f",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n--\n-- Sanity checks for text search catalogs\n--\n-- NB: we assume the oidjoins test will have caught any dangling links,\n-- that is OID or REGPROC fields that are not zero and do not match some\n-- row in the linked-to table.  However, if we want to enforce that a link\n-- field can't be 0, we have to check it here.\n\n-- Find unexpected zero link entries\n\nSELECT oid, prsname\nFROM pg_ts_parser\nWHERE prsnamespace = 0 OR prsstart = 0 OR prstoken = 0 OR prsend = 0 OR\n      -- prsheadline is optional\n      prslextype = 0;\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nSELECT oid, dictname\nFROM pg_ts_dict\nWHERE dictnamespace = 0 OR dictowner = 0 OR dicttemplate = 0;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSELECT oid, tmplname\nFROM pg_ts_template\nWHERE tmplnamespace = 0 OR tmpllexize = 0;  -- tmplinit is optional\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nSELECT oid, cfgname\nFROM pg_ts_config\nWHERE cfgnamespace = 0 OR cfgowner = 0 OR cfgparser = 0;\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nSELECT mapcfg, maptokentype, mapseqno\nFROM pg_ts_config_map\nWHERE mapcfg = 0 OR mapdict = 0;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- Look for pg_ts_config_map entries that aren't one of parser's token types\nSELECT * FROM\n  ( SELECT oid AS cfgid, (ts_token_type(cfgparser)).tokid AS tokid\n    FROM pg_ts_config ) AS tt\nRIGHT JOIN pg_ts_config_map AS m\n    ON (tt.cfgid=m.mapcfg AND tt.tokid=m.maptokentype)\nWHERE\n    tt.cfgid IS NULL OR tt.tokid IS NULL;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- Load some test data\nCREATE TABLE test_tsvector(\n\tt text,\n\ta tsvector\n);\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n\\set filename :abs_srcdir '/data/tsearch.data'\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "COPY test_tsvector FROM :'filename';\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nANALYZE test_tsvector;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- test basic text search behavior without indexes, then with\n\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\ncreate index wowidx on test_tsvector using gist (a);\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nSET enable_seqscan=OFF;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SET enable_indexscan=ON;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "SET enable_bitmapscan=OFF;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nSET enable_indexscan=OFF;\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "SET enable_bitmapscan=ON;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nexplain (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\n-- Test siglen parameter of GiST tsvector_ops\nCREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(foo=1));\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=0));\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=2048));\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100,foo='bar'));\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "CREATE INDEX wowidx1 ON test_tsvector USING gist (a tsvector_ops(siglen=100, siglen = 200));\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\nCREATE INDEX wowidx2 ON test_tsvector USING gist (a tsvector_ops(siglen=1));\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "\n\\d test_tsvector\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nDROP INDEX wowidx;\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\nEXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\nDROP INDEX wowidx2;\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "\nCREATE INDEX wowidx ON test_tsvector USING gist (a tsvector_ops(siglen=484));\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\n\\d test_tsvector\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\nEXPLAIN (costs off) SELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\nSELECT count(*) FROM test_tsvector WHERE a @@ 'wr|qh';\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wr&qh';\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq&yt';\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'eq|yt';\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq&yt)|(wr&qh)';\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '(eq|yt)&(wr|qh)';\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'w:*|q:*';\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ any ('{wr,qh}');\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'no_such_lexeme';\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!no_such_lexeme';\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'pl <-> yh';\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'yh <-> pl';\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'qe <2> qt';\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> yh';\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!pl <-> !yh';\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!yh <-> pl';\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!qe <2> qt';\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(pl <-> yh)';\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(yh <-> pl)';\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!(qe <2> qt)';\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:A';\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ 'wd:D';\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:A';\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "SELECT count(*) FROM test_tsvector WHERE a @@ '!wd:D';\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "\nRESET enable_seqscan;\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "RESET enable_indexscan;\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "RESET enable_bitmapscan;\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "\nDROP INDEX wowidx;\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "\n-- Check picksplit with only two entries.\nCREATE TABLE test_tsvector_wide (a tsvector, b text);\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "-- The EXTERNAL INCLUDE column means that two index tuples do not fit on\n-- one leaf page.  The second INSERT splits that page.\nALTER TABLE test_tsvector_wide ALTER COLUMN b SET STORAGE EXTERNAL;\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "CREATE INDEX ON test_tsvector_wide USING gist (a) INCLUDE (b);\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "INSERT INTO test_tsvector_wide VALUES ('foo', repeat('x', 5000));\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "INSERT INTO test_tsvector_wide SELECT 'bar', b FROM test_tsvector_wide;\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "SET enable_seqscan = off;\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "SELECT count(*) FROM test_tsvector_wide WHERE a @@ 'bar';\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "RESET enable_seqscan;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "DROP TABLE test_tsvector_wide;\n",
+   "offset": 236
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/tsearch.out\", \"first_judged_line\": 224, \"judged_steps\": [156, 157, 158, 159, 160, 161, 162, 163, 164], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"psql_variable\", \"set\"], \"setup_files\": [], \"steps_lines\": [1, 236], \"test_file\": \"src/test/regress/sql/tsearch.sql\", \"unechoed_steps\": []}"
+}

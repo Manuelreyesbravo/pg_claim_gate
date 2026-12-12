@@ -1,0 +1,1285 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-eae7be600be7",
+ "source": {
+  "kind": "git",
+  "commit": "eae7be600be715b2f393b018fc4b98c5b89296da",
+  "date": "2024-03-06T17:23:56+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix parallel-safety check of expressions and predicate for index builds",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- BTREE_INDEX\n--\n\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "\nCREATE TABLE bt_i4_heap (\n\tseqno \t\tint4,\n\trandom \t\tint4\n);\n",
+   "\nCREATE TABLE bt_name_heap (\n\tseqno \t\tname,\n\trandom \t\tint4\n);\n",
+   "\nCREATE TABLE bt_txt_heap (\n\tseqno \t\ttext,\n\trandom \t\tint4\n);\n",
+   "\nCREATE TABLE bt_f8_heap (\n\tseqno \t\tfloat8,\n\trandom \t\tint4\n);\n",
+   "\n\\set filename :abs_srcdir '/data/desc.data'\n",
+   "COPY bt_i4_heap FROM :'filename';\n",
+   "\n\\set filename :abs_srcdir '/data/hash.data'\n",
+   "COPY bt_name_heap FROM :'filename';\n",
+   "\n\\set filename :abs_srcdir '/data/desc.data'\n",
+   "COPY bt_txt_heap FROM :'filename';\n",
+   "\n\\set filename :abs_srcdir '/data/hash.data'\n",
+   "COPY bt_f8_heap FROM :'filename';\n",
+   "\nANALYZE bt_i4_heap;\n",
+   "ANALYZE bt_name_heap;\n",
+   "ANALYZE bt_txt_heap;\n",
+   "ANALYZE bt_f8_heap;\n",
+   "\n--\n-- BTREE ascending/descending cases\n--\n-- we load int4/text from pure descending data (each key is a new\n-- low key) and name/f8 from pure ascending data (each key is a new\n-- high key).  we had a bug where new low keys would sometimes be\n-- \"lost\".\n--\nCREATE INDEX bt_i4_index ON bt_i4_heap USING btree (seqno int4_ops);\n",
+   "\nCREATE INDEX bt_name_index ON bt_name_heap USING btree (seqno name_ops);\n",
+   "\nCREATE INDEX bt_txt_index ON bt_txt_heap USING btree (seqno text_ops);\n",
+   "\nCREATE INDEX bt_f8_index ON bt_f8_heap USING btree (seqno float8_ops);\n",
+   "\n--\n-- test retrieval of min/max keys for each index\n--\n\nSELECT b.*\n   FROM bt_i4_heap b\n   WHERE b.seqno < 1;\n",
+   "\nSELECT b.*\n   FROM bt_i4_heap b\n   WHERE b.seqno >= 9999;\n",
+   "\nSELECT b.*\n   FROM bt_i4_heap b\n   WHERE b.seqno = 4500;\n",
+   "\nSELECT b.*\n   FROM bt_name_heap b\n   WHERE b.seqno < '1'::name;\n",
+   "\nSELECT b.*\n   FROM bt_name_heap b\n   WHERE b.seqno >= '9999'::name;\n",
+   "\nSELECT b.*\n   FROM bt_name_heap b\n   WHERE b.seqno = '4500'::name;\n",
+   "\nSELECT b.*\n   FROM bt_txt_heap b\n   WHERE b.seqno < '1'::text;\n",
+   "\nSELECT b.*\n   FROM bt_txt_heap b\n   WHERE b.seqno >= '9999'::text;\n",
+   "\nSELECT b.*\n   FROM bt_txt_heap b\n   WHERE b.seqno = '4500'::text;\n",
+   "\nSELECT b.*\n   FROM bt_f8_heap b\n   WHERE b.seqno < '1'::float8;\n",
+   "\nSELECT b.*\n   FROM bt_f8_heap b\n   WHERE b.seqno >= '9999'::float8;\n",
+   "\nSELECT b.*\n   FROM bt_f8_heap b\n   WHERE b.seqno = '4500'::float8;\n",
+   "\n--\n-- Add coverage for optimization of backwards scan index descents\n--\n-- Here we expect _bt_search to descend straight to a leaf page containing a\n-- non-pivot tuple with the value '47', which comes last (after 11 similar\n-- non-pivot tuples).  Query execution should only need to visit a single\n-- leaf page here.\n--\n-- Test case relies on tenk1_hundred index having a leaf page whose high key\n-- is '(48, -inf)'.  We use a low cardinality index to make our test case less\n-- sensitive to implementation details that may change in the future.\nset enable_seqscan to false;\n",
+   "set enable_indexscan to true;\n",
+   "set enable_bitmapscan to false;\n",
+   "explain (costs off)\nselect hundred, twenty from tenk1 where hundred < 48 order by hundred desc limit 1;\n",
+   "select hundred, twenty from tenk1 where hundred < 48 order by hundred desc limit 1;\n",
+   "\n-- This variant of the query need only return a single tuple located to the immediate\n-- right of the '(48, -inf)' high key.  It also only needs to scan one single\n-- leaf page (the right sibling of the page scanned by the last test case):\nexplain (costs off)\nselect hundred, twenty from tenk1 where hundred <= 48 order by hundred desc limit 1;\n",
+   "select hundred, twenty from tenk1 where hundred <= 48 order by hundred desc limit 1;\n",
+   "\n--\n-- Check correct optimization of LIKE (special index operator support)\n-- for both indexscan and bitmapscan cases\n--\n\nset enable_seqscan to false;\n",
+   "set enable_indexscan to true;\n",
+   "set enable_bitmapscan to false;\n",
+   "explain (costs off)\nselect proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n",
+   "select proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n",
+   "explain (costs off)\nselect proname from pg_proc where proname ilike '00%foo' order by 1;\n",
+   "select proname from pg_proc where proname ilike '00%foo' order by 1;\n",
+   "explain (costs off)\nselect proname from pg_proc where proname ilike 'ri%foo' order by 1;\n",
+   "\nset enable_indexscan to false;\n",
+   "set enable_bitmapscan to true;\n",
+   "explain (costs off)\nselect proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n",
+   "select proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n",
+   "explain (costs off)\nselect proname from pg_proc where proname ilike '00%foo' order by 1;\n",
+   "select proname from pg_proc where proname ilike '00%foo' order by 1;\n",
+   "explain (costs off)\nselect proname from pg_proc where proname ilike 'ri%foo' order by 1;\n",
+   "\nreset enable_seqscan;\n",
+   "reset enable_indexscan;\n",
+   "reset enable_bitmapscan;\n",
+   "\n-- Also check LIKE optimization with binary-compatible cases\n\ncreate temp table btree_bpchar (f1 text collate \"C\");\n",
+   "create index on btree_bpchar(f1 bpchar_ops) WITH (deduplicate_items=on);\n",
+   "insert into btree_bpchar values ('foo'), ('fool'), ('bar'), ('quux');\n",
+   "-- doesn't match index:\nexplain (costs off)\nselect * from btree_bpchar where f1 like 'foo';\n",
+   "select * from btree_bpchar where f1 like 'foo';\n",
+   "explain (costs off)\nselect * from btree_bpchar where f1 like 'foo%';\n",
+   "select * from btree_bpchar where f1 like 'foo%';\n",
+   "-- these do match the index:\nexplain (costs off)\nselect * from btree_bpchar where f1::bpchar like 'foo';\n",
+   "select * from btree_bpchar where f1::bpchar like 'foo';\n",
+   "explain (costs off)\nselect * from btree_bpchar where f1::bpchar like 'foo%';\n",
+   "select * from btree_bpchar where f1::bpchar like 'foo%';\n",
+   "\n-- get test coverage for \"single value\" deduplication strategy:\ninsert into btree_bpchar select 'foo' from generate_series(1,1500);\n",
+   "\n--\n-- Perform unique checking, with and without the use of deduplication\n--\nCREATE TABLE dedup_unique_test_table (a int) WITH (autovacuum_enabled=false);\n",
+   "CREATE UNIQUE INDEX dedup_unique ON dedup_unique_test_table (a) WITH (deduplicate_items=on);\n",
+   "CREATE UNIQUE INDEX plain_unique ON dedup_unique_test_table (a) WITH (deduplicate_items=off);\n",
+   "-- Generate enough garbage tuples in index to ensure that even the unique index\n-- with deduplication enabled has to check multiple leaf pages during unique\n-- checking (at least with a BLCKSZ of 8192 or less)\nDO $$\nBEGIN\n    FOR r IN 1..1350 LOOP\n        DELETE FROM dedup_unique_test_table;\n        INSERT INTO dedup_unique_test_table SELECT 1;\n    END LOOP;\nEND$$;\n",
+   "\n-- Exercise the LP_DEAD-bit-set tuple deletion code with a posting list tuple.\n-- The implementation prefers deleting existing items to merging any duplicate\n-- tuples into a posting list, so we need an explicit test to make sure we get\n-- coverage (note that this test also assumes BLCKSZ is 8192 or less):\nDROP INDEX plain_unique;\n",
+   "DELETE FROM dedup_unique_test_table WHERE a = 1;\n",
+   "INSERT INTO dedup_unique_test_table SELECT i FROM generate_series(0,450) i;\n",
+   "\n--\n-- Test B-tree fast path (cache rightmost leaf page) optimization.\n--\n\n-- First create a tree that's at least three levels deep (i.e. has one level\n-- between the root and leaf levels). The text inserted is long.  It won't be\n-- TOAST compressed because we use plain storage in the table.  Only a few\n-- index tuples fit on each internal page, allowing us to get a tall tree with\n-- few pages.  (A tall tree is required to trigger caching.)\n--\n-- The text column must be the leading column in the index, since suffix\n-- truncation would otherwise truncate tuples on internal pages, leaving us\n-- with a short tree.\ncreate table btree_tall_tbl(id int4, t text);\n",
+   "alter table btree_tall_tbl alter COLUMN t set storage plain;\n",
+   "create index btree_tall_idx on btree_tall_tbl (t, id) with (fillfactor = 10);\n",
+   "insert into btree_tall_tbl select g, repeat('x', 250)\nfrom generate_series(1, 130) g;\n",
+   "\n--\n-- Test for multilevel page deletion\n--\nCREATE TABLE delete_test_table (a bigint, b bigint, c bigint, d bigint);\n",
+   "INSERT INTO delete_test_table SELECT i, 1, 2, 3 FROM generate_series(1,80000) i;\n",
+   "ALTER TABLE delete_test_table ADD PRIMARY KEY (a,b,c,d);\n",
+   "-- Delete most entries, and vacuum, deleting internal pages and creating \"fast\n-- root\"\nDELETE FROM delete_test_table WHERE a < 79990;\n",
+   "VACUUM delete_test_table;\n",
+   "\n--\n-- Test B-tree insertion with a metapage update (XLOG_BTREE_INSERT_META\n-- WAL record type). This happens when a \"fast root\" page is split.  This\n-- also creates coverage for nbtree FSM page recycling.\n--\n-- The vacuum above should've turned the leaf page into a fast root. We just\n-- need to insert some rows to cause the fast root page to split.\nINSERT INTO delete_test_table SELECT i, 1, 2, 3 FROM generate_series(1,1000) i;\n",
+   "\n-- Test unsupported btree opclass parameters\ncreate index on btree_tall_tbl (id int4_ops(foo=1));\n",
+   "\n-- Test case of ALTER INDEX with abuse of column names for indexes.\n-- This grammar is not officially supported, but the parser allows it.\nCREATE INDEX btree_tall_idx2 ON btree_tall_tbl (id);\n",
+   "ALTER INDEX btree_tall_idx2 ALTER COLUMN id SET (n_distinct=100);\n",
+   "DROP INDEX btree_tall_idx2;\n",
+   "-- Partitioned index\nCREATE TABLE btree_part (id int4) PARTITION BY RANGE (id);\n",
+   "CREATE INDEX btree_part_idx ON btree_part(id);\n",
+   "ALTER INDEX btree_part_idx ALTER COLUMN id SET (n_distinct=100);\n",
+   "DROP TABLE btree_part;\n",
+   "\n-- Test with index expression and predicate that include a parallel unsafe\n-- function.\nCREATE FUNCTION para_unsafe_f() RETURNS int IMMUTABLE PARALLEL UNSAFE\nAS $$\nBEGIN\n    RETURN 0;\nEXCEPTION WHEN OTHERS THEN\n    RETURN 1;\nEND$$ LANGUAGE plpgsql;\n",
+   "\nCREATE TABLE btree_para_bld(i int);\n",
+   "ALTER TABLE btree_para_bld SET (parallel_workers = 4);\n",
+   "SET max_parallel_maintenance_workers TO 4;\n",
+   "-- With parallel-unsafe expression\nCREATE INDEX ON btree_para_bld((i + para_unsafe_f()));\n",
+   "-- With parallel-unsafe predicate\nCREATE INDEX ON btree_para_bld(i) WHERE i > para_unsafe_f();\n",
+   "\nRESET max_parallel_maintenance_workers;\n",
+   "DROP TABLE btree_para_bld;\n",
+   "DROP FUNCTION para_unsafe_f;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "btree_index"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- BTREE_INDEX\n--\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE TABLE bt_i4_heap (\n\tseqno \t\tint4,\n\trandom \t\tint4\n);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE bt_name_heap (\n\tseqno \t\tname,\n\trandom \t\tint4\n);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE TABLE bt_txt_heap (\n\tseqno \t\ttext,\n\trandom \t\tint4\n);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE bt_f8_heap (\n\tseqno \t\tfloat8,\n\trandom \t\tint4\n);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "\\set filename :abs_srcdir '/data/desc.data'\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "COPY bt_i4_heap FROM :'filename';\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "\\set filename :abs_srcdir '/data/hash.data'\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "COPY bt_name_heap FROM :'filename';\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "\\set filename :abs_srcdir '/data/desc.data'\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "COPY bt_txt_heap FROM :'filename';\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "\\set filename :abs_srcdir '/data/hash.data'\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "COPY bt_f8_heap FROM :'filename';\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "ANALYZE bt_i4_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "ANALYZE bt_name_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "ANALYZE bt_txt_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "ANALYZE bt_f8_heap;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "--\n-- BTREE ascending/descending cases\n--\n-- we load int4/text from pure descending data (each key is a new\n-- low key) and name/f8 from pure ascending data (each key is a new\n-- high key).  we had a bug where new low keys would sometimes be\n-- \"lost\".\n--\nCREATE INDEX bt_i4_index ON bt_i4_heap USING btree (seqno int4_ops);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "CREATE INDEX bt_name_index ON bt_name_heap USING btree (seqno name_ops);\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "CREATE INDEX bt_txt_index ON bt_txt_heap USING btree (seqno text_ops);\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "CREATE INDEX bt_f8_index ON bt_f8_heap USING btree (seqno float8_ops);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "--\n-- test retrieval of min/max keys for each index\n--\nSELECT b.*\n   FROM bt_i4_heap b\n   WHERE b.seqno < 1;\n seqno |   random   \n-------+------------\n     0 | 1935401906\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT b.*\n   FROM bt_i4_heap b\n   WHERE b.seqno >= 9999;\n seqno |   random   \n-------+------------\n  9999 | 1227676208\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT b.*\n   FROM bt_i4_heap b\n   WHERE b.seqno = 4500;\n seqno |   random   \n-------+------------\n  4500 | 2080851358\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT b.*\n   FROM bt_name_heap b\n   WHERE b.seqno < '1'::name;\n seqno |   random   \n-------+------------\n 0     | 1935401906\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "SELECT b.*\n   FROM bt_name_heap b\n   WHERE b.seqno >= '9999'::name;\n seqno |   random   \n-------+------------\n 9999  | 1227676208\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT b.*\n   FROM bt_name_heap b\n   WHERE b.seqno = '4500'::name;\n seqno |   random   \n-------+------------\n 4500  | 2080851358\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT b.*\n   FROM bt_txt_heap b\n   WHERE b.seqno < '1'::text;\n seqno |   random   \n-------+------------\n 0     | 1935401906\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT b.*\n   FROM bt_txt_heap b\n   WHERE b.seqno >= '9999'::text;\n seqno |   random   \n-------+------------\n 9999  | 1227676208\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT b.*\n   FROM bt_txt_heap b\n   WHERE b.seqno = '4500'::text;\n seqno |   random   \n-------+------------\n 4500  | 2080851358\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT b.*\n   FROM bt_f8_heap b\n   WHERE b.seqno < '1'::float8;\n seqno |   random   \n-------+------------\n     0 | 1935401906\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT b.*\n   FROM bt_f8_heap b\n   WHERE b.seqno >= '9999'::float8;\n seqno |   random   \n-------+------------\n  9999 | 1227676208\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT b.*\n   FROM bt_f8_heap b\n   WHERE b.seqno = '4500'::float8;\n seqno |   random   \n-------+------------\n  4500 | 2080851358\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "--\n-- Add coverage for optimization of backwards scan index descents\n--\n-- Here we expect _bt_search to descend straight to a leaf page containing a\n-- non-pivot tuple with the value '47', which comes last (after 11 similar\n-- non-pivot tuples).  Query execution should only need to visit a single\n-- leaf page here.\n--\n-- Test case relies on tenk1_hundred index having a leaf page whose high key\n-- is '(48, -inf)'.  We use a low cardinality index to make our test case less\n-- sensitive to implementation details that may change in the future.\nset enable_seqscan to false;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "set enable_indexscan to true;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "set enable_bitmapscan to false;\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "explain (costs off)\nselect hundred, twenty from tenk1 where hundred < 48 order by hundred desc limit 1;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Limit\n   ->  Index Scan Backward using tenk1_hundred on tenk1\n         Index Cond: (hundred < 48)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "select hundred, twenty from tenk1 where hundred < 48 order by hundred desc limit 1;\n hundred | twenty \n---------+--------\n      47 |      7\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- This variant of the query need only return a single tuple located to the immediate\n-- right of the '(48, -inf)' high key.  It also only needs to scan one single\n-- leaf page (the right sibling of the page scanned by the last test case):\nexplain (costs off)\nselect hundred, twenty from tenk1 where hundred <= 48 order by hundred desc limit 1;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Limit\n   ->  Index Scan Backward using tenk1_hundred on tenk1\n         Index Cond: (hundred <= 48)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "select hundred, twenty from tenk1 where hundred <= 48 order by hundred desc limit 1;\n hundred | twenty \n---------+--------\n      48 |      8\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "--\n-- Check correct optimization of LIKE (special index operator support)\n-- for both indexscan and bitmapscan cases\n--\nset enable_seqscan to false;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "set enable_indexscan to true;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "set enable_bitmapscan to false;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "explain (costs off)\nselect proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n                                  QUERY PLAN                                  \n------------------------------------------------------------------------------\n Index Only Scan using pg_proc_proname_args_nsp_index on pg_proc\n   Index Cond: ((proname >= 'RI_FKey'::text) AND (proname < 'RI_FKez'::text))\n   Filter: (proname ~~ 'RI\\_FKey%del'::text)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "select proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n        proname         \n------------------------\n RI_FKey_cascade_del\n RI_FKey_noaction_del\n RI_FKey_restrict_del\n RI_FKey_setdefault_del\n RI_FKey_setnull_del\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "explain (costs off)\nselect proname from pg_proc where proname ilike '00%foo' order by 1;\n                             QUERY PLAN                             \n--------------------------------------------------------------------\n Index Only Scan using pg_proc_proname_args_nsp_index on pg_proc\n   Index Cond: ((proname >= '00'::text) AND (proname < '01'::text))\n   Filter: (proname ~~* '00%foo'::text)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "select proname from pg_proc where proname ilike '00%foo' order by 1;\n proname \n---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "explain (costs off)\nselect proname from pg_proc where proname ilike 'ri%foo' order by 1;\n                           QUERY PLAN                            \n-----------------------------------------------------------------\n Index Only Scan using pg_proc_proname_args_nsp_index on pg_proc\n   Filter: (proname ~~* 'ri%foo'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "set enable_indexscan to false;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "set enable_bitmapscan to true;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "explain (costs off)\nselect proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n                                        QUERY PLAN                                        \n------------------------------------------------------------------------------------------\n Sort\n   Sort Key: proname\n   ->  Bitmap Heap Scan on pg_proc\n         Filter: (proname ~~ 'RI\\_FKey%del'::text)\n         ->  Bitmap Index Scan on pg_proc_proname_args_nsp_index\n               Index Cond: ((proname >= 'RI_FKey'::text) AND (proname < 'RI_FKez'::text))\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "select proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n        proname         \n------------------------\n RI_FKey_cascade_del\n RI_FKey_noaction_del\n RI_FKey_restrict_del\n RI_FKey_setdefault_del\n RI_FKey_setnull_del\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "explain (costs off)\nselect proname from pg_proc where proname ilike '00%foo' order by 1;\n                                   QUERY PLAN                                   \n--------------------------------------------------------------------------------\n Sort\n   Sort Key: proname\n   ->  Bitmap Heap Scan on pg_proc\n         Filter: (proname ~~* '00%foo'::text)\n         ->  Bitmap Index Scan on pg_proc_proname_args_nsp_index\n               Index Cond: ((proname >= '00'::text) AND (proname < '01'::text))\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "select proname from pg_proc where proname ilike '00%foo' order by 1;\n proname \n---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "explain (costs off)\nselect proname from pg_proc where proname ilike 'ri%foo' order by 1;\n                           QUERY PLAN                            \n-----------------------------------------------------------------\n Index Only Scan using pg_proc_proname_args_nsp_index on pg_proc\n   Filter: (proname ~~* 'ri%foo'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "reset enable_seqscan;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "reset enable_indexscan;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "reset enable_bitmapscan;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "-- Also check LIKE optimization with binary-compatible cases\ncreate temp table btree_bpchar (f1 text collate \"C\");\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "create index on btree_bpchar(f1 bpchar_ops) WITH (deduplicate_items=on);\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "insert into btree_bpchar values ('foo'), ('fool'), ('bar'), ('quux');\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- doesn't match index:\nexplain (costs off)\nselect * from btree_bpchar where f1 like 'foo';\n          QUERY PLAN           \n-------------------------------\n Seq Scan on btree_bpchar\n   Filter: (f1 ~~ 'foo'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "select * from btree_bpchar where f1 like 'foo';\n f1  \n-----\n foo\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "explain (costs off)\nselect * from btree_bpchar where f1 like 'foo%';\n           QUERY PLAN           \n--------------------------------\n Seq Scan on btree_bpchar\n   Filter: (f1 ~~ 'foo%'::text)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "select * from btree_bpchar where f1 like 'foo%';\n  f1  \n------\n foo\n fool\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- these do match the index:\nexplain (costs off)\nselect * from btree_bpchar where f1::bpchar like 'foo';\n                     QUERY PLAN                     \n----------------------------------------------------\n Bitmap Heap Scan on btree_bpchar\n   Filter: ((f1)::bpchar ~~ 'foo'::text)\n   ->  Bitmap Index Scan on btree_bpchar_f1_idx\n         Index Cond: ((f1)::bpchar = 'foo'::bpchar)\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "select * from btree_bpchar where f1::bpchar like 'foo';\n f1  \n-----\n foo\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "explain (costs off)\nselect * from btree_bpchar where f1::bpchar like 'foo%';\n                                        QUERY PLAN                                        \n------------------------------------------------------------------------------------------\n Bitmap Heap Scan on btree_bpchar\n   Filter: ((f1)::bpchar ~~ 'foo%'::text)\n   ->  Bitmap Index Scan on btree_bpchar_f1_idx\n         Index Cond: (((f1)::bpchar >= 'foo'::bpchar) AND ((f1)::bpchar < 'fop'::bpchar))\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "select * from btree_bpchar where f1::bpchar like 'foo%';\n  f1  \n------\n foo\n fool\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "-- get test coverage for \"single value\" deduplication strategy:\ninsert into btree_bpchar select 'foo' from generate_series(1,1500);\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "--\n-- Perform unique checking, with and without the use of deduplication\n--\nCREATE TABLE dedup_unique_test_table (a int) WITH (autovacuum_enabled=false);\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "CREATE UNIQUE INDEX dedup_unique ON dedup_unique_test_table (a) WITH (deduplicate_items=on);\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "CREATE UNIQUE INDEX plain_unique ON dedup_unique_test_table (a) WITH (deduplicate_items=off);\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "-- Generate enough garbage tuples in index to ensure that even the unique index\n-- with deduplication enabled has to check multiple leaf pages during unique\n-- checking (at least with a BLCKSZ of 8192 or less)\nDO $$\nBEGIN\n    FOR r IN 1..1350 LOOP\n        DELETE FROM dedup_unique_test_table;\n        INSERT INTO dedup_unique_test_table SELECT 1;\n    END LOOP;\nEND$$;\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "-- Exercise the LP_DEAD-bit-set tuple deletion code with a posting list tuple.\n-- The implementation prefers deleting existing items to merging any duplicate\n-- tuples into a posting list, so we need an explicit test to make sure we get\n-- coverage (note that this test also assumes BLCKSZ is 8192 or less):\nDROP INDEX plain_unique;\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "DELETE FROM dedup_unique_test_table WHERE a = 1;\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "INSERT INTO dedup_unique_test_table SELECT i FROM generate_series(0,450) i;\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "--\n-- Test B-tree fast path (cache rightmost leaf page) optimization.\n--\n-- First create a tree that's at least three levels deep (i.e. has one level\n-- between the root and leaf levels). The text inserted is long.  It won't be\n-- TOAST compressed because we use plain storage in the table.  Only a few\n-- index tuples fit on each internal page, allowing us to get a tall tree with\n-- few pages.  (A tall tree is required to trigger caching.)\n--\n-- The text column must be the leading column in the index, since suffix\n-- truncation would otherwise truncate tuples on internal pages, leaving us\n-- with a short tree.\ncreate table btree_tall_tbl(id int4, t text);\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "alter table btree_tall_tbl alter COLUMN t set storage plain;\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "create index btree_tall_idx on btree_tall_tbl (t, id) with (fillfactor = 10);\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "insert into btree_tall_tbl select g, repeat('x', 250)\nfrom generate_series(1, 130) g;\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "--\n-- Test for multilevel page deletion\n--\nCREATE TABLE delete_test_table (a bigint, b bigint, c bigint, d bigint);\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "INSERT INTO delete_test_table SELECT i, 1, 2, 3 FROM generate_series(1,80000) i;\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "ALTER TABLE delete_test_table ADD PRIMARY KEY (a,b,c,d);\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "-- Delete most entries, and vacuum, deleting internal pages and creating \"fast\n-- root\"\nDELETE FROM delete_test_table WHERE a < 79990;\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "VACUUM delete_test_table;\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "--\n-- Test B-tree insertion with a metapage update (XLOG_BTREE_INSERT_META\n-- WAL record type). This happens when a \"fast root\" page is split.  This\n-- also creates coverage for nbtree FSM page recycling.\n--\n-- The vacuum above should've turned the leaf page into a fast root. We just\n-- need to insert some rows to cause the fast root page to split.\nINSERT INTO delete_test_table SELECT i, 1, 2, 3 FROM generate_series(1,1000) i;\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "-- Test unsupported btree opclass parameters\ncreate index on btree_tall_tbl (id int4_ops(foo=1));\nERROR:  operator class int4_ops has no options\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "-- Test case of ALTER INDEX with abuse of column names for indexes.\n-- This grammar is not officially supported, but the parser allows it.\nCREATE INDEX btree_tall_idx2 ON btree_tall_tbl (id);\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "ALTER INDEX btree_tall_idx2 ALTER COLUMN id SET (n_distinct=100);\nERROR:  ALTER action ALTER COLUMN ... SET cannot be performed on relation \"btree_tall_idx2\"\nDETAIL:  This operation is not supported for indexes.\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "DROP INDEX btree_tall_idx2;\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "-- Partitioned index\nCREATE TABLE btree_part (id int4) PARTITION BY RANGE (id);\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "CREATE INDEX btree_part_idx ON btree_part(id);\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "ALTER INDEX btree_part_idx ALTER COLUMN id SET (n_distinct=100);\nERROR:  ALTER action ALTER COLUMN ... SET cannot be performed on relation \"btree_part_idx\"\nDETAIL:  This operation is not supported for partitioned indexes.\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "DROP TABLE btree_part;\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "-- Test with index expression and predicate that include a parallel unsafe\n-- function.\nCREATE FUNCTION para_unsafe_f() RETURNS int IMMUTABLE PARALLEL UNSAFE\nAS $$\nBEGIN\n    RETURN 0;\nEXCEPTION WHEN OTHERS THEN\n    RETURN 1;\nEND$$ LANGUAGE plpgsql;\n",
+    "judged": true
+   },
+   {
+    "step": 96,
+    "expected": "CREATE TABLE btree_para_bld(i int);\n",
+    "judged": true
+   },
+   {
+    "step": 97,
+    "expected": "ALTER TABLE btree_para_bld SET (parallel_workers = 4);\n",
+    "judged": true
+   },
+   {
+    "step": 98,
+    "expected": "SET max_parallel_maintenance_workers TO 4;\n",
+    "judged": true
+   },
+   {
+    "step": 99,
+    "expected": "-- With parallel-unsafe expression\nCREATE INDEX ON btree_para_bld((i + para_unsafe_f()));\n",
+    "judged": true
+   },
+   {
+    "step": 100,
+    "expected": "-- With parallel-unsafe predicate\nCREATE INDEX ON btree_para_bld(i) WHERE i > para_unsafe_f();\n",
+    "judged": true
+   },
+   {
+    "step": 101,
+    "expected": "RESET max_parallel_maintenance_workers;\n",
+    "judged": true
+   },
+   {
+    "step": 102,
+    "expected": "DROP TABLE btree_para_bld;\n",
+    "judged": true
+   },
+   {
+    "step": 103,
+    "expected": "DROP FUNCTION para_unsafe_f;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "eae7be600be715b2f393b018fc4b98c5b89296da",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- BTREE_INDEX\n--\n\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE TABLE bt_i4_heap (\n\tseqno \t\tint4,\n\trandom \t\tint4\n);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE TABLE bt_name_heap (\n\tseqno \t\tname,\n\trandom \t\tint4\n);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE TABLE bt_txt_heap (\n\tseqno \t\ttext,\n\trandom \t\tint4\n);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nCREATE TABLE bt_f8_heap (\n\tseqno \t\tfloat8,\n\trandom \t\tint4\n);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n\\set filename :abs_srcdir '/data/desc.data'\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "COPY bt_i4_heap FROM :'filename';\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n\\set filename :abs_srcdir '/data/hash.data'\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "COPY bt_name_heap FROM :'filename';\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n\\set filename :abs_srcdir '/data/desc.data'\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "COPY bt_txt_heap FROM :'filename';\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n\\set filename :abs_srcdir '/data/hash.data'\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "COPY bt_f8_heap FROM :'filename';\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nANALYZE bt_i4_heap;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "ANALYZE bt_name_heap;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "ANALYZE bt_txt_heap;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "ANALYZE bt_f8_heap;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n--\n-- BTREE ascending/descending cases\n--\n-- we load int4/text from pure descending data (each key is a new\n-- low key) and name/f8 from pure ascending data (each key is a new\n-- high key).  we had a bug where new low keys would sometimes be\n-- \"lost\".\n--\nCREATE INDEX bt_i4_index ON bt_i4_heap USING btree (seqno int4_ops);\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nCREATE INDEX bt_name_index ON bt_name_heap USING btree (seqno name_ops);\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\nCREATE INDEX bt_txt_index ON bt_txt_heap USING btree (seqno text_ops);\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nCREATE INDEX bt_f8_index ON bt_f8_heap USING btree (seqno float8_ops);\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n--\n-- test retrieval of min/max keys for each index\n--\n\nSELECT b.*\n   FROM bt_i4_heap b\n   WHERE b.seqno < 1;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nSELECT b.*\n   FROM bt_i4_heap b\n   WHERE b.seqno >= 9999;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nSELECT b.*\n   FROM bt_i4_heap b\n   WHERE b.seqno = 4500;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nSELECT b.*\n   FROM bt_name_heap b\n   WHERE b.seqno < '1'::name;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nSELECT b.*\n   FROM bt_name_heap b\n   WHERE b.seqno >= '9999'::name;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nSELECT b.*\n   FROM bt_name_heap b\n   WHERE b.seqno = '4500'::name;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nSELECT b.*\n   FROM bt_txt_heap b\n   WHERE b.seqno < '1'::text;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT b.*\n   FROM bt_txt_heap b\n   WHERE b.seqno >= '9999'::text;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT b.*\n   FROM bt_txt_heap b\n   WHERE b.seqno = '4500'::text;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nSELECT b.*\n   FROM bt_f8_heap b\n   WHERE b.seqno < '1'::float8;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nSELECT b.*\n   FROM bt_f8_heap b\n   WHERE b.seqno >= '9999'::float8;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nSELECT b.*\n   FROM bt_f8_heap b\n   WHERE b.seqno = '4500'::float8;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n--\n-- Add coverage for optimization of backwards scan index descents\n--\n-- Here we expect _bt_search to descend straight to a leaf page containing a\n-- non-pivot tuple with the value '47', which comes last (after 11 similar\n-- non-pivot tuples).  Query execution should only need to visit a single\n-- leaf page here.\n--\n-- Test case relies on tenk1_hundred index having a leaf page whose high key\n-- is '(48, -inf)'.  We use a low cardinality index to make our test case less\n-- sensitive to implementation details that may change in the future.\nset enable_seqscan to false;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "set enable_indexscan to true;\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "set enable_bitmapscan to false;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "explain (costs off)\nselect hundred, twenty from tenk1 where hundred < 48 order by hundred desc limit 1;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "select hundred, twenty from tenk1 where hundred < 48 order by hundred desc limit 1;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- This variant of the query need only return a single tuple located to the immediate\n-- right of the '(48, -inf)' high key.  It also only needs to scan one single\n-- leaf page (the right sibling of the page scanned by the last test case):\nexplain (costs off)\nselect hundred, twenty from tenk1 where hundred <= 48 order by hundred desc limit 1;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "select hundred, twenty from tenk1 where hundred <= 48 order by hundred desc limit 1;\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n--\n-- Check correct optimization of LIKE (special index operator support)\n-- for both indexscan and bitmapscan cases\n--\n\nset enable_seqscan to false;\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "set enable_indexscan to true;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "set enable_bitmapscan to false;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "explain (costs off)\nselect proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "select proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "explain (costs off)\nselect proname from pg_proc where proname ilike '00%foo' order by 1;\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "select proname from pg_proc where proname ilike '00%foo' order by 1;\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "explain (costs off)\nselect proname from pg_proc where proname ilike 'ri%foo' order by 1;\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nset enable_indexscan to false;\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "set enable_bitmapscan to true;\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "explain (costs off)\nselect proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "select proname from pg_proc where proname like E'RI\\\\_FKey%del' order by 1;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "explain (costs off)\nselect proname from pg_proc where proname ilike '00%foo' order by 1;\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "select proname from pg_proc where proname ilike '00%foo' order by 1;\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "explain (costs off)\nselect proname from pg_proc where proname ilike 'ri%foo' order by 1;\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nreset enable_seqscan;\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "reset enable_indexscan;\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "reset enable_bitmapscan;\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\n-- Also check LIKE optimization with binary-compatible cases\n\ncreate temp table btree_bpchar (f1 text collate \"C\");\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "create index on btree_bpchar(f1 bpchar_ops) WITH (deduplicate_items=on);\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "insert into btree_bpchar values ('foo'), ('fool'), ('bar'), ('quux');\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "-- doesn't match index:\nexplain (costs off)\nselect * from btree_bpchar where f1 like 'foo';\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "select * from btree_bpchar where f1 like 'foo';\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "explain (costs off)\nselect * from btree_bpchar where f1 like 'foo%';\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "select * from btree_bpchar where f1 like 'foo%';\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "-- these do match the index:\nexplain (costs off)\nselect * from btree_bpchar where f1::bpchar like 'foo';\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "select * from btree_bpchar where f1::bpchar like 'foo';\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "explain (costs off)\nselect * from btree_bpchar where f1::bpchar like 'foo%';\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "select * from btree_bpchar where f1::bpchar like 'foo%';\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\n-- get test coverage for \"single value\" deduplication strategy:\ninsert into btree_bpchar select 'foo' from generate_series(1,1500);\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n--\n-- Perform unique checking, with and without the use of deduplication\n--\nCREATE TABLE dedup_unique_test_table (a int) WITH (autovacuum_enabled=false);\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "CREATE UNIQUE INDEX dedup_unique ON dedup_unique_test_table (a) WITH (deduplicate_items=on);\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "CREATE UNIQUE INDEX plain_unique ON dedup_unique_test_table (a) WITH (deduplicate_items=off);\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "-- Generate enough garbage tuples in index to ensure that even the unique index\n-- with deduplication enabled has to check multiple leaf pages during unique\n-- checking (at least with a BLCKSZ of 8192 or less)\nDO $$\nBEGIN\n    FOR r IN 1..1350 LOOP\n        DELETE FROM dedup_unique_test_table;\n        INSERT INTO dedup_unique_test_table SELECT 1;\n    END LOOP;\nEND$$;\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\n-- Exercise the LP_DEAD-bit-set tuple deletion code with a posting list tuple.\n-- The implementation prefers deleting existing items to merging any duplicate\n-- tuples into a posting list, so we need an explicit test to make sure we get\n-- coverage (note that this test also assumes BLCKSZ is 8192 or less):\nDROP INDEX plain_unique;\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "DELETE FROM dedup_unique_test_table WHERE a = 1;\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "INSERT INTO dedup_unique_test_table SELECT i FROM generate_series(0,450) i;\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n--\n-- Test B-tree fast path (cache rightmost leaf page) optimization.\n--\n\n-- First create a tree that's at least three levels deep (i.e. has one level\n-- between the root and leaf levels). The text inserted is long.  It won't be\n-- TOAST compressed because we use plain storage in the table.  Only a few\n-- index tuples fit on each internal page, allowing us to get a tall tree with\n-- few pages.  (A tall tree is required to trigger caching.)\n--\n-- The text column must be the leading column in the index, since suffix\n-- truncation would otherwise truncate tuples on internal pages, leaving us\n-- with a short tree.\ncreate table btree_tall_tbl(id int4, t text);\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "alter table btree_tall_tbl alter COLUMN t set storage plain;\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "create index btree_tall_idx on btree_tall_tbl (t, id) with (fillfactor = 10);\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "insert into btree_tall_tbl select g, repeat('x', 250)\nfrom generate_series(1, 130) g;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\n--\n-- Test for multilevel page deletion\n--\nCREATE TABLE delete_test_table (a bigint, b bigint, c bigint, d bigint);\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "INSERT INTO delete_test_table SELECT i, 1, 2, 3 FROM generate_series(1,80000) i;\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "ALTER TABLE delete_test_table ADD PRIMARY KEY (a,b,c,d);\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "-- Delete most entries, and vacuum, deleting internal pages and creating \"fast\n-- root\"\nDELETE FROM delete_test_table WHERE a < 79990;\n",
+   "offset": 243
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "VACUUM delete_test_table;\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\n--\n-- Test B-tree insertion with a metapage update (XLOG_BTREE_INSERT_META\n-- WAL record type). This happens when a \"fast root\" page is split.  This\n-- also creates coverage for nbtree FSM page recycling.\n--\n-- The vacuum above should've turned the leaf page into a fast root. We just\n-- need to insert some rows to cause the fast root page to split.\nINSERT INTO delete_test_table SELECT i, 1, 2, 3 FROM generate_series(1,1000) i;\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\n-- Test unsupported btree opclass parameters\ncreate index on btree_tall_tbl (id int4_ops(foo=1));\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\n-- Test case of ALTER INDEX with abuse of column names for indexes.\n-- This grammar is not officially supported, but the parser allows it.\nCREATE INDEX btree_tall_idx2 ON btree_tall_tbl (id);\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "ALTER INDEX btree_tall_idx2 ALTER COLUMN id SET (n_distinct=100);\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "DROP INDEX btree_tall_idx2;\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "-- Partitioned index\nCREATE TABLE btree_part (id int4) PARTITION BY RANGE (id);\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "CREATE INDEX btree_part_idx ON btree_part(id);\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "ALTER INDEX btree_part_idx ALTER COLUMN id SET (n_distinct=100);\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "DROP TABLE btree_part;\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\n-- Test with index expression and predicate that include a parallel unsafe\n-- function.\nCREATE FUNCTION para_unsafe_f() RETURNS int IMMUTABLE PARALLEL UNSAFE\nAS $$\nBEGIN\n    RETURN 0;\nEXCEPTION WHEN OTHERS THEN\n    RETURN 1;\nEND$$ LANGUAGE plpgsql;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\nCREATE TABLE btree_para_bld(i int);\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "ALTER TABLE btree_para_bld SET (parallel_workers = 4);\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "SET max_parallel_maintenance_workers TO 4;\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "-- With parallel-unsafe expression\nCREATE INDEX ON btree_para_bld((i + para_unsafe_f()));\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "-- With parallel-unsafe predicate\nCREATE INDEX ON btree_para_bld(i) WHERE i > para_unsafe_f();\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\nRESET max_parallel_maintenance_workers;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "DROP TABLE btree_para_bld;\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "DROP FUNCTION para_unsafe_f;\n",
+   "offset": 291
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/btree_index.out\", \"first_judged_line\": 270, \"judged_steps\": [95, 96, 97, 98, 99, 100, 101, 102, 103], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"psql_variable\", \"set\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 291], \"test_file\": \"src/test/regress/sql/btree_index.sql\", \"unechoed_steps\": []}"
+}

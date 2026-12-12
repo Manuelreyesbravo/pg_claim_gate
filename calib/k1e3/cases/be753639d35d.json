@@ -1,0 +1,224 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-be753639d35d",
+ "source": {
+  "kind": "git",
+  "commit": "be753639d35df72c1a7b42ec114393fd962f2b01",
+  "date": "2023-03-02T14:03:02+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "pageinspect: Fix crash with gist_page_items()",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [
+   "CREATE EXTENSION pageinspect;\n\n-- Use a temp table so that effects of VACUUM are predictable\nCREATE TEMP TABLE test1 (a int, b int);\nINSERT INTO test1 VALUES (16777217, 131584);\n\nVACUUM (DISABLE_PAGE_SKIPPING) test1;  -- set up FSM\n\n-- The page contents can vary, so just test that it can be read\n-- successfully, but don't keep the output.\n\nSELECT octet_length(get_raw_page('test1', 'main', 0)) AS main_0;\nSELECT octet_length(get_raw_page('test1', 'main', 1)) AS main_1;\n\nSELECT octet_length(get_raw_page('test1', 'fsm', 0)) AS fsm_0;\nSELECT octet_length(get_raw_page('test1', 'fsm', 1)) AS fsm_1;\n\nSELECT octet_length(get_raw_page('test1', 'vm', 0)) AS vm_0;\nSELECT octet_length(get_raw_page('test1', 'vm', 1)) AS vm_1;\n\nSELECT octet_length(get_raw_page('test1', 'main', -1));\nSELECT octet_length(get_raw_page('xxx', 'main', 0));\nSELECT octet_length(get_raw_page('test1', 'xxx', 0));\n\nSELECT get_raw_page('test1', 0) = get_raw_page('test1', 'main', 0);\n\nSELECT pagesize, version FROM page_header(get_raw_page('test1', 0));\n\nSELECT page_checksum(get_raw_page('test1', 0), 0) IS NOT NULL AS silly_checksum_test;\nSELECT page_checksum(get_raw_page('test1', 0), -1);\n\nSELECT tuple_data_split('test1'::regclass, t_data, t_infomask, t_infomask2, t_bits)\n    FROM heap_page_items(get_raw_page('test1', 0));\n\nSELECT * FROM fsm_page_contents(get_raw_page('test1', 'fsm', 0));\n\n-- If we freeze the only tuple on test1, the infomask should\n-- always be the same in all test runs.\nVACUUM (FREEZE, DISABLE_PAGE_SKIPPING) test1;\n\nSELECT t_infomask, t_infomask2, raw_flags, combined_flags\nFROM heap_page_items(get_raw_page('test1', 0)),\n     LATERAL heap_tuple_infomask_flags(t_infomask, t_infomask2);\n\n-- tests for decoding of combined flags\n-- HEAP_XMAX_SHR_LOCK = (HEAP_XMAX_EXCL_LOCK | HEAP_XMAX_KEYSHR_LOCK)\nSELECT * FROM heap_tuple_infomask_flags(x'0050'::int, 0);\n-- HEAP_XMIN_FROZEN = (HEAP_XMIN_COMMITTED | HEAP_XMIN_INVALID)\nSELECT * FROM heap_tuple_infomask_flags(x'0300'::int, 0);\n-- HEAP_MOVED = (HEAP_MOVED_IN | HEAP_MOVED_OFF)\nSELECT * FROM heap_tuple_infomask_flags(x'C000'::int, 0);\nSELECT * FROM heap_tuple_infomask_flags(x'C000'::int, 0);\n\n-- test all flags of t_infomask and t_infomask2\nSELECT unnest(raw_flags)\n  FROM heap_tuple_infomask_flags(x'FFFF'::int, x'FFFF'::int) ORDER BY 1;\nSELECT unnest(combined_flags)\n  FROM heap_tuple_infomask_flags(x'FFFF'::int, x'FFFF'::int) ORDER BY 1;\n\n-- no flags at all\nSELECT * FROM heap_tuple_infomask_flags(0, 0);\n-- no combined flags\nSELECT * FROM heap_tuple_infomask_flags(x'0010'::int, 0);\n\nDROP TABLE test1;\n\n-- check that using any of these functions with a partitioned table or index\n-- would fail\ncreate table test_partitioned (a int) partition by range (a);\ncreate index test_partitioned_index on test_partitioned (a);\nselect get_raw_page('test_partitioned', 0); -- error about partitioned table\nselect get_raw_page('test_partitioned_index', 0); -- error about partitioned index\n\n-- a regular table which is a member of a partition set should work though\ncreate table test_part1 partition of test_partitioned for values from ( 1 ) to (100);\nselect get_raw_page('test_part1', 0); -- get farther and error about empty table\ndrop table test_partitioned;\n\n-- check null bitmap alignment for table whose number of attributes is multiple of 8\ncreate table test8 (f1 int, f2 int, f3 int, f4 int, f5 int, f6 int, f7 int, f8 int);\ninsert into test8(f1, f8) values (x'7f00007f'::int, 0);\nselect t_bits, t_data from heap_page_items(get_raw_page('test8', 0));\nselect tuple_data_split('test8'::regclass, t_data, t_infomask, t_infomask2, t_bits)\n    from heap_page_items(get_raw_page('test8', 0));\ndrop table test8;\n\n-- Failure with incorrect page size\n-- Suppress the DETAIL message, to allow the tests to work across various\n-- page sizes.\n\\set VERBOSITY terse\nSELECT fsm_page_contents('aaa'::bytea);\nSELECT page_checksum('bbb'::bytea, 0);\nSELECT page_header('ccc'::bytea);\n\\set VERBOSITY default\n\n-- Tests with all-zero pages.\nSHOW block_size \\gset\nSELECT fsm_page_contents(decode(repeat('00', :block_size), 'hex'));\nSELECT page_header(decode(repeat('00', :block_size), 'hex'));\nSELECT page_checksum(decode(repeat('00', :block_size), 'hex'), 1);\n"
+  ],
+  "setup_policy": "record",
+  "steps": [
+   "CREATE TABLE test1 (a int, b text);\n",
+   "INSERT INTO test1 VALUES (1, 'one');\n",
+   "CREATE INDEX test1_a_idx ON test1 USING brin (a);\n",
+   "\nSELECT brin_page_type(get_raw_page('test1_a_idx', 0));\n",
+   "SELECT brin_page_type(get_raw_page('test1_a_idx', 1));\n",
+   "SELECT brin_page_type(get_raw_page('test1_a_idx', 2));\n",
+   "\nSELECT * FROM brin_metapage_info(get_raw_page('test1_a_idx', 0));\n",
+   "SELECT * FROM brin_metapage_info(get_raw_page('test1_a_idx', 1));\n",
+   "\nSELECT * FROM brin_revmap_data(get_raw_page('test1_a_idx', 0)) LIMIT 5;\n",
+   "SELECT * FROM brin_revmap_data(get_raw_page('test1_a_idx', 1)) LIMIT 5;\n",
+   "\nSELECT * FROM brin_page_items(get_raw_page('test1_a_idx', 2), 'test1_a_idx')\n    ORDER BY blknum, attnum LIMIT 5;\n",
+   "\n-- Mask DETAIL messages as these are not portable across architectures.\n\\set VERBOSITY terse\n",
+   "\n-- Failures for non-BRIN index.\nCREATE INDEX test1_a_btree ON test1 (a);\n",
+   "SELECT brin_page_items(get_raw_page('test1_a_btree', 0), 'test1_a_btree');\n",
+   "SELECT brin_page_items(get_raw_page('test1_a_btree', 0), 'test1_a_idx');\n"
+  ],
+  "extensions": [
+   "pageinspect"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "CREATE TABLE test1 (a int, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "INSERT INTO test1 VALUES (1, 'one');\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE INDEX test1_a_idx ON test1 USING brin (a);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT brin_page_type(get_raw_page('test1_a_idx', 0));\n brin_page_type \n----------------\n meta\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SELECT brin_page_type(get_raw_page('test1_a_idx', 1));\n brin_page_type \n----------------\n revmap\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT brin_page_type(get_raw_page('test1_a_idx', 2));\n brin_page_type \n----------------\n regular\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT * FROM brin_metapage_info(get_raw_page('test1_a_idx', 0));\n   magic    | version | pagesperrange | lastrevmappage \n------------+---------+---------------+----------------\n 0xA8109CFA |       1 |           128 |              1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT * FROM brin_metapage_info(get_raw_page('test1_a_idx', 1));\nERROR:  page is not a BRIN page of type \"metapage\"\nDETAIL:  Expected special type 0000f091, got 0000f092.\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT * FROM brin_revmap_data(get_raw_page('test1_a_idx', 0)) LIMIT 5;\nERROR:  page is not a BRIN page of type \"revmap\"\nDETAIL:  Expected special type 0000f092, got 0000f091.\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SELECT * FROM brin_revmap_data(get_raw_page('test1_a_idx', 1)) LIMIT 5;\n pages \n-------\n (2,1)\n (0,0)\n (0,0)\n (0,0)\n (0,0)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT * FROM brin_page_items(get_raw_page('test1_a_idx', 2), 'test1_a_idx')\n    ORDER BY blknum, attnum LIMIT 5;\n itemoffset | blknum | attnum | allnulls | hasnulls | placeholder |  value   \n------------+--------+--------+----------+----------+-------------+----------\n          1 |      0 |      1 | f        | f        | f           | {1 .. 1}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- Mask DETAIL messages as these are not portable across architectures.\n\\set VERBOSITY terse\n",
+    "judged": true
+   },
+   {
+    "step": 12,
+    "expected": "-- Failures for non-BRIN index.\nCREATE INDEX test1_a_btree ON test1 (a);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT brin_page_items(get_raw_page('test1_a_btree', 0), 'test1_a_btree');\nERROR:  \"test1_a_btree\" is not a BRIN index\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT brin_page_items(get_raw_page('test1_a_btree', 0), 'test1_a_idx');\nERROR:  input page is not a valid BRIN page\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "be753639d35df72c1a7b42ec114393fd962f2b01",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "setup",
+   "index": 0,
+   "extractor_added": true,
+   "reason": "regress harness (claim layout v3): contrib/pageinspect/sql/page.sql at F (pg_regress runs it before the test, which depends on it)"
+  },
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "CREATE TABLE test1 (a int, b text);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "INSERT INTO test1 VALUES (1, 'one');\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE INDEX test1_a_idx ON test1 USING brin (a);\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSELECT brin_page_type(get_raw_page('test1_a_idx', 0));\n",
+   "offset": 4
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "SELECT brin_page_type(get_raw_page('test1_a_idx', 1));\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "SELECT brin_page_type(get_raw_page('test1_a_idx', 2));\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nSELECT * FROM brin_metapage_info(get_raw_page('test1_a_idx', 0));\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SELECT * FROM brin_metapage_info(get_raw_page('test1_a_idx', 1));\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nSELECT * FROM brin_revmap_data(get_raw_page('test1_a_idx', 0)) LIMIT 5;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SELECT * FROM brin_revmap_data(get_raw_page('test1_a_idx', 1)) LIMIT 5;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nSELECT * FROM brin_page_items(get_raw_page('test1_a_idx', 2), 'test1_a_idx')\n    ORDER BY blknum, attnum LIMIT 5;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- Mask DETAIL messages as these are not portable across architectures.\n\\set VERBOSITY terse\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- Failures for non-BRIN index.\nCREATE INDEX test1_a_btree ON test1 (a);\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "SELECT brin_page_items(get_raw_page('test1_a_btree', 0), 'test1_a_btree');\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT brin_page_items(get_raw_page('test1_a_btree', 0), 'test1_a_idx');\n",
+   "offset": 24
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pageinspect/expected/brin.out\", \"first_judged_line\": 17, \"judged_steps\": [11, 14], \"other_test_files\": [\"contrib/pageinspect/sql/gist.sql\"], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [], \"setup_files\": [\"contrib/pageinspect/sql/page.sql\"], \"steps_lines\": [1, 24], \"test_file\": \"contrib/pageinspect/sql/brin.sql\", \"unechoed_steps\": []}"
+}

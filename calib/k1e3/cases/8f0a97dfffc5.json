@@ -1,0 +1,841 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-8f0a97dfffc5",
+ "source": {
+  "kind": "git",
+  "commit": "8f0a97dfffc5b5f48f609fb894befcdf761dd576",
+  "date": "2024-05-03T11:10:40+02:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix segmentation fault in MergeInheritedAttribute()",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "\\set HIDE_TOAST_COMPRESSION false\n",
+   "\n-- ensure we get stable results regardless of installation's default\nSET default_toast_compression = 'pglz';\n",
+   "\n-- test creating table with compression method\nCREATE TABLE cmdata(f1 text COMPRESSION pglz);\n",
+   "CREATE INDEX idx ON cmdata(f1);\n",
+   "INSERT INTO cmdata VALUES(repeat('1234567890', 1000));\n",
+   "\\d+ cmdata\n",
+   "CREATE TABLE cmdata1(f1 TEXT COMPRESSION lz4);\n",
+   "INSERT INTO cmdata1 VALUES(repeat('1234567890', 1004));\n",
+   "\\d+ cmdata1\n",
+   "\n-- verify stored compression method in the data\nSELECT pg_column_compression(f1) FROM cmdata;\n",
+   "SELECT pg_column_compression(f1) FROM cmdata1;\n",
+   "\n-- decompress data slice\nSELECT SUBSTR(f1, 200, 5) FROM cmdata;\n",
+   "SELECT SUBSTR(f1, 2000, 50) FROM cmdata1;\n",
+   "\n-- copy with table creation\nSELECT * INTO cmmove1 FROM cmdata;\n",
+   "\\d+ cmmove1\n",
+   "SELECT pg_column_compression(f1) FROM cmmove1;\n",
+   "\n-- copy to existing table\nCREATE TABLE cmmove3(f1 text COMPRESSION pglz);\n",
+   "INSERT INTO cmmove3 SELECT * FROM cmdata;\n",
+   "INSERT INTO cmmove3 SELECT * FROM cmdata1;\n",
+   "SELECT pg_column_compression(f1) FROM cmmove3;\n",
+   "\n-- test LIKE INCLUDING COMPRESSION\nCREATE TABLE cmdata2 (LIKE cmdata1 INCLUDING COMPRESSION);\n",
+   "\\d+ cmdata2\n",
+   "DROP TABLE cmdata2;\n",
+   "\n-- try setting compression for incompressible data type\nCREATE TABLE cmdata2 (f1 int COMPRESSION pglz);\n",
+   "\n-- update using datum from different table\nCREATE TABLE cmmove2(f1 text COMPRESSION pglz);\n",
+   "INSERT INTO cmmove2 VALUES (repeat('1234567890', 1004));\n",
+   "SELECT pg_column_compression(f1) FROM cmmove2;\n",
+   "UPDATE cmmove2 SET f1 = cmdata1.f1 FROM cmdata1;\n",
+   "SELECT pg_column_compression(f1) FROM cmmove2;\n",
+   "\n-- test externally stored compressed data\nCREATE OR REPLACE FUNCTION large_val() RETURNS TEXT LANGUAGE SQL AS\n'select array_agg(fipshash(g::text))::text from generate_series(1, 256) g';\n",
+   "CREATE TABLE cmdata2 (f1 text COMPRESSION pglz);\n",
+   "INSERT INTO cmdata2 SELECT large_val() || repeat('a', 4000);\n",
+   "SELECT pg_column_compression(f1) FROM cmdata2;\n",
+   "INSERT INTO cmdata1 SELECT large_val() || repeat('a', 4000);\n",
+   "SELECT pg_column_compression(f1) FROM cmdata1;\n",
+   "SELECT SUBSTR(f1, 200, 5) FROM cmdata1;\n",
+   "SELECT SUBSTR(f1, 200, 5) FROM cmdata2;\n",
+   "DROP TABLE cmdata2;\n",
+   "\n--test column type update varlena/non-varlena\nCREATE TABLE cmdata2 (f1 int);\n",
+   "\\d+ cmdata2\n",
+   "ALTER TABLE cmdata2 ALTER COLUMN f1 TYPE varchar;\n",
+   "\\d+ cmdata2\n",
+   "ALTER TABLE cmdata2 ALTER COLUMN f1 TYPE int USING f1::integer;\n",
+   "\\d+ cmdata2\n",
+   "\n--changing column storage should not impact the compression method\n--but the data should not be compressed\nALTER TABLE cmdata2 ALTER COLUMN f1 TYPE varchar;\n",
+   "ALTER TABLE cmdata2 ALTER COLUMN f1 SET COMPRESSION pglz;\n",
+   "\\d+ cmdata2\n",
+   "ALTER TABLE cmdata2 ALTER COLUMN f1 SET STORAGE plain;\n",
+   "\\d+ cmdata2\n",
+   "INSERT INTO cmdata2 VALUES (repeat('123456789', 800));\n",
+   "SELECT pg_column_compression(f1) FROM cmdata2;\n",
+   "\n-- test compression with materialized view\nCREATE MATERIALIZED VIEW compressmv(x) AS SELECT * FROM cmdata1;\n",
+   "\\d+ compressmv\n",
+   "SELECT pg_column_compression(f1) FROM cmdata1;\n",
+   "SELECT pg_column_compression(x) FROM compressmv;\n",
+   "\n-- test compression with partition\nCREATE TABLE cmpart(f1 text COMPRESSION lz4) PARTITION BY HASH(f1);\n",
+   "CREATE TABLE cmpart1 PARTITION OF cmpart FOR VALUES WITH (MODULUS 2, REMAINDER 0);\n",
+   "CREATE TABLE cmpart2(f1 text COMPRESSION pglz);\n",
+   "\nALTER TABLE cmpart ATTACH PARTITION cmpart2 FOR VALUES WITH (MODULUS 2, REMAINDER 1);\n",
+   "INSERT INTO cmpart VALUES (repeat('123456789', 1004));\n",
+   "INSERT INTO cmpart VALUES (repeat('123456789', 4004));\n",
+   "SELECT pg_column_compression(f1) FROM cmpart1;\n",
+   "SELECT pg_column_compression(f1) FROM cmpart2;\n",
+   "\n-- test compression with inheritance\nCREATE TABLE cminh() INHERITS(cmdata, cmdata1); -- error\n",
+   "CREATE TABLE cminh(f1 TEXT COMPRESSION lz4) INHERITS(cmdata); -- error\n",
+   "CREATE TABLE cmdata3(f1 text);\n",
+   "CREATE TABLE cminh() INHERITS (cmdata, cmdata3);\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "compression"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "\\set HIDE_TOAST_COMPRESSION false\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- ensure we get stable results regardless of installation's default\nSET default_toast_compression = 'pglz';\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- test creating table with compression method\nCREATE TABLE cmdata(f1 text COMPRESSION pglz);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE INDEX idx ON cmdata(f1);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "INSERT INTO cmdata VALUES(repeat('1234567890', 1000));\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "\\d+ cmdata\n                                        Table \"public.cmdata\"\n Column | Type | Collation | Nullable | Default | Storage  | Compression | Stats target | Description \n--------+------+-----------+----------+---------+----------+-------------+--------------+-------------\n f1     | text |           |          |         | extended | pglz        |              | \nIndexes:\n    \"idx\" btree (f1)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE TABLE cmdata1(f1 TEXT COMPRESSION lz4);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "INSERT INTO cmdata1 VALUES(repeat('1234567890', 1004));\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "\\d+ cmdata1\n                                        Table \"public.cmdata1\"\n Column | Type | Collation | Nullable | Default | Storage  | Compression | Stats target | Description \n--------+------+-----------+----------+---------+----------+-------------+--------------+-------------\n f1     | text |           |          |         | extended | lz4         |              | \n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- verify stored compression method in the data\nSELECT pg_column_compression(f1) FROM cmdata;\n pg_column_compression \n-----------------------\n pglz\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT pg_column_compression(f1) FROM cmdata1;\n pg_column_compression \n-----------------------\n lz4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- decompress data slice\nSELECT SUBSTR(f1, 200, 5) FROM cmdata;\n substr \n--------\n 01234\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT SUBSTR(f1, 2000, 50) FROM cmdata1;\n                       substr                       \n----------------------------------------------------\n 01234567890123456789012345678901234567890123456789\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- copy with table creation\nSELECT * INTO cmmove1 FROM cmdata;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "\\d+ cmmove1\n                                        Table \"public.cmmove1\"\n Column | Type | Collation | Nullable | Default | Storage  | Compression | Stats target | Description \n--------+------+-----------+----------+---------+----------+-------------+--------------+-------------\n f1     | text |           |          |         | extended |             |              | \n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT pg_column_compression(f1) FROM cmmove1;\n pg_column_compression \n-----------------------\n pglz\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- copy to existing table\nCREATE TABLE cmmove3(f1 text COMPRESSION pglz);\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "INSERT INTO cmmove3 SELECT * FROM cmdata;\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "INSERT INTO cmmove3 SELECT * FROM cmdata1;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT pg_column_compression(f1) FROM cmmove3;\n pg_column_compression \n-----------------------\n pglz\n lz4\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- test LIKE INCLUDING COMPRESSION\nCREATE TABLE cmdata2 (LIKE cmdata1 INCLUDING COMPRESSION);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "\\d+ cmdata2\n                                        Table \"public.cmdata2\"\n Column | Type | Collation | Nullable | Default | Storage  | Compression | Stats target | Description \n--------+------+-----------+----------+---------+----------+-------------+--------------+-------------\n f1     | text |           |          |         | extended | lz4         |              | \n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "DROP TABLE cmdata2;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- try setting compression for incompressible data type\nCREATE TABLE cmdata2 (f1 int COMPRESSION pglz);\nERROR:  column data type integer does not support compression\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- update using datum from different table\nCREATE TABLE cmmove2(f1 text COMPRESSION pglz);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "INSERT INTO cmmove2 VALUES (repeat('1234567890', 1004));\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT pg_column_compression(f1) FROM cmmove2;\n pg_column_compression \n-----------------------\n pglz\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "UPDATE cmmove2 SET f1 = cmdata1.f1 FROM cmdata1;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT pg_column_compression(f1) FROM cmmove2;\n pg_column_compression \n-----------------------\n lz4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- test externally stored compressed data\nCREATE OR REPLACE FUNCTION large_val() RETURNS TEXT LANGUAGE SQL AS\n'select array_agg(fipshash(g::text))::text from generate_series(1, 256) g';\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "CREATE TABLE cmdata2 (f1 text COMPRESSION pglz);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "INSERT INTO cmdata2 SELECT large_val() || repeat('a', 4000);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT pg_column_compression(f1) FROM cmdata2;\n pg_column_compression \n-----------------------\n pglz\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO cmdata1 SELECT large_val() || repeat('a', 4000);\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT pg_column_compression(f1) FROM cmdata1;\n pg_column_compression \n-----------------------\n lz4\n lz4\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "SELECT SUBSTR(f1, 200, 5) FROM cmdata1;\n substr \n--------\n 01234\n 79026\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "SELECT SUBSTR(f1, 200, 5) FROM cmdata2;\n substr \n--------\n 79026\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "DROP TABLE cmdata2;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "--test column type update varlena/non-varlena\nCREATE TABLE cmdata2 (f1 int);\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "\\d+ cmdata2\n                                         Table \"public.cmdata2\"\n Column |  Type   | Collation | Nullable | Default | Storage | Compression | Stats target | Description \n--------+---------+-----------+----------+---------+---------+-------------+--------------+-------------\n f1     | integer |           |          |         | plain   |             |              | \n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "ALTER TABLE cmdata2 ALTER COLUMN f1 TYPE varchar;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "\\d+ cmdata2\n                                              Table \"public.cmdata2\"\n Column |       Type        | Collation | Nullable | Default | Storage  | Compression | Stats target | Description \n--------+-------------------+-----------+----------+---------+----------+-------------+--------------+-------------\n f1     | character varying |           |          |         | extended |             |              | \n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "ALTER TABLE cmdata2 ALTER COLUMN f1 TYPE int USING f1::integer;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "\\d+ cmdata2\n                                         Table \"public.cmdata2\"\n Column |  Type   | Collation | Nullable | Default | Storage | Compression | Stats target | Description \n--------+---------+-----------+----------+---------+---------+-------------+--------------+-------------\n f1     | integer |           |          |         | plain   |             |              | \n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "--changing column storage should not impact the compression method\n--but the data should not be compressed\nALTER TABLE cmdata2 ALTER COLUMN f1 TYPE varchar;\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "ALTER TABLE cmdata2 ALTER COLUMN f1 SET COMPRESSION pglz;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "\\d+ cmdata2\n                                              Table \"public.cmdata2\"\n Column |       Type        | Collation | Nullable | Default | Storage  | Compression | Stats target | Description \n--------+-------------------+-----------+----------+---------+----------+-------------+--------------+-------------\n f1     | character varying |           |          |         | extended | pglz        |              | \n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "ALTER TABLE cmdata2 ALTER COLUMN f1 SET STORAGE plain;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "\\d+ cmdata2\n                                              Table \"public.cmdata2\"\n Column |       Type        | Collation | Nullable | Default | Storage | Compression | Stats target | Description \n--------+-------------------+-----------+----------+---------+---------+-------------+--------------+-------------\n f1     | character varying |           |          |         | plain   | pglz        |              | \n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "INSERT INTO cmdata2 VALUES (repeat('123456789', 800));\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT pg_column_compression(f1) FROM cmdata2;\n pg_column_compression \n-----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "-- test compression with materialized view\nCREATE MATERIALIZED VIEW compressmv(x) AS SELECT * FROM cmdata1;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "\\d+ compressmv\n                                Materialized view \"public.compressmv\"\n Column | Type | Collation | Nullable | Default | Storage  | Compression | Stats target | Description \n--------+------+-----------+----------+---------+----------+-------------+--------------+-------------\n x      | text |           |          |         | extended |             |              | \nView definition:\n SELECT f1 AS x\n   FROM cmdata1;\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT pg_column_compression(f1) FROM cmdata1;\n pg_column_compression \n-----------------------\n lz4\n lz4\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SELECT pg_column_compression(x) FROM compressmv;\n pg_column_compression \n-----------------------\n lz4\n lz4\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- test compression with partition\nCREATE TABLE cmpart(f1 text COMPRESSION lz4) PARTITION BY HASH(f1);\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "CREATE TABLE cmpart1 PARTITION OF cmpart FOR VALUES WITH (MODULUS 2, REMAINDER 0);\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "CREATE TABLE cmpart2(f1 text COMPRESSION pglz);\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "ALTER TABLE cmpart ATTACH PARTITION cmpart2 FOR VALUES WITH (MODULUS 2, REMAINDER 1);\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "INSERT INTO cmpart VALUES (repeat('123456789', 1004));\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "INSERT INTO cmpart VALUES (repeat('123456789', 4004));\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "SELECT pg_column_compression(f1) FROM cmpart1;\n pg_column_compression \n-----------------------\n lz4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SELECT pg_column_compression(f1) FROM cmpart2;\n pg_column_compression \n-----------------------\n pglz\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "-- test compression with inheritance\nCREATE TABLE cminh() INHERITS(cmdata, cmdata1); -- error\nNOTICE:  merging multiple inherited definitions of column \"f1\"\nERROR:  column \"f1\" has a compression method conflict\nDETAIL:  pglz versus lz4\n",
+    "judged": true
+   },
+   {
+    "step": 64,
+    "expected": "CREATE TABLE cminh(f1 TEXT COMPRESSION lz4) INHERITS(cmdata); -- error\nNOTICE:  merging column \"f1\" with inherited definition\nERROR:  column \"f1\" has a compression method conflict\nDETAIL:  pglz versus lz4\n",
+    "judged": true
+   },
+   {
+    "step": 65,
+    "expected": "CREATE TABLE cmdata3(f1 text);\n",
+    "judged": true
+   },
+   {
+    "step": 66,
+    "expected": "CREATE TABLE cminh() INHERITS (cmdata, cmdata3);\nNOTICE:  merging multiple inherited definitions of column \"f1\"\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "8f0a97dfffc5b5f48f609fb894befcdf761dd576",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "\\set HIDE_TOAST_COMPRESSION false\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- ensure we get stable results regardless of installation's default\nSET default_toast_compression = 'pglz';\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- test creating table with compression method\nCREATE TABLE cmdata(f1 text COMPRESSION pglz);\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "CREATE INDEX idx ON cmdata(f1);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "INSERT INTO cmdata VALUES(repeat('1234567890', 1000));\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\\d+ cmdata\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE TABLE cmdata1(f1 TEXT COMPRESSION lz4);\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO cmdata1 VALUES(repeat('1234567890', 1004));\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\\d+ cmdata1\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- verify stored compression method in the data\nSELECT pg_column_compression(f1) FROM cmdata;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT pg_column_compression(f1) FROM cmdata1;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- decompress data slice\nSELECT SUBSTR(f1, 200, 5) FROM cmdata;\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT SUBSTR(f1, 2000, 50) FROM cmdata1;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- copy with table creation\nSELECT * INTO cmmove1 FROM cmdata;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\\d+ cmmove1\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT pg_column_compression(f1) FROM cmmove1;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\n-- copy to existing table\nCREATE TABLE cmmove3(f1 text COMPRESSION pglz);\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "INSERT INTO cmmove3 SELECT * FROM cmdata;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "INSERT INTO cmmove3 SELECT * FROM cmdata1;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT pg_column_compression(f1) FROM cmmove3;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\n-- test LIKE INCLUDING COMPRESSION\nCREATE TABLE cmdata2 (LIKE cmdata1 INCLUDING COMPRESSION);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\\d+ cmdata2\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "DROP TABLE cmdata2;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- try setting compression for incompressible data type\nCREATE TABLE cmdata2 (f1 int COMPRESSION pglz);\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n-- update using datum from different table\nCREATE TABLE cmmove2(f1 text COMPRESSION pglz);\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "INSERT INTO cmmove2 VALUES (repeat('1234567890', 1004));\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "SELECT pg_column_compression(f1) FROM cmmove2;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "UPDATE cmmove2 SET f1 = cmdata1.f1 FROM cmdata1;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT pg_column_compression(f1) FROM cmmove2;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- test externally stored compressed data\nCREATE OR REPLACE FUNCTION large_val() RETURNS TEXT LANGUAGE SQL AS\n'select array_agg(fipshash(g::text))::text from generate_series(1, 256) g';\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "CREATE TABLE cmdata2 (f1 text COMPRESSION pglz);\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "INSERT INTO cmdata2 SELECT large_val() || repeat('a', 4000);\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT pg_column_compression(f1) FROM cmdata2;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "INSERT INTO cmdata1 SELECT large_val() || repeat('a', 4000);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT pg_column_compression(f1) FROM cmdata1;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT SUBSTR(f1, 200, 5) FROM cmdata1;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "SELECT SUBSTR(f1, 200, 5) FROM cmdata2;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "DROP TABLE cmdata2;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n--test column type update varlena/non-varlena\nCREATE TABLE cmdata2 (f1 int);\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\\d+ cmdata2\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "ALTER TABLE cmdata2 ALTER COLUMN f1 TYPE varchar;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\\d+ cmdata2\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "ALTER TABLE cmdata2 ALTER COLUMN f1 TYPE int USING f1::integer;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\\d+ cmdata2\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n--changing column storage should not impact the compression method\n--but the data should not be compressed\nALTER TABLE cmdata2 ALTER COLUMN f1 TYPE varchar;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "ALTER TABLE cmdata2 ALTER COLUMN f1 SET COMPRESSION pglz;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\\d+ cmdata2\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "ALTER TABLE cmdata2 ALTER COLUMN f1 SET STORAGE plain;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\\d+ cmdata2\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "INSERT INTO cmdata2 VALUES (repeat('123456789', 800));\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT pg_column_compression(f1) FROM cmdata2;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\n-- test compression with materialized view\nCREATE MATERIALIZED VIEW compressmv(x) AS SELECT * FROM cmdata1;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\\d+ compressmv\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "SELECT pg_column_compression(f1) FROM cmdata1;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT pg_column_compression(x) FROM compressmv;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- test compression with partition\nCREATE TABLE cmpart(f1 text COMPRESSION lz4) PARTITION BY HASH(f1);\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "CREATE TABLE cmpart1 PARTITION OF cmpart FOR VALUES WITH (MODULUS 2, REMAINDER 0);\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "CREATE TABLE cmpart2(f1 text COMPRESSION pglz);\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nALTER TABLE cmpart ATTACH PARTITION cmpart2 FOR VALUES WITH (MODULUS 2, REMAINDER 1);\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "INSERT INTO cmpart VALUES (repeat('123456789', 1004));\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "INSERT INTO cmpart VALUES (repeat('123456789', 4004));\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "SELECT pg_column_compression(f1) FROM cmpart1;\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "SELECT pg_column_compression(f1) FROM cmpart2;\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\n-- test compression with inheritance\nCREATE TABLE cminh() INHERITS(cmdata, cmdata1); -- error\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "CREATE TABLE cminh(f1 TEXT COMPRESSION lz4) INHERITS(cmdata); -- error\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "CREATE TABLE cmdata3(f1 text);\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "CREATE TABLE cminh() INHERITS (cmdata, cmdata3);\n",
+   "offset": 100
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"alternatives compression.out,compression_1.out: compression_1.out do not align with the test file (they stop early, e.g. \\\\quit on an environment guard); all aligned ones give identical judged blocks\", \"expected_file\": \"src/test/regress/expected/compression.out\", \"first_judged_line\": 95, \"judged_steps\": [63, 64, 65, 66], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"psql_variable\", \"set\"], \"setup_files\": [], \"steps_lines\": [1, 100], \"test_file\": \"src/test/regress/sql/compression.sql\", \"unechoed_steps\": []}"
+}

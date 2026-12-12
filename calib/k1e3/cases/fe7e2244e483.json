@@ -1,0 +1,805 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-fe7e2244e483",
+ "source": {
+  "kind": "git",
+  "commit": "fe7e2244e4832a3b4acf51764ef190708b6646ad",
+  "date": "2026-12-08T09:10:17+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "psql: Fix missing replica identity display for partitioned tables",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "CREATE TABLE test_replica_identity (\n       id serial primary key,\n       keya text not null,\n       keyb text not null,\n       nonkey text,\n       CONSTRAINT test_replica_identity_unique_defer UNIQUE (keya, keyb) DEFERRABLE,\n       CONSTRAINT test_replica_identity_unique_nondefer UNIQUE (keya, keyb)\n) ;\n",
+   "\nCREATE TABLE test_replica_identity_othertable (id serial primary key);\n",
+   "CREATE TABLE test_replica_identity_t3 (id serial constraint pk primary key deferrable);\n",
+   "\nCREATE INDEX test_replica_identity_keyab ON test_replica_identity (keya, keyb);\n",
+   "CREATE UNIQUE INDEX test_replica_identity_keyab_key ON test_replica_identity (keya, keyb);\n",
+   "CREATE UNIQUE INDEX test_replica_identity_nonkey ON test_replica_identity (keya, nonkey);\n",
+   "CREATE INDEX test_replica_identity_hash ON test_replica_identity USING hash (nonkey);\n",
+   "CREATE UNIQUE INDEX test_replica_identity_expr ON test_replica_identity (keya, keyb, (3));\n",
+   "CREATE UNIQUE INDEX test_replica_identity_partial ON test_replica_identity (keya, keyb) WHERE keyb != '3';\n",
+   "\n-- default is 'd'/DEFAULT for user created tables\nSELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "-- but 'none' for system tables\nSELECT relreplident FROM pg_class WHERE oid = 'pg_class'::regclass;\n",
+   "SELECT relreplident FROM pg_class WHERE oid = 'pg_constraint'::regclass;\n",
+   "\n----\n-- Make sure we detect ineligible indexes\n----\n\n-- fail, not unique\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_keyab;\n",
+   "-- fail, not a candidate key, nullable column\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_nonkey;\n",
+   "-- fail, hash indexes cannot do uniqueness\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_hash;\n",
+   "-- fail, expression index\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_expr;\n",
+   "-- fail, partial index\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_partial;\n",
+   "-- fail, not our index\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_othertable_pkey;\n",
+   "-- fail, deferrable\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_unique_defer;\n",
+   "-- fail, deferrable\nALTER TABLE test_replica_identity_t3 REPLICA IDENTITY USING INDEX pk;\n",
+   "\nSELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "\n----\n-- Make sure index cases succeed\n----\n\n-- succeed, primary key\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_pkey;\n",
+   "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "\\d test_replica_identity\n",
+   "\n-- succeed, nondeferrable unique constraint over nonnullable cols\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_unique_nondefer;\n",
+   "\n-- succeed unique index over nonnullable cols\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_keyab_key;\n",
+   "ALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_keyab_key;\n",
+   "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "\\d test_replica_identity\n",
+   "SELECT count(*) FROM pg_index WHERE indrelid = 'test_replica_identity'::regclass AND indisreplident;\n",
+   "\n----\n-- Make sure non index cases work\n----\nALTER TABLE test_replica_identity REPLICA IDENTITY DEFAULT;\n",
+   "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "SELECT count(*) FROM pg_index WHERE indrelid = 'test_replica_identity'::regclass AND indisreplident;\n",
+   "\nALTER TABLE test_replica_identity REPLICA IDENTITY FULL;\n",
+   "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "\\d+ test_replica_identity\n",
+   "ALTER TABLE test_replica_identity REPLICA IDENTITY NOTHING;\n",
+   "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "\\d+ test_replica_identity\n",
+   "\n---\n-- Test that ALTER TABLE rewrite preserves nondefault replica identity\n---\n\n-- constraint variant\nCREATE TABLE test_replica_identity2 (id int UNIQUE NOT NULL);\n",
+   "ALTER TABLE test_replica_identity2 REPLICA IDENTITY USING INDEX test_replica_identity2_id_key;\n",
+   "\\d test_replica_identity2\n",
+   "ALTER TABLE test_replica_identity2 ALTER COLUMN id TYPE bigint;\n",
+   "\\d test_replica_identity2\n",
+   "\n-- straight index variant\nCREATE TABLE test_replica_identity3 (id int NOT NULL);\n",
+   "CREATE UNIQUE INDEX test_replica_identity3_id_key ON test_replica_identity3 (id);\n",
+   "ALTER TABLE test_replica_identity3 REPLICA IDENTITY USING INDEX test_replica_identity3_id_key;\n",
+   "\\d test_replica_identity3\n",
+   "ALTER TABLE test_replica_identity3 ALTER COLUMN id TYPE bigint;\n",
+   "\\d test_replica_identity3\n",
+   "\n-- ALTER TABLE DROP NOT NULL is not allowed for columns part of an index\n-- used as replica identity.\nALTER TABLE test_replica_identity3 ALTER COLUMN id DROP NOT NULL;\n",
+   "-- but it's OK when the identity is FULL\nALTER TABLE test_replica_identity3 REPLICA IDENTITY FULL;\n",
+   "ALTER TABLE test_replica_identity3 ALTER COLUMN id DROP NOT NULL;\n",
+   "\n--\n-- Test that replica identity can be set on an index that's not yet valid.\n-- (This matches the way pg_dump will try to dump a partitioned table.)\n--\nCREATE TABLE test_replica_identity4(id integer NOT NULL) PARTITION BY LIST (id);\n",
+   "CREATE TABLE test_replica_identity4_1(id integer NOT NULL);\n",
+   "ALTER TABLE ONLY test_replica_identity4\n  ATTACH PARTITION test_replica_identity4_1 FOR VALUES IN (1);\n",
+   "ALTER TABLE ONLY test_replica_identity4\n  ADD CONSTRAINT test_replica_identity4_pkey PRIMARY KEY (id);\n",
+   "ALTER TABLE ONLY test_replica_identity4\n  REPLICA IDENTITY USING INDEX test_replica_identity4_pkey;\n",
+   "ALTER TABLE ONLY test_replica_identity4_1\n  ADD CONSTRAINT test_replica_identity4_1_pkey PRIMARY KEY (id);\n",
+   "\\d+ test_replica_identity4\n",
+   "ALTER INDEX test_replica_identity4_pkey\n  ATTACH PARTITION test_replica_identity4_1_pkey;\n",
+   "\\d+ test_replica_identity4\n",
+   "\n-- \\d+ shows a non-default replica identity of a partitioned table\nALTER TABLE ONLY test_replica_identity4 REPLICA IDENTITY FULL;\n",
+   "\\d+ test_replica_identity4\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "replica_identity"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "CREATE TABLE test_replica_identity (\n       id serial primary key,\n       keya text not null,\n       keyb text not null,\n       nonkey text,\n       CONSTRAINT test_replica_identity_unique_defer UNIQUE (keya, keyb) DEFERRABLE,\n       CONSTRAINT test_replica_identity_unique_nondefer UNIQUE (keya, keyb)\n) ;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE TABLE test_replica_identity_othertable (id serial primary key);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE TABLE test_replica_identity_t3 (id serial constraint pk primary key deferrable);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE INDEX test_replica_identity_keyab ON test_replica_identity (keya, keyb);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE UNIQUE INDEX test_replica_identity_keyab_key ON test_replica_identity (keya, keyb);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE UNIQUE INDEX test_replica_identity_nonkey ON test_replica_identity (keya, nonkey);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE INDEX test_replica_identity_hash ON test_replica_identity USING hash (nonkey);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE UNIQUE INDEX test_replica_identity_expr ON test_replica_identity (keya, keyb, (3));\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE UNIQUE INDEX test_replica_identity_partial ON test_replica_identity (keya, keyb) WHERE keyb != '3';\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- default is 'd'/DEFAULT for user created tables\nSELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n relreplident \n--------------\n d\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- but 'none' for system tables\nSELECT relreplident FROM pg_class WHERE oid = 'pg_class'::regclass;\n relreplident \n--------------\n n\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT relreplident FROM pg_class WHERE oid = 'pg_constraint'::regclass;\n relreplident \n--------------\n n\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "----\n-- Make sure we detect ineligible indexes\n----\n-- fail, not unique\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_keyab;\nERROR:  cannot use non-unique index \"test_replica_identity_keyab\" as replica identity\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- fail, not a candidate key, nullable column\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_nonkey;\nERROR:  index \"test_replica_identity_nonkey\" cannot be used as replica identity because column \"nonkey\" is nullable\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- fail, hash indexes cannot do uniqueness\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_hash;\nERROR:  cannot use non-unique index \"test_replica_identity_hash\" as replica identity\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- fail, expression index\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_expr;\nERROR:  cannot use expression index \"test_replica_identity_expr\" as replica identity\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- fail, partial index\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_partial;\nERROR:  cannot use partial index \"test_replica_identity_partial\" as replica identity\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- fail, not our index\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_othertable_pkey;\nERROR:  \"test_replica_identity_othertable_pkey\" is not an index for table \"test_replica_identity\"\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- fail, deferrable\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_unique_defer;\nERROR:  cannot use non-immediate index \"test_replica_identity_unique_defer\" as replica identity\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- fail, deferrable\nALTER TABLE test_replica_identity_t3 REPLICA IDENTITY USING INDEX pk;\nERROR:  cannot use non-immediate index \"pk\" as replica identity\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n relreplident \n--------------\n d\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "----\n-- Make sure index cases succeed\n----\n-- succeed, primary key\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_pkey;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n relreplident \n--------------\n i\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "\\d test_replica_identity\n                            Table \"public.test_replica_identity\"\n Column |  Type   | Collation | Nullable |                      Default                      \n--------+---------+-----------+----------+---------------------------------------------------\n id     | integer |           | not null | nextval('test_replica_identity_id_seq'::regclass)\n keya   | text    |           | not null | \n keyb   | text    |           | not null | \n nonkey | text    |           |          | \nIndexes:\n    \"test_replica_identity_pkey\" PRIMARY KEY, btree (id) REPLICA IDENTITY\n    \"test_replica_identity_expr\" UNIQUE, btree (keya, keyb, (3))\n    \"test_replica_identity_hash\" hash (nonkey)\n    \"test_replica_identity_keyab\" btree (keya, keyb)\n    \"test_replica_identity_keyab_key\" UNIQUE, btree (keya, keyb)\n    \"test_replica_identity_nonkey\" UNIQUE, btree (keya, nonkey)\n    \"test_replica_identity_partial\" UNIQUE, btree (keya, keyb) WHERE keyb <> '3'::text\n    \"test_replica_identity_unique_defer\" UNIQUE CONSTRAINT, btree (keya, keyb) DEFERRABLE\n    \"test_replica_identity_unique_nondefer\" UNIQUE CONSTRAINT, btree (keya, keyb)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- succeed, nondeferrable unique constraint over nonnullable cols\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_unique_nondefer;\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- succeed unique index over nonnullable cols\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_keyab_key;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "ALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_keyab_key;\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n relreplident \n--------------\n i\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "\\d test_replica_identity\n                            Table \"public.test_replica_identity\"\n Column |  Type   | Collation | Nullable |                      Default                      \n--------+---------+-----------+----------+---------------------------------------------------\n id     | integer |           | not null | nextval('test_replica_identity_id_seq'::regclass)\n keya   | text    |           | not null | \n keyb   | text    |           | not null | \n nonkey | text    |           |          | \nIndexes:\n    \"test_replica_identity_pkey\" PRIMARY KEY, btree (id)\n    \"test_replica_identity_expr\" UNIQUE, btree (keya, keyb, (3))\n    \"test_replica_identity_hash\" hash (nonkey)\n    \"test_replica_identity_keyab\" btree (keya, keyb)\n    \"test_replica_identity_keyab_key\" UNIQUE, btree (keya, keyb) REPLICA IDENTITY\n    \"test_replica_identity_nonkey\" UNIQUE, btree (keya, nonkey)\n    \"test_replica_identity_partial\" UNIQUE, btree (keya, keyb) WHERE keyb <> '3'::text\n    \"test_replica_identity_unique_defer\" UNIQUE CONSTRAINT, btree (keya, keyb) DEFERRABLE\n    \"test_replica_identity_unique_nondefer\" UNIQUE CONSTRAINT, btree (keya, keyb)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT count(*) FROM pg_index WHERE indrelid = 'test_replica_identity'::regclass AND indisreplident;\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "----\n-- Make sure non index cases work\n----\nALTER TABLE test_replica_identity REPLICA IDENTITY DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n relreplident \n--------------\n d\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT count(*) FROM pg_index WHERE indrelid = 'test_replica_identity'::regclass AND indisreplident;\n count \n-------\n     0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "ALTER TABLE test_replica_identity REPLICA IDENTITY FULL;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n relreplident \n--------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "\\d+ test_replica_identity\n                                                Table \"public.test_replica_identity\"\n Column |  Type   | Collation | Nullable |                      Default                      | Storage  | Stats target | Description \n--------+---------+-----------+----------+---------------------------------------------------+----------+--------------+-------------\n id     | integer |           | not null | nextval('test_replica_identity_id_seq'::regclass) | plain    |              | \n keya   | text    |           | not null |                                                   | extended |              | \n keyb   | text    |           | not null |                                                   | extended |              | \n nonkey | text    |           |          |                                                   | extended |              | \nIndexes:\n    \"test_replica_identity_pkey\" PRIMARY KEY, btree (id)\n    \"test_replica_identity_expr\" UNIQUE, btree (keya, keyb, (3))\n    \"test_replica_identity_hash\" hash (nonkey)\n    \"test_replica_identity_keyab\" btree (keya, keyb)\n    \"test_replica_identity_keyab_key\" UNIQUE, btree (keya, keyb)\n    \"test_replica_identity_nonkey\" UNIQUE, btree (keya, nonkey)\n    \"test_replica_identity_partial\" UNIQUE, btree (keya, keyb) WHERE keyb <> '3'::text\n    \"test_replica_identity_unique_defer\" UNIQUE CONSTRAINT, btree (keya, keyb) DEFERRABLE\n    \"test_replica_identity_unique_nondefer\" UNIQUE CONSTRAINT, btree (keya, keyb)\nNot-null constraints:\n    \"test_replica_identity_id_not_null\" NOT NULL \"id\"\n    \"test_replica_identity_keya_not_null\" NOT NULL \"keya\"\n    \"test_replica_identity_keyb_not_null\" NOT NULL \"keyb\"\nReplica Identity: FULL\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "ALTER TABLE test_replica_identity REPLICA IDENTITY NOTHING;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n relreplident \n--------------\n n\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "\\d+ test_replica_identity\n                                                Table \"public.test_replica_identity\"\n Column |  Type   | Collation | Nullable |                      Default                      | Storage  | Stats target | Description \n--------+---------+-----------+----------+---------------------------------------------------+----------+--------------+-------------\n id     | integer |           | not null | nextval('test_replica_identity_id_seq'::regclass) | plain    |              | \n keya   | text    |           | not null |                                                   | extended |              | \n keyb   | text    |           | not null |                                                   | extended |              | \n nonkey | text    |           |          |                                                   | extended |              | \nIndexes:\n    \"test_replica_identity_pkey\" PRIMARY KEY, btree (id)\n    \"test_replica_identity_expr\" UNIQUE, btree (keya, keyb, (3))\n    \"test_replica_identity_hash\" hash (nonkey)\n    \"test_replica_identity_keyab\" btree (keya, keyb)\n    \"test_replica_identity_keyab_key\" UNIQUE, btree (keya, keyb)\n    \"test_replica_identity_nonkey\" UNIQUE, btree (keya, nonkey)\n    \"test_replica_identity_partial\" UNIQUE, btree (keya, keyb) WHERE keyb <> '3'::text\n    \"test_replica_identity_unique_defer\" UNIQUE CONSTRAINT, btree (keya, keyb) DEFERRABLE\n    \"test_replica_identity_unique_nondefer\" UNIQUE CONSTRAINT, btree (keya, keyb)\nNot-null constraints:\n    \"test_replica_identity_id_not_null\" NOT NULL \"id\"\n    \"test_replica_identity_keya_not_null\" NOT NULL \"keya\"\n    \"test_replica_identity_keyb_not_null\" NOT NULL \"keyb\"\nReplica Identity: NOTHING\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "---\n-- Test that ALTER TABLE rewrite preserves nondefault replica identity\n---\n-- constraint variant\nCREATE TABLE test_replica_identity2 (id int UNIQUE NOT NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "ALTER TABLE test_replica_identity2 REPLICA IDENTITY USING INDEX test_replica_identity2_id_key;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "\\d test_replica_identity2\n       Table \"public.test_replica_identity2\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n id     | integer |           | not null | \nIndexes:\n    \"test_replica_identity2_id_key\" UNIQUE CONSTRAINT, btree (id) REPLICA IDENTITY\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "ALTER TABLE test_replica_identity2 ALTER COLUMN id TYPE bigint;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "\\d test_replica_identity2\n      Table \"public.test_replica_identity2\"\n Column |  Type  | Collation | Nullable | Default \n--------+--------+-----------+----------+---------\n id     | bigint |           | not null | \nIndexes:\n    \"test_replica_identity2_id_key\" UNIQUE CONSTRAINT, btree (id) REPLICA IDENTITY\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- straight index variant\nCREATE TABLE test_replica_identity3 (id int NOT NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "CREATE UNIQUE INDEX test_replica_identity3_id_key ON test_replica_identity3 (id);\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "ALTER TABLE test_replica_identity3 REPLICA IDENTITY USING INDEX test_replica_identity3_id_key;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "\\d test_replica_identity3\n       Table \"public.test_replica_identity3\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n id     | integer |           | not null | \nIndexes:\n    \"test_replica_identity3_id_key\" UNIQUE, btree (id) REPLICA IDENTITY\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "ALTER TABLE test_replica_identity3 ALTER COLUMN id TYPE bigint;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "\\d test_replica_identity3\n      Table \"public.test_replica_identity3\"\n Column |  Type  | Collation | Nullable | Default \n--------+--------+-----------+----------+---------\n id     | bigint |           | not null | \nIndexes:\n    \"test_replica_identity3_id_key\" UNIQUE, btree (id) REPLICA IDENTITY\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- ALTER TABLE DROP NOT NULL is not allowed for columns part of an index\n-- used as replica identity.\nALTER TABLE test_replica_identity3 ALTER COLUMN id DROP NOT NULL;\nERROR:  column \"id\" is in index used as replica identity\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "-- but it's OK when the identity is FULL\nALTER TABLE test_replica_identity3 REPLICA IDENTITY FULL;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "ALTER TABLE test_replica_identity3 ALTER COLUMN id DROP NOT NULL;\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "--\n-- Test that replica identity can be set on an index that's not yet valid.\n-- (This matches the way pg_dump will try to dump a partitioned table.)\n--\nCREATE TABLE test_replica_identity4(id integer NOT NULL) PARTITION BY LIST (id);\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "CREATE TABLE test_replica_identity4_1(id integer NOT NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "ALTER TABLE ONLY test_replica_identity4\n  ATTACH PARTITION test_replica_identity4_1 FOR VALUES IN (1);\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "ALTER TABLE ONLY test_replica_identity4\n  ADD CONSTRAINT test_replica_identity4_pkey PRIMARY KEY (id);\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "ALTER TABLE ONLY test_replica_identity4\n  REPLICA IDENTITY USING INDEX test_replica_identity4_pkey;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "ALTER TABLE ONLY test_replica_identity4_1\n  ADD CONSTRAINT test_replica_identity4_1_pkey PRIMARY KEY (id);\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "\\d+ test_replica_identity4\n                    Partitioned table \"public.test_replica_identity4\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n id     | integer |           | not null |         | plain   |              | \nPartition key: LIST (id)\nIndexes:\n    \"test_replica_identity4_pkey\" PRIMARY KEY, btree (id) INVALID REPLICA IDENTITY\nNot-null constraints:\n    \"test_replica_identity4_id_not_null\" NOT NULL \"id\"\nPartitions:\n    test_replica_identity4_1 FOR VALUES IN (1)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "ALTER INDEX test_replica_identity4_pkey\n  ATTACH PARTITION test_replica_identity4_1_pkey;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "\\d+ test_replica_identity4\n                    Partitioned table \"public.test_replica_identity4\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n id     | integer |           | not null |         | plain   |              | \nPartition key: LIST (id)\nIndexes:\n    \"test_replica_identity4_pkey\" PRIMARY KEY, btree (id) REPLICA IDENTITY\nNot-null constraints:\n    \"test_replica_identity4_id_not_null\" NOT NULL \"id\"\nPartitions:\n    test_replica_identity4_1 FOR VALUES IN (1)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "-- \\d+ shows a non-default replica identity of a partitioned table\nALTER TABLE ONLY test_replica_identity4 REPLICA IDENTITY FULL;\n",
+    "judged": true
+   },
+   {
+    "step": 63,
+    "expected": "\\d+ test_replica_identity4\n                    Partitioned table \"public.test_replica_identity4\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n id     | integer |           | not null |         | plain   |              | \nPartition key: LIST (id)\nIndexes:\n    \"test_replica_identity4_pkey\" PRIMARY KEY, btree (id)\nNot-null constraints:\n    \"test_replica_identity4_id_not_null\" NOT NULL \"id\"\nPartitions:\n    test_replica_identity4_1 FOR VALUES IN (1)\nReplica Identity: FULL\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "fe7e2244e4832a3b4acf51764ef190708b6646ad",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "CREATE TABLE test_replica_identity (\n       id serial primary key,\n       keya text not null,\n       keyb text not null,\n       nonkey text,\n       CONSTRAINT test_replica_identity_unique_defer UNIQUE (keya, keyb) DEFERRABLE,\n       CONSTRAINT test_replica_identity_unique_nondefer UNIQUE (keya, keyb)\n) ;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE TABLE test_replica_identity_othertable (id serial primary key);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE TABLE test_replica_identity_t3 (id serial constraint pk primary key deferrable);\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nCREATE INDEX test_replica_identity_keyab ON test_replica_identity (keya, keyb);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE UNIQUE INDEX test_replica_identity_keyab_key ON test_replica_identity (keya, keyb);\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE UNIQUE INDEX test_replica_identity_nonkey ON test_replica_identity (keya, nonkey);\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE INDEX test_replica_identity_hash ON test_replica_identity USING hash (nonkey);\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "CREATE UNIQUE INDEX test_replica_identity_expr ON test_replica_identity (keya, keyb, (3));\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE UNIQUE INDEX test_replica_identity_partial ON test_replica_identity (keya, keyb) WHERE keyb != '3';\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- default is 'd'/DEFAULT for user created tables\nSELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "-- but 'none' for system tables\nSELECT relreplident FROM pg_class WHERE oid = 'pg_class'::regclass;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "SELECT relreplident FROM pg_class WHERE oid = 'pg_constraint'::regclass;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n----\n-- Make sure we detect ineligible indexes\n----\n\n-- fail, not unique\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_keyab;\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "-- fail, not a candidate key, nullable column\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_nonkey;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "-- fail, hash indexes cannot do uniqueness\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_hash;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "-- fail, expression index\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_expr;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "-- fail, partial index\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_partial;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "-- fail, not our index\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_othertable_pkey;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "-- fail, deferrable\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_unique_defer;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "-- fail, deferrable\nALTER TABLE test_replica_identity_t3 REPLICA IDENTITY USING INDEX pk;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nSELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n----\n-- Make sure index cases succeed\n----\n\n-- succeed, primary key\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_pkey;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\\d test_replica_identity\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n-- succeed, nondeferrable unique constraint over nonnullable cols\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_unique_nondefer;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- succeed unique index over nonnullable cols\nALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_keyab_key;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "ALTER TABLE test_replica_identity REPLICA IDENTITY USING INDEX test_replica_identity_keyab_key;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\\d test_replica_identity\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "SELECT count(*) FROM pg_index WHERE indrelid = 'test_replica_identity'::regclass AND indisreplident;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n----\n-- Make sure non index cases work\n----\nALTER TABLE test_replica_identity REPLICA IDENTITY DEFAULT;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SELECT count(*) FROM pg_index WHERE indrelid = 'test_replica_identity'::regclass AND indisreplident;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nALTER TABLE test_replica_identity REPLICA IDENTITY FULL;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\\d+ test_replica_identity\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "ALTER TABLE test_replica_identity REPLICA IDENTITY NOTHING;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "SELECT relreplident FROM pg_class WHERE oid = 'test_replica_identity'::regclass;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\\d+ test_replica_identity\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n---\n-- Test that ALTER TABLE rewrite preserves nondefault replica identity\n---\n\n-- constraint variant\nCREATE TABLE test_replica_identity2 (id int UNIQUE NOT NULL);\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "ALTER TABLE test_replica_identity2 REPLICA IDENTITY USING INDEX test_replica_identity2_id_key;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\\d test_replica_identity2\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "ALTER TABLE test_replica_identity2 ALTER COLUMN id TYPE bigint;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\\d test_replica_identity2\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- straight index variant\nCREATE TABLE test_replica_identity3 (id int NOT NULL);\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "CREATE UNIQUE INDEX test_replica_identity3_id_key ON test_replica_identity3 (id);\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "ALTER TABLE test_replica_identity3 REPLICA IDENTITY USING INDEX test_replica_identity3_id_key;\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\\d test_replica_identity3\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "ALTER TABLE test_replica_identity3 ALTER COLUMN id TYPE bigint;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\\d test_replica_identity3\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- ALTER TABLE DROP NOT NULL is not allowed for columns part of an index\n-- used as replica identity.\nALTER TABLE test_replica_identity3 ALTER COLUMN id DROP NOT NULL;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "-- but it's OK when the identity is FULL\nALTER TABLE test_replica_identity3 REPLICA IDENTITY FULL;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "ALTER TABLE test_replica_identity3 ALTER COLUMN id DROP NOT NULL;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\n--\n-- Test that replica identity can be set on an index that's not yet valid.\n-- (This matches the way pg_dump will try to dump a partitioned table.)\n--\nCREATE TABLE test_replica_identity4(id integer NOT NULL) PARTITION BY LIST (id);\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "CREATE TABLE test_replica_identity4_1(id integer NOT NULL);\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "ALTER TABLE ONLY test_replica_identity4\n  ATTACH PARTITION test_replica_identity4_1 FOR VALUES IN (1);\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "ALTER TABLE ONLY test_replica_identity4\n  ADD CONSTRAINT test_replica_identity4_pkey PRIMARY KEY (id);\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "ALTER TABLE ONLY test_replica_identity4\n  REPLICA IDENTITY USING INDEX test_replica_identity4_pkey;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "ALTER TABLE ONLY test_replica_identity4_1\n  ADD CONSTRAINT test_replica_identity4_1_pkey PRIMARY KEY (id);\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\\d+ test_replica_identity4\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "ALTER INDEX test_replica_identity4_pkey\n  ATTACH PARTITION test_replica_identity4_1_pkey;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\\d+ test_replica_identity4\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\n-- \\d+ shows a non-default replica identity of a partitioned table\nALTER TABLE ONLY test_replica_identity4 REPLICA IDENTITY FULL;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\\d+ test_replica_identity4\n",
+   "offset": 129
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/replica_identity.out\", \"first_judged_line\": 126, \"judged_steps\": [62, 63], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [], \"setup_files\": [], \"steps_lines\": [1, 129], \"test_file\": \"src/test/regress/sql/replica_identity.sql\", \"unechoed_steps\": []}"
+}

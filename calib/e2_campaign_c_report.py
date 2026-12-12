@@ -75,7 +75,7 @@ SENS_SCHEMA = "pg_claim_gate/e2-report-sensitivity/v1"
 BLAME_SCHEMA = "pg_claim_gate/e2-report-blame/v1"
 DEFAULT_BLAME_SET = os.path.join(base.ROOT, "calib", "k1e2", "blame-set.json")
 BLAME_IN_DENOM = ("EXACT_STRICT", "EXACT_AT_FEATURE_BOUNDARY", "OFF", "AMBIGUOUS", "BUDGET",
-                  "STOPPED", "FLIPS_AT")
+                  "STOPPED", "FLIPS_AT", "PRESENT_SINCE")
 BACKPATCH_RE = re.compile(r"^\s*Backpatch-through:\s*v?(\d+(?:\.\d+)?)\s*$", re.I | re.M)
 Refused = base.Refused
 
@@ -465,6 +465,17 @@ def _brow(j: dict, tr: dict, r: dict | None, *, subject) -> dict:
         raise Refused(f"job {j['id']}: unknown bisect status {st!r}")
     row.update(status=st, reason=r.get("reason") or "", steps_used=r.get("steps_used"),
                builds_used=r.get("builds_used"), boundary=r.get("boundary"))
+    if st == "PRESENT_SINCE":
+        # round r30b (bisect/v2): a bound, never a culprit. True when I is X or an ancestor of
+        # X (the behaviour was observed at X; it may be older than X)
+        first = r.get("first") or {}
+        if not first.get("sha"):
+            raise Refused(f"job {j['id']}: {st} without a first commit")
+        row["first"] = first["sha"]
+        row["distance"] = int(first["idx"]) - int(tr["I_idx"])
+        row["first_subject"] = subject(first["sha"])
+        row["outcome"] = "PRESENT_SINCE"
+        return row
     if st in ("FOUND", "FLIPS_AT"):
         first = r.get("first") or {}
         if not first.get("sha"):

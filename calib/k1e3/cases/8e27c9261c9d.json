@@ -1,0 +1,1321 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-8e27c9261c9d",
+ "source": {
+  "kind": "git",
+  "commit": "8e27c9261c9dd6127e16ced998d37ed7a8cb2b7d",
+  "date": "2026-11-12T14:53:11-05:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix assorted confusion about parameter names.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- CREATE_FUNCTION_SQL\n--\n-- Assorted tests using SQL-language functions\n--\n\n-- All objects made in this test are in temp_func_test schema\n\nCREATE USER regress_unpriv_user;\n",
+   "\nCREATE SCHEMA temp_func_test;\n",
+   "GRANT ALL ON SCHEMA temp_func_test TO public;\n",
+   "\nSET search_path TO temp_func_test, public;\n",
+   "\n--\n-- Make sanity checks on the pg_proc entries created by CREATE FUNCTION\n--\n\n--\n-- ARGUMENT and RETURN TYPES\n--\nCREATE FUNCTION functest_A_1(text, date) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 = ''abcd'' AND $2 > ''2001-01-01''';\n",
+   "CREATE FUNCTION functest_A_2(text[]) RETURNS int LANGUAGE 'sql'\n       AS 'SELECT $1[1]::int';\n",
+   "CREATE FUNCTION functest_A_3() RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT false';\n",
+   "SELECT proname, prorettype::regtype, proargtypes::regtype[] FROM pg_proc\n       WHERE oid in ('functest_A_1'::regproc,\n                     'functest_A_2'::regproc,\n                     'functest_A_3'::regproc) ORDER BY proname;\n",
+   "\nSELECT functest_A_1('abcd', '2020-01-01');\n",
+   "SELECT functest_A_2(ARRAY['1', '2', '3']);\n",
+   "SELECT functest_A_3();\n",
+   "\n-- pseudo-types are rejected as parameter types, output parameters included\nCREATE FUNCTION functest_A_4(x \"any\") RETURNS int LANGUAGE 'sql'\n       AS 'SELECT 1';\n",
+   "CREATE FUNCTION functest_A_5(OUT a \"any\", OUT b int) LANGUAGE 'sql'\n       AS 'SELECT 1, 2';\n",
+   "CREATE FUNCTION functest_A_6() RETURNS TABLE(a \"any\", b int) LANGUAGE 'sql'\n       AS 'SELECT 1, 2';\n",
+   "-- the check does not depend on the function body being validated\nSET check_function_bodies = off;\n",
+   "CREATE FUNCTION functest_A_7(OUT a cstring, OUT b int) LANGUAGE 'sql'\n       AS 'SELECT ''x'', 2';\n",
+   "RESET check_function_bodies;\n",
+   "\n-- polymorphic parameters and record/record[] output columns are allowed\nCREATE FUNCTION functest_A_8(x anyelement, OUT a anyelement, OUT b int)\n       LANGUAGE 'sql' AS 'SELECT $1, 2';\n",
+   "SELECT * FROM functest_A_8(42);\n",
+   "CREATE FUNCTION functest_A_9(OUT a record, OUT b int) LANGUAGE 'sql'\n       AS 'SELECT ROW(1, 2), 3';\n",
+   "SELECT * FROM functest_A_9();\n",
+   "CREATE FUNCTION functest_A_10(OUT a record[], OUT b int) LANGUAGE 'sql'\n       AS 'SELECT ARRAY[ROW(1, 2)], 3';\n",
+   "SELECT * FROM functest_A_10();\n",
+   "-- record is accepted as an output column type, but, unlike in PL/pgSQL, it is\n-- rejected as an input parameter type, for historical reasons\nCREATE FUNCTION functest_A_11(x record) RETURNS int LANGUAGE 'sql'\n       AS 'SELECT 1';\n",
+   "\n--\n-- IMMUTABLE | STABLE | VOLATILE\n--\nCREATE FUNCTION functest_B_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+   "CREATE FUNCTION functest_B_2(int) RETURNS bool LANGUAGE 'sql'\n       IMMUTABLE AS 'SELECT $1 > 0';\n",
+   "CREATE FUNCTION functest_B_3(int) RETURNS bool LANGUAGE 'sql'\n       STABLE AS 'SELECT $1 = 0';\n",
+   "CREATE FUNCTION functest_B_4(int) RETURNS bool LANGUAGE 'sql'\n       VOLATILE AS 'SELECT $1 < 0';\n",
+   "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_B_2(int) VOLATILE;\n",
+   "ALTER FUNCTION functest_B_3(int) COST 100;\t-- unrelated change, no effect\n",
+   "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n",
+   "\n--\n-- SECURITY DEFINER | INVOKER\n--\nCREATE FUNCTION functest_C_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+   "CREATE FUNCTION functest_C_2(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY DEFINER AS 'SELECT $1 = 0';\n",
+   "CREATE FUNCTION functest_C_3(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY INVOKER AS 'SELECT $1 < 0';\n",
+   "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_C_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+   "ALTER FUNCTION functest_C_2(int) SECURITY INVOKER;\n",
+   "ALTER FUNCTION functest_C_3(int) SECURITY DEFINER;\n",
+   "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n",
+   "\n--\n-- LEAKPROOF\n--\nCREATE FUNCTION functest_E_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 100';\n",
+   "CREATE FUNCTION functest_E_2(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 > 100';\n",
+   "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_E_1(int) LEAKPROOF;\n",
+   "ALTER FUNCTION functest_E_2(int) STABLE;\t-- unrelated change, no effect\n",
+   "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_E_2(int) NOT LEAKPROOF;\t-- remove leakproof attribute\n",
+   "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "\n-- it takes superuser privilege to turn on leakproof, but not to turn off\nALTER FUNCTION functest_E_1(int) OWNER TO regress_unpriv_user;\n",
+   "ALTER FUNCTION functest_E_2(int) OWNER TO regress_unpriv_user;\n",
+   "\nSET SESSION AUTHORIZATION regress_unpriv_user;\n",
+   "SET search_path TO temp_func_test, public;\n",
+   "ALTER FUNCTION functest_E_1(int) NOT LEAKPROOF;\n",
+   "ALTER FUNCTION functest_E_2(int) LEAKPROOF;\n",
+   "\nCREATE FUNCTION functest_E_3(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 < 200';\t-- fail\n",
+   "\nRESET SESSION AUTHORIZATION;\n",
+   "\n--\n-- CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT\n--\nCREATE FUNCTION functest_F_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 50';\n",
+   "CREATE FUNCTION functest_F_2(int) RETURNS bool LANGUAGE 'sql'\n       CALLED ON NULL INPUT AS 'SELECT $1 = 50';\n",
+   "CREATE FUNCTION functest_F_3(int) RETURNS bool LANGUAGE 'sql'\n       RETURNS NULL ON NULL INPUT AS 'SELECT $1 < 50';\n",
+   "CREATE FUNCTION functest_F_4(int) RETURNS bool LANGUAGE 'sql'\n       STRICT AS 'SELECT $1 = 50';\n",
+   "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n",
+   "\nALTER FUNCTION functest_F_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+   "ALTER FUNCTION functest_F_2(int) STRICT;\n",
+   "ALTER FUNCTION functest_F_3(int) CALLED ON NULL INPUT;\n",
+   "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n",
+   "\n\n-- pg_get_functiondef tests\n\nSELECT pg_get_functiondef('functest_A_1'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_B_3'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_C_3'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_F_2'::regproc);\n",
+   "\n\n--\n-- SQL-standard body\n--\nCREATE FUNCTION functest_S_1(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN a = 'abcd' AND b > '2001-01-01';\n",
+   "CREATE FUNCTION functest_S_2(a text[]) RETURNS int\n    RETURN a[1]::int;\n",
+   "CREATE FUNCTION functest_S_3() RETURNS boolean\n    RETURN false;\n",
+   "CREATE FUNCTION functest_S_3a() RETURNS boolean\n    BEGIN ATOMIC\n        ;;RETURN false;;\n    END;\n",
+   "\nCREATE FUNCTION functest_S_10(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        SELECT a = 'abcd' AND b > '2001-01-01';\n    END;\n",
+   "\nCREATE FUNCTION functest_S_13() RETURNS boolean\n    BEGIN ATOMIC\n        SELECT 1;\n        SELECT false;\n    END;\n",
+   "\n-- check display of function arguments in sub-SELECT\nCREATE TABLE functest1 (i int);\n",
+   "CREATE FUNCTION functest_S_16(a int, b int) RETURNS void\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        INSERT INTO functest1 SELECT a + $2;\n    END;\n",
+   "\n-- error: duplicate function body\nCREATE FUNCTION functest_S_xxx(x int) RETURNS int\n    LANGUAGE SQL\n    AS $$ SELECT x * 2 $$\n    RETURN x * 3;\n",
+   "\n-- polymorphic arguments not allowed in this form\nCREATE FUNCTION functest_S_xx(x anyarray) RETURNS anyelement\n    LANGUAGE SQL\n    RETURN x[1];\n",
+   "\n-- check reporting of parse-analysis errors\nCREATE FUNCTION functest_S_xx(x date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN x > 1;\n",
+   "\n-- tricky parsing\nCREATE FUNCTION functest_S_15(x int) RETURNS boolean\nLANGUAGE SQL\nBEGIN ATOMIC\n    select case when x % 2 = 0 then true else false end;\nEND;\n",
+   "\nSELECT functest_S_1('abcd', '2020-01-01');\n",
+   "SELECT functest_S_2(ARRAY['1', '2', '3']);\n",
+   "SELECT functest_S_3();\n",
+   "\nSELECT functest_S_10('abcd', '2020-01-01');\n",
+   "SELECT functest_S_13();\n",
+   "\nSELECT pg_get_functiondef('functest_S_1'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_2'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_3'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_3a'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_10'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_13'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_15'::regproc);\n",
+   "SELECT pg_get_functiondef('functest_S_16'::regproc);\n",
+   "\nDROP TABLE functest1 CASCADE;\n",
+   "\n-- check cases with OUT parameters before IN ones\n\nCREATE FUNCTION functest_out_point(OUT p point, x float8, y float8)\nLANGUAGE sql AS $$ select point(x,y); $$;\n",
+   "\nSELECT functest_out_point(11,22);\n",
+   "\nCREATE FUNCTION functest_out_point2(OUT p point, float8, y float8)\nLANGUAGE sql AS $$ select point($1,y); $$;\n",
+   "\nSELECT functest_out_point2(11,22);\n",
+   "\nCREATE FUNCTION functest_out_point_sql(OUT p point, x float8, y float8)\nBEGIN ATOMIC SELECT point(x,y); END;\n",
+   "\nSELECT functest_out_point_sql(11,22);\n",
+   "\nSELECT pg_get_functiondef('functest_out_point_sql'::regproc);\n",
+   "\nCREATE FUNCTION functest_out_point2_sql(OUT p point, float8, y float8)\nBEGIN ATOMIC SELECT point($1,y); END;\n",
+   "\nSELECT functest_out_point2_sql(11,22);\n",
+   "\nSELECT pg_get_functiondef('functest_out_point2_sql'::regproc);\n",
+   "\nCREATE FUNCTION functest_out_error(OUT p point, x float8, y float8)\nLANGUAGE sql AS $$ select point(p,x); $$;\n",
+   "\nCREATE FUNCTION functest_out_error_sql(OUT p point, x float8, y float8)\nBEGIN ATOMIC SELECT point(p,x); END;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "create_function_sql"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- CREATE_FUNCTION_SQL\n--\n-- Assorted tests using SQL-language functions\n--\n-- All objects made in this test are in temp_func_test schema\nCREATE USER regress_unpriv_user;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE SCHEMA temp_func_test;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "GRANT ALL ON SCHEMA temp_func_test TO public;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SET search_path TO temp_func_test, public;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "--\n-- Make sanity checks on the pg_proc entries created by CREATE FUNCTION\n--\n--\n-- ARGUMENT and RETURN TYPES\n--\nCREATE FUNCTION functest_A_1(text, date) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 = ''abcd'' AND $2 > ''2001-01-01''';\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE FUNCTION functest_A_2(text[]) RETURNS int LANGUAGE 'sql'\n       AS 'SELECT $1[1]::int';\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE FUNCTION functest_A_3() RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT false';\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT proname, prorettype::regtype, proargtypes::regtype[] FROM pg_proc\n       WHERE oid in ('functest_A_1'::regproc,\n                     'functest_A_2'::regproc,\n                     'functest_A_3'::regproc) ORDER BY proname;\n   proname    | prorettype |    proargtypes    \n--------------+------------+-------------------\n functest_a_1 | boolean    | [0:1]={text,date}\n functest_a_2 | integer    | [0:0]={text[]}\n functest_a_3 | boolean    | {}\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT functest_A_1('abcd', '2020-01-01');\n functest_a_1 \n--------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SELECT functest_A_2(ARRAY['1', '2', '3']);\n functest_a_2 \n--------------\n            1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT functest_A_3();\n functest_a_3 \n--------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- pseudo-types are rejected as parameter types, output parameters included\nCREATE FUNCTION functest_A_4(x \"any\") RETURNS int LANGUAGE 'sql'\n       AS 'SELECT 1';\nERROR:  SQL functions cannot have arguments of type \"any\"\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "CREATE FUNCTION functest_A_5(OUT a \"any\", OUT b int) LANGUAGE 'sql'\n       AS 'SELECT 1, 2';\nERROR:  SQL functions cannot have arguments of type \"any\"\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "CREATE FUNCTION functest_A_6() RETURNS TABLE(a \"any\", b int) LANGUAGE 'sql'\n       AS 'SELECT 1, 2';\nERROR:  SQL functions cannot have arguments of type \"any\"\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- the check does not depend on the function body being validated\nSET check_function_bodies = off;\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "CREATE FUNCTION functest_A_7(OUT a cstring, OUT b int) LANGUAGE 'sql'\n       AS 'SELECT ''x'', 2';\nERROR:  SQL functions cannot have arguments of type cstring\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "RESET check_function_bodies;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- polymorphic parameters and record/record[] output columns are allowed\nCREATE FUNCTION functest_A_8(x anyelement, OUT a anyelement, OUT b int)\n       LANGUAGE 'sql' AS 'SELECT $1, 2';\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT * FROM functest_A_8(42);\n a  | b \n----+---\n 42 | 2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "CREATE FUNCTION functest_A_9(OUT a record, OUT b int) LANGUAGE 'sql'\n       AS 'SELECT ROW(1, 2), 3';\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT * FROM functest_A_9();\n   a   | b \n-------+---\n (1,2) | 3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "CREATE FUNCTION functest_A_10(OUT a record[], OUT b int) LANGUAGE 'sql'\n       AS 'SELECT ARRAY[ROW(1, 2)], 3';\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT * FROM functest_A_10();\n     a     | b \n-----------+---\n {\"(1,2)\"} | 3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- record is accepted as an output column type, but, unlike in PL/pgSQL, it is\n-- rejected as an input parameter type, for historical reasons\nCREATE FUNCTION functest_A_11(x record) RETURNS int LANGUAGE 'sql'\n       AS 'SELECT 1';\nERROR:  SQL functions cannot have arguments of type record\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "--\n-- IMMUTABLE | STABLE | VOLATILE\n--\nCREATE FUNCTION functest_B_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "CREATE FUNCTION functest_B_2(int) RETURNS bool LANGUAGE 'sql'\n       IMMUTABLE AS 'SELECT $1 > 0';\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "CREATE FUNCTION functest_B_3(int) RETURNS bool LANGUAGE 'sql'\n       STABLE AS 'SELECT $1 = 0';\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "CREATE FUNCTION functest_B_4(int) RETURNS bool LANGUAGE 'sql'\n       VOLATILE AS 'SELECT $1 < 0';\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n   proname    | provolatile \n--------------+-------------\n functest_b_1 | v\n functest_b_2 | i\n functest_b_3 | s\n functest_b_4 | v\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "ALTER FUNCTION functest_B_2(int) VOLATILE;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "ALTER FUNCTION functest_B_3(int) COST 100;\t-- unrelated change, no effect\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n   proname    | provolatile \n--------------+-------------\n functest_b_1 | v\n functest_b_2 | v\n functest_b_3 | s\n functest_b_4 | v\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "--\n-- SECURITY DEFINER | INVOKER\n--\nCREATE FUNCTION functest_C_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "CREATE FUNCTION functest_C_2(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY DEFINER AS 'SELECT $1 = 0';\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "CREATE FUNCTION functest_C_3(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY INVOKER AS 'SELECT $1 < 0';\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n   proname    | prosecdef \n--------------+-----------\n functest_c_1 | f\n functest_c_2 | t\n functest_c_3 | f\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "ALTER FUNCTION functest_C_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "ALTER FUNCTION functest_C_2(int) SECURITY INVOKER;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "ALTER FUNCTION functest_C_3(int) SECURITY DEFINER;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n   proname    | prosecdef \n--------------+-----------\n functest_c_1 | f\n functest_c_2 | f\n functest_c_3 | t\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "--\n-- LEAKPROOF\n--\nCREATE FUNCTION functest_E_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 100';\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "CREATE FUNCTION functest_E_2(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 > 100';\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n   proname    | proleakproof \n--------------+--------------\n functest_e_1 | f\n functest_e_2 | t\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "ALTER FUNCTION functest_E_1(int) LEAKPROOF;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "ALTER FUNCTION functest_E_2(int) STABLE;\t-- unrelated change, no effect\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n   proname    | proleakproof \n--------------+--------------\n functest_e_1 | t\n functest_e_2 | t\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "ALTER FUNCTION functest_E_2(int) NOT LEAKPROOF;\t-- remove leakproof attribute\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n   proname    | proleakproof \n--------------+--------------\n functest_e_1 | t\n functest_e_2 | f\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "-- it takes superuser privilege to turn on leakproof, but not to turn off\nALTER FUNCTION functest_E_1(int) OWNER TO regress_unpriv_user;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "ALTER FUNCTION functest_E_2(int) OWNER TO regress_unpriv_user;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SET SESSION AUTHORIZATION regress_unpriv_user;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SET search_path TO temp_func_test, public;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "ALTER FUNCTION functest_E_1(int) NOT LEAKPROOF;\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "ALTER FUNCTION functest_E_2(int) LEAKPROOF;\nERROR:  only superuser can define a leakproof function\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "CREATE FUNCTION functest_E_3(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 < 200';\t-- fail\nERROR:  only superuser can define a leakproof function\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "RESET SESSION AUTHORIZATION;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "--\n-- CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT\n--\nCREATE FUNCTION functest_F_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 50';\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "CREATE FUNCTION functest_F_2(int) RETURNS bool LANGUAGE 'sql'\n       CALLED ON NULL INPUT AS 'SELECT $1 = 50';\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "CREATE FUNCTION functest_F_3(int) RETURNS bool LANGUAGE 'sql'\n       RETURNS NULL ON NULL INPUT AS 'SELECT $1 < 50';\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "CREATE FUNCTION functest_F_4(int) RETURNS bool LANGUAGE 'sql'\n       STRICT AS 'SELECT $1 = 50';\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n   proname    | proisstrict \n--------------+-------------\n functest_f_1 | f\n functest_f_2 | f\n functest_f_3 | t\n functest_f_4 | t\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "ALTER FUNCTION functest_F_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "ALTER FUNCTION functest_F_2(int) STRICT;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "ALTER FUNCTION functest_F_3(int) CALLED ON NULL INPUT;\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n   proname    | proisstrict \n--------------+-------------\n functest_f_1 | f\n functest_f_2 | t\n functest_f_3 | f\n functest_f_4 | t\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- pg_get_functiondef tests\nSELECT pg_get_functiondef('functest_A_1'::regproc);\n                         pg_get_functiondef                         \n--------------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_a_1(text, date)+\n  RETURNS boolean                                                  +\n  LANGUAGE sql                                                     +\n AS $function$SELECT $1 = 'abcd' AND $2 > '2001-01-01'$function$   +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "SELECT pg_get_functiondef('functest_B_3'::regproc);\n                       pg_get_functiondef                        \n-----------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_b_3(integer)+\n  RETURNS boolean                                               +\n  LANGUAGE sql                                                  +\n  STABLE                                                        +\n AS $function$SELECT $1 = 0$function$                           +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "SELECT pg_get_functiondef('functest_C_3'::regproc);\n                       pg_get_functiondef                        \n-----------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_c_3(integer)+\n  RETURNS boolean                                               +\n  LANGUAGE sql                                                  +\n  SECURITY DEFINER                                              +\n AS $function$SELECT $1 < 0$function$                           +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "SELECT pg_get_functiondef('functest_F_2'::regproc);\n                       pg_get_functiondef                        \n-----------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_f_2(integer)+\n  RETURNS boolean                                               +\n  LANGUAGE sql                                                  +\n  STRICT                                                        +\n AS $function$SELECT $1 = 50$function$                          +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "--\n-- SQL-standard body\n--\nCREATE FUNCTION functest_S_1(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN a = 'abcd' AND b > '2001-01-01';\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "CREATE FUNCTION functest_S_2(a text[]) RETURNS int\n    RETURN a[1]::int;\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "CREATE FUNCTION functest_S_3() RETURNS boolean\n    RETURN false;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "CREATE FUNCTION functest_S_3a() RETURNS boolean\n    BEGIN ATOMIC\n        ;;RETURN false;;\n    END;\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "CREATE FUNCTION functest_S_10(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        SELECT a = 'abcd' AND b > '2001-01-01';\n    END;\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "CREATE FUNCTION functest_S_13() RETURNS boolean\n    BEGIN ATOMIC\n        SELECT 1;\n        SELECT false;\n    END;\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "-- check display of function arguments in sub-SELECT\nCREATE TABLE functest1 (i int);\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "CREATE FUNCTION functest_S_16(a int, b int) RETURNS void\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        INSERT INTO functest1 SELECT a + $2;\n    END;\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "-- error: duplicate function body\nCREATE FUNCTION functest_S_xxx(x int) RETURNS int\n    LANGUAGE SQL\n    AS $$ SELECT x * 2 $$\n    RETURN x * 3;\nERROR:  duplicate function body specified\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "-- polymorphic arguments not allowed in this form\nCREATE FUNCTION functest_S_xx(x anyarray) RETURNS anyelement\n    LANGUAGE SQL\n    RETURN x[1];\nERROR:  SQL function with unquoted function body cannot have polymorphic arguments\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "-- check reporting of parse-analysis errors\nCREATE FUNCTION functest_S_xx(x date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN x > 1;\nERROR:  operator does not exist: date > integer\nLINE 3:     RETURN x > 1;\n                     ^\nDETAIL:  No operator of that name accepts the given argument types.\nHINT:  You might need to add explicit type casts.\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "-- tricky parsing\nCREATE FUNCTION functest_S_15(x int) RETURNS boolean\nLANGUAGE SQL\nBEGIN ATOMIC\n    select case when x % 2 = 0 then true else false end;\nEND;\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "SELECT functest_S_1('abcd', '2020-01-01');\n functest_s_1 \n--------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "SELECT functest_S_2(ARRAY['1', '2', '3']);\n functest_s_2 \n--------------\n            1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "SELECT functest_S_3();\n functest_s_3 \n--------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "SELECT functest_S_10('abcd', '2020-01-01');\n functest_s_10 \n---------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "SELECT functest_S_13();\n functest_s_13 \n---------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "SELECT pg_get_functiondef('functest_S_1'::regproc);\n                           pg_get_functiondef                           \n------------------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_s_1(a text, b date)+\n  RETURNS boolean                                                      +\n  LANGUAGE sql                                                         +\n RETURN ((a = 'abcd'::text) AND (b > '01-01-2001'::date))              +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "SELECT pg_get_functiondef('functest_S_2'::regproc);\n                        pg_get_functiondef                        \n------------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_s_2(a text[])+\n  RETURNS integer                                                +\n  LANGUAGE sql                                                   +\n RETURN ((a)[1])::integer                                        +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "SELECT pg_get_functiondef('functest_S_3'::regproc);\n                    pg_get_functiondef                    \n----------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_s_3()+\n  RETURNS boolean                                        +\n  LANGUAGE sql                                           +\n RETURN false                                            +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "SELECT pg_get_functiondef('functest_S_3a'::regproc);\n                    pg_get_functiondef                     \n-----------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_s_3a()+\n  RETURNS boolean                                         +\n  LANGUAGE sql                                            +\n BEGIN ATOMIC                                             +\n  RETURN false;                                           +\n END                                                      +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "SELECT pg_get_functiondef('functest_S_10'::regproc);\n                           pg_get_functiondef                            \n-------------------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_s_10(a text, b date)+\n  RETURNS boolean                                                       +\n  LANGUAGE sql                                                          +\n BEGIN ATOMIC                                                           +\n  SELECT ((a = 'abcd'::text) AND (b > '01-01-2001'::date));             +\n END                                                                    +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "SELECT pg_get_functiondef('functest_S_13'::regproc);\n                    pg_get_functiondef                     \n-----------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_s_13()+\n  RETURNS boolean                                         +\n  LANGUAGE sql                                            +\n BEGIN ATOMIC                                             +\n  SELECT 1;                                               +\n  SELECT false;                                           +\n END                                                      +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "SELECT pg_get_functiondef('functest_S_15'::regproc);\n                         pg_get_functiondef                         \n--------------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_s_15(x integer)+\n  RETURNS boolean                                                  +\n  LANGUAGE sql                                                     +\n BEGIN ATOMIC                                                      +\n  SELECT                                                           +\n          CASE                                                     +\n              WHEN ((x % 2) = 0) THEN true                         +\n              ELSE false                                           +\n          END AS \"case\";                                           +\n END                                                               +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "SELECT pg_get_functiondef('functest_S_16'::regproc);\n                              pg_get_functiondef                               \n-------------------------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_s_16(a integer, b integer)+\n  RETURNS void                                                                +\n  LANGUAGE sql                                                                +\n BEGIN ATOMIC                                                                 +\n  INSERT INTO functest1 (i)  SELECT (functest_s_16.a + functest_s_16.b);      +\n END                                                                          +\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "DROP TABLE functest1 CASCADE;\nNOTICE:  drop cascades to function functest_s_16(integer,integer)\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "-- check cases with OUT parameters before IN ones\nCREATE FUNCTION functest_out_point(OUT p point, x float8, y float8)\nLANGUAGE sql AS $$ select point(x,y); $$;\n",
+    "judged": true
+   },
+   {
+    "step": 96,
+    "expected": "SELECT functest_out_point(11,22);\n functest_out_point \n--------------------\n (11,22)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 97,
+    "expected": "CREATE FUNCTION functest_out_point2(OUT p point, float8, y float8)\nLANGUAGE sql AS $$ select point($1,y); $$;\n",
+    "judged": true
+   },
+   {
+    "step": 98,
+    "expected": "SELECT functest_out_point2(11,22);\n functest_out_point2 \n---------------------\n (11,22)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 99,
+    "expected": "CREATE FUNCTION functest_out_point_sql(OUT p point, x float8, y float8)\nBEGIN ATOMIC SELECT point(x,y); END;\n",
+    "judged": true
+   },
+   {
+    "step": 100,
+    "expected": "SELECT functest_out_point_sql(11,22);\n functest_out_point_sql \n------------------------\n (11,22)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 101,
+    "expected": "SELECT pg_get_functiondef('functest_out_point_sql'::regproc);\n                                                  pg_get_functiondef                                                   \n-----------------------------------------------------------------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_out_point_sql(OUT p point, x double precision, y double precision)+\n  RETURNS point                                                                                                       +\n  LANGUAGE sql                                                                                                        +\n BEGIN ATOMIC                                                                                                         +\n  SELECT point(x, y) AS point;                                                                                        +\n END                                                                                                                  +\n \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 102,
+    "expected": "CREATE FUNCTION functest_out_point2_sql(OUT p point, float8, y float8)\nBEGIN ATOMIC SELECT point($1,y); END;\n",
+    "judged": true
+   },
+   {
+    "step": 103,
+    "expected": "SELECT functest_out_point2_sql(11,22);\n functest_out_point2_sql \n-------------------------\n (11,22)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 104,
+    "expected": "SELECT pg_get_functiondef('functest_out_point2_sql'::regproc);\n                                                  pg_get_functiondef                                                  \n----------------------------------------------------------------------------------------------------------------------\n CREATE OR REPLACE FUNCTION temp_func_test.functest_out_point2_sql(OUT p point, double precision, y double precision)+\n  RETURNS point                                                                                                      +\n  LANGUAGE sql                                                                                                       +\n BEGIN ATOMIC                                                                                                        +\n  SELECT point($1, y) AS point;                                                                                      +\n END                                                                                                                 +\n \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 105,
+    "expected": "CREATE FUNCTION functest_out_error(OUT p point, x float8, y float8)\nLANGUAGE sql AS $$ select point(p,x); $$;\nERROR:  column \"p\" does not exist\nLINE 2: LANGUAGE sql AS $$ select point(p,x); $$;\n                                        ^\n",
+    "judged": true
+   },
+   {
+    "step": 106,
+    "expected": "CREATE FUNCTION functest_out_error_sql(OUT p point, x float8, y float8)\nBEGIN ATOMIC SELECT point(p,x); END;\nERROR:  column \"p\" does not exist\nLINE 2: BEGIN ATOMIC SELECT point(p,x); END;\n                                  ^\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "8e27c9261c9dd6127e16ced998d37ed7a8cb2b7d",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- CREATE_FUNCTION_SQL\n--\n-- Assorted tests using SQL-language functions\n--\n\n-- All objects made in this test are in temp_func_test schema\n\nCREATE USER regress_unpriv_user;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE SCHEMA temp_func_test;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "GRANT ALL ON SCHEMA temp_func_test TO public;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSET search_path TO temp_func_test, public;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n--\n-- Make sanity checks on the pg_proc entries created by CREATE FUNCTION\n--\n\n--\n-- ARGUMENT and RETURN TYPES\n--\nCREATE FUNCTION functest_A_1(text, date) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 = ''abcd'' AND $2 > ''2001-01-01''';\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE FUNCTION functest_A_2(text[]) RETURNS int LANGUAGE 'sql'\n       AS 'SELECT $1[1]::int';\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE FUNCTION functest_A_3() RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT false';\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SELECT proname, prorettype::regtype, proargtypes::regtype[] FROM pg_proc\n       WHERE oid in ('functest_A_1'::regproc,\n                     'functest_A_2'::regproc,\n                     'functest_A_3'::regproc) ORDER BY proname;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nSELECT functest_A_1('abcd', '2020-01-01');\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "SELECT functest_A_2(ARRAY['1', '2', '3']);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "SELECT functest_A_3();\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- pseudo-types are rejected as parameter types, output parameters included\nCREATE FUNCTION functest_A_4(x \"any\") RETURNS int LANGUAGE 'sql'\n       AS 'SELECT 1';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE FUNCTION functest_A_5(OUT a \"any\", OUT b int) LANGUAGE 'sql'\n       AS 'SELECT 1, 2';\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "CREATE FUNCTION functest_A_6() RETURNS TABLE(a \"any\", b int) LANGUAGE 'sql'\n       AS 'SELECT 1, 2';\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "-- the check does not depend on the function body being validated\nSET check_function_bodies = off;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "CREATE FUNCTION functest_A_7(OUT a cstring, OUT b int) LANGUAGE 'sql'\n       AS 'SELECT ''x'', 2';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "RESET check_function_bodies;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- polymorphic parameters and record/record[] output columns are allowed\nCREATE FUNCTION functest_A_8(x anyelement, OUT a anyelement, OUT b int)\n       LANGUAGE 'sql' AS 'SELECT $1, 2';\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT * FROM functest_A_8(42);\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "CREATE FUNCTION functest_A_9(OUT a record, OUT b int) LANGUAGE 'sql'\n       AS 'SELECT ROW(1, 2), 3';\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT * FROM functest_A_9();\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "CREATE FUNCTION functest_A_10(OUT a record[], OUT b int) LANGUAGE 'sql'\n       AS 'SELECT ARRAY[ROW(1, 2)], 3';\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "SELECT * FROM functest_A_10();\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "-- record is accepted as an output column type, but, unlike in PL/pgSQL, it is\n-- rejected as an input parameter type, for historical reasons\nCREATE FUNCTION functest_A_11(x record) RETURNS int LANGUAGE 'sql'\n       AS 'SELECT 1';\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\n--\n-- IMMUTABLE | STABLE | VOLATILE\n--\nCREATE FUNCTION functest_B_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "CREATE FUNCTION functest_B_2(int) RETURNS bool LANGUAGE 'sql'\n       IMMUTABLE AS 'SELECT $1 > 0';\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "CREATE FUNCTION functest_B_3(int) RETURNS bool LANGUAGE 'sql'\n       STABLE AS 'SELECT $1 = 0';\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "CREATE FUNCTION functest_B_4(int) RETURNS bool LANGUAGE 'sql'\n       VOLATILE AS 'SELECT $1 < 0';\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nALTER FUNCTION functest_B_2(int) VOLATILE;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "ALTER FUNCTION functest_B_3(int) COST 100;\t-- unrelated change, no effect\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT proname, provolatile FROM pg_proc\n       WHERE oid in ('functest_B_1'::regproc,\n                     'functest_B_2'::regproc,\n                     'functest_B_3'::regproc,\n\t\t     'functest_B_4'::regproc) ORDER BY proname;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n--\n-- SECURITY DEFINER | INVOKER\n--\nCREATE FUNCTION functest_C_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 0';\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "CREATE FUNCTION functest_C_2(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY DEFINER AS 'SELECT $1 = 0';\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "CREATE FUNCTION functest_C_3(int) RETURNS bool LANGUAGE 'sql'\n       SECURITY INVOKER AS 'SELECT $1 < 0';\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nALTER FUNCTION functest_C_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "ALTER FUNCTION functest_C_2(int) SECURITY INVOKER;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "ALTER FUNCTION functest_C_3(int) SECURITY DEFINER;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "SELECT proname, prosecdef FROM pg_proc\n       WHERE oid in ('functest_C_1'::regproc,\n                     'functest_C_2'::regproc,\n                     'functest_C_3'::regproc) ORDER BY proname;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\n--\n-- LEAKPROOF\n--\nCREATE FUNCTION functest_E_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 100';\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "CREATE FUNCTION functest_E_2(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 > 100';\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nALTER FUNCTION functest_E_1(int) LEAKPROOF;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "ALTER FUNCTION functest_E_2(int) STABLE;\t-- unrelated change, no effect\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nALTER FUNCTION functest_E_2(int) NOT LEAKPROOF;\t-- remove leakproof attribute\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT proname, proleakproof FROM pg_proc\n       WHERE oid in ('functest_E_1'::regproc,\n                     'functest_E_2'::regproc) ORDER BY proname;\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\n-- it takes superuser privilege to turn on leakproof, but not to turn off\nALTER FUNCTION functest_E_1(int) OWNER TO regress_unpriv_user;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "ALTER FUNCTION functest_E_2(int) OWNER TO regress_unpriv_user;\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nSET SESSION AUTHORIZATION regress_unpriv_user;\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SET search_path TO temp_func_test, public;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "ALTER FUNCTION functest_E_1(int) NOT LEAKPROOF;\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "ALTER FUNCTION functest_E_2(int) LEAKPROOF;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nCREATE FUNCTION functest_E_3(int) RETURNS bool LANGUAGE 'sql'\n       LEAKPROOF AS 'SELECT $1 < 200';\t-- fail\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nRESET SESSION AUTHORIZATION;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n--\n-- CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT\n--\nCREATE FUNCTION functest_F_1(int) RETURNS bool LANGUAGE 'sql'\n       AS 'SELECT $1 > 50';\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "CREATE FUNCTION functest_F_2(int) RETURNS bool LANGUAGE 'sql'\n       CALLED ON NULL INPUT AS 'SELECT $1 = 50';\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "CREATE FUNCTION functest_F_3(int) RETURNS bool LANGUAGE 'sql'\n       RETURNS NULL ON NULL INPUT AS 'SELECT $1 < 50';\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "CREATE FUNCTION functest_F_4(int) RETURNS bool LANGUAGE 'sql'\n       STRICT AS 'SELECT $1 = 50';\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nALTER FUNCTION functest_F_1(int) IMMUTABLE;\t-- unrelated change, no effect\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "ALTER FUNCTION functest_F_2(int) STRICT;\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "ALTER FUNCTION functest_F_3(int) CALLED ON NULL INPUT;\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SELECT proname, proisstrict FROM pg_proc\n       WHERE oid in ('functest_F_1'::regproc,\n                     'functest_F_2'::regproc,\n                     'functest_F_3'::regproc,\n                     'functest_F_4'::regproc) ORDER BY proname;\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n\n-- pg_get_functiondef tests\n\nSELECT pg_get_functiondef('functest_A_1'::regproc);\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "SELECT pg_get_functiondef('functest_B_3'::regproc);\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "SELECT pg_get_functiondef('functest_C_3'::regproc);\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "SELECT pg_get_functiondef('functest_F_2'::regproc);\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\n\n--\n-- SQL-standard body\n--\nCREATE FUNCTION functest_S_1(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN a = 'abcd' AND b > '2001-01-01';\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "CREATE FUNCTION functest_S_2(a text[]) RETURNS int\n    RETURN a[1]::int;\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "CREATE FUNCTION functest_S_3() RETURNS boolean\n    RETURN false;\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "CREATE FUNCTION functest_S_3a() RETURNS boolean\n    BEGIN ATOMIC\n        ;;RETURN false;;\n    END;\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nCREATE FUNCTION functest_S_10(a text, b date) RETURNS boolean\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        SELECT a = 'abcd' AND b > '2001-01-01';\n    END;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\nCREATE FUNCTION functest_S_13() RETURNS boolean\n    BEGIN ATOMIC\n        SELECT 1;\n        SELECT false;\n    END;\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\n-- check display of function arguments in sub-SELECT\nCREATE TABLE functest1 (i int);\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "CREATE FUNCTION functest_S_16(a int, b int) RETURNS void\n    LANGUAGE SQL\n    BEGIN ATOMIC\n        INSERT INTO functest1 SELECT a + $2;\n    END;\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n-- error: duplicate function body\nCREATE FUNCTION functest_S_xxx(x int) RETURNS int\n    LANGUAGE SQL\n    AS $$ SELECT x * 2 $$\n    RETURN x * 3;\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- polymorphic arguments not allowed in this form\nCREATE FUNCTION functest_S_xx(x anyarray) RETURNS anyelement\n    LANGUAGE SQL\n    RETURN x[1];\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\n-- check reporting of parse-analysis errors\nCREATE FUNCTION functest_S_xx(x date) RETURNS boolean\n    LANGUAGE SQL\n    RETURN x > 1;\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n-- tricky parsing\nCREATE FUNCTION functest_S_15(x int) RETURNS boolean\nLANGUAGE SQL\nBEGIN ATOMIC\n    select case when x % 2 = 0 then true else false end;\nEND;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\nSELECT functest_S_1('abcd', '2020-01-01');\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "SELECT functest_S_2(ARRAY['1', '2', '3']);\n",
+   "offset": 243
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT functest_S_3();\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\nSELECT functest_S_10('abcd', '2020-01-01');\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "SELECT functest_S_13();\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\nSELECT pg_get_functiondef('functest_S_1'::regproc);\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "SELECT pg_get_functiondef('functest_S_2'::regproc);\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "SELECT pg_get_functiondef('functest_S_3'::regproc);\n",
+   "offset": 251
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SELECT pg_get_functiondef('functest_S_3a'::regproc);\n",
+   "offset": 252
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SELECT pg_get_functiondef('functest_S_10'::regproc);\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "SELECT pg_get_functiondef('functest_S_13'::regproc);\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "SELECT pg_get_functiondef('functest_S_15'::regproc);\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "SELECT pg_get_functiondef('functest_S_16'::regproc);\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\nDROP TABLE functest1 CASCADE;\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\n-- check cases with OUT parameters before IN ones\n\nCREATE FUNCTION functest_out_point(OUT p point, x float8, y float8)\nLANGUAGE sql AS $$ select point(x,y); $$;\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\nSELECT functest_out_point(11,22);\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "\nCREATE FUNCTION functest_out_point2(OUT p point, float8, y float8)\nLANGUAGE sql AS $$ select point($1,y); $$;\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nSELECT functest_out_point2(11,22);\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\nCREATE FUNCTION functest_out_point_sql(OUT p point, x float8, y float8)\nBEGIN ATOMIC SELECT point(x,y); END;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nSELECT functest_out_point_sql(11,22);\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\nSELECT pg_get_functiondef('functest_out_point_sql'::regproc);\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\nCREATE FUNCTION functest_out_point2_sql(OUT p point, float8, y float8)\nBEGIN ATOMIC SELECT point($1,y); END;\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "\nSELECT functest_out_point2_sql(11,22);\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\nSELECT pg_get_functiondef('functest_out_point2_sql'::regproc);\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "\nCREATE FUNCTION functest_out_error(OUT p point, x float8, y float8)\nLANGUAGE sql AS $$ select point(p,x); $$;\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "\nCREATE FUNCTION functest_out_error_sql(OUT p point, x float8, y float8)\nBEGIN ATOMIC SELECT point(p,x); END;\n",
+   "offset": 288
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/create_function_sql.out\", \"first_judged_line\": 259, \"judged_steps\": [95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 290], \"test_file\": \"src/test/regress/sql/create_function_sql.sql\", \"unechoed_steps\": []}"
+}

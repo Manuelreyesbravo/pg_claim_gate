@@ -1,0 +1,697 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-f062cddafe6b",
+ "source": {
+  "kind": "git",
+  "commit": "f062cddafe6b3dcb6d090111c7cd4afa0c7fa4b3",
+  "date": "2023-09-13T09:34:30+05:30"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix the ALTER SUBSCRIPTION to reflect the change in run_as_owner option.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- SUBSCRIPTION\n--\n\nCREATE ROLE regress_subscription_user LOGIN SUPERUSER;\n",
+   "CREATE ROLE regress_subscription_user2;\n",
+   "CREATE ROLE regress_subscription_user3 IN ROLE pg_create_subscription;\n",
+   "CREATE ROLE regress_subscription_user_dummy LOGIN NOSUPERUSER;\n",
+   "SET SESSION AUTHORIZATION 'regress_subscription_user';\n",
+   "\n-- fail - no publications\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'foo';\n",
+   "\n-- fail - no connection\nCREATE SUBSCRIPTION regress_testsub PUBLICATION foo;\n",
+   "\n-- fail - cannot do CREATE SUBSCRIPTION CREATE SLOT inside transaction block\nBEGIN;\n",
+   "CREATE SUBSCRIPTION regress_testsub CONNECTION 'testconn' PUBLICATION testpub WITH (create_slot);\n",
+   "COMMIT;\n",
+   "\n-- fail - invalid connection string\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'testconn' PUBLICATION testpub;\n",
+   "\n-- fail - duplicate publications\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION foo, testpub, foo WITH (connect = false);\n",
+   "\n-- ok\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false);\n",
+   "\nCOMMENT ON SUBSCRIPTION regress_testsub IS 'test subscription';\n",
+   "SELECT obj_description(s.oid, 'pg_subscription') FROM pg_subscription s;\n",
+   "\n-- Check if the subscription stats are created and stats_reset is updated\n-- by pg_stat_reset_subscription_stats().\nSELECT subname, stats_reset IS NULL stats_reset_is_null FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';\n",
+   "SELECT pg_stat_reset_subscription_stats(oid) FROM pg_subscription WHERE subname = 'regress_testsub';\n",
+   "SELECT subname, stats_reset IS NULL stats_reset_is_null FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';\n",
+   "\n-- Reset the stats again and check if the new reset_stats is updated.\nSELECT stats_reset as prev_stats_reset FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub' \\gset\n",
+   "SELECT pg_stat_reset_subscription_stats(oid) FROM pg_subscription WHERE subname = 'regress_testsub';\n",
+   "SELECT :'prev_stats_reset' < stats_reset FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';\n",
+   "\n-- fail - name already exists\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false);\n",
+   "\n-- fail - must be superuser\nSET SESSION AUTHORIZATION 'regress_subscription_user2';\n",
+   "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION foo WITH (connect = false);\n",
+   "SET SESSION AUTHORIZATION 'regress_subscription_user';\n",
+   "\n-- fail - invalid option combinations\nCREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, copy_data = true);\n",
+   "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, enabled = true);\n",
+   "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, create_slot = true);\n",
+   "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, enabled = true);\n",
+   "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, enabled = false, create_slot = true);\n",
+   "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE);\n",
+   "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, enabled = false);\n",
+   "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, create_slot = false);\n",
+   "\n-- ok - with slot_name = NONE\nCREATE SUBSCRIPTION regress_testsub3 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, connect = false);\n",
+   "-- fail\nALTER SUBSCRIPTION regress_testsub3 ENABLE;\n",
+   "ALTER SUBSCRIPTION regress_testsub3 REFRESH PUBLICATION;\n",
+   "\n-- fail - origin must be either none or any\nCREATE SUBSCRIPTION regress_testsub4 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, connect = false, origin = foo);\n",
+   "\n-- now it works\nCREATE SUBSCRIPTION regress_testsub4 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, connect = false, origin = none);\n",
+   "\\dRs+ regress_testsub4\n",
+   "ALTER SUBSCRIPTION regress_testsub4 SET (origin = any);\n",
+   "\\dRs+ regress_testsub4\n",
+   "\nDROP SUBSCRIPTION regress_testsub3;\n",
+   "DROP SUBSCRIPTION regress_testsub4;\n",
+   "\n-- fail, connection string does not parse\nCREATE SUBSCRIPTION regress_testsub5 CONNECTION 'i_dont_exist=param' PUBLICATION testpub;\n",
+   "\n-- fail, connection string parses, but doesn't work (and does so without\n-- connecting, so this is reliable and safe)\nCREATE SUBSCRIPTION regress_testsub5 CONNECTION 'port=-1' PUBLICATION testpub;\n",
+   "\n-- fail - invalid connection string during ALTER\nALTER SUBSCRIPTION regress_testsub CONNECTION 'foobar';\n",
+   "\n\\dRs+\n",
+   "\nALTER SUBSCRIPTION regress_testsub SET PUBLICATION testpub2, testpub3 WITH (refresh = false);\n",
+   "ALTER SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist2';\n",
+   "ALTER SUBSCRIPTION regress_testsub SET (slot_name = 'newname');\n",
+   "ALTER SUBSCRIPTION regress_testsub SET (password_required = false);\n",
+   "ALTER SUBSCRIPTION regress_testsub SET (run_as_owner = true);\n",
+   "\\dRs+\n",
+   "\nALTER SUBSCRIPTION regress_testsub SET (password_required = true);\n",
+   "ALTER SUBSCRIPTION regress_testsub SET (run_as_owner = false);\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "subscription"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- SUBSCRIPTION\n--\nCREATE ROLE regress_subscription_user LOGIN SUPERUSER;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE ROLE regress_subscription_user2;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE ROLE regress_subscription_user3 IN ROLE pg_create_subscription;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE ROLE regress_subscription_user_dummy LOGIN NOSUPERUSER;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SET SESSION AUTHORIZATION 'regress_subscription_user';\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- fail - no publications\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'foo';\nERROR:  syntax error at or near \";\"\nLINE 1: CREATE SUBSCRIPTION regress_testsub CONNECTION 'foo';\n                                                            ^\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- fail - no connection\nCREATE SUBSCRIPTION regress_testsub PUBLICATION foo;\nERROR:  syntax error at or near \"PUBLICATION\"\nLINE 1: CREATE SUBSCRIPTION regress_testsub PUBLICATION foo;\n                                            ^\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- fail - cannot do CREATE SUBSCRIPTION CREATE SLOT inside transaction block\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE SUBSCRIPTION regress_testsub CONNECTION 'testconn' PUBLICATION testpub WITH (create_slot);\nERROR:  CREATE SUBSCRIPTION ... WITH (create_slot = true) cannot run inside a transaction block\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- fail - invalid connection string\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'testconn' PUBLICATION testpub;\nERROR:  invalid connection string syntax: missing \"=\" after \"testconn\" in connection info string\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- fail - duplicate publications\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION foo, testpub, foo WITH (connect = false);\nERROR:  publication name \"foo\" used more than once\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- ok\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false);\nWARNING:  subscription was created, but is not connected\nHINT:  To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "COMMENT ON SUBSCRIPTION regress_testsub IS 'test subscription';\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT obj_description(s.oid, 'pg_subscription') FROM pg_subscription s;\n  obj_description  \n-------------------\n test subscription\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- Check if the subscription stats are created and stats_reset is updated\n-- by pg_stat_reset_subscription_stats().\nSELECT subname, stats_reset IS NULL stats_reset_is_null FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';\n     subname     | stats_reset_is_null \n-----------------+---------------------\n regress_testsub | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT pg_stat_reset_subscription_stats(oid) FROM pg_subscription WHERE subname = 'regress_testsub';\n pg_stat_reset_subscription_stats \n----------------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT subname, stats_reset IS NULL stats_reset_is_null FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';\n     subname     | stats_reset_is_null \n-----------------+---------------------\n regress_testsub | f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- Reset the stats again and check if the new reset_stats is updated.\nSELECT stats_reset as prev_stats_reset FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub' \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT pg_stat_reset_subscription_stats(oid) FROM pg_subscription WHERE subname = 'regress_testsub';\n pg_stat_reset_subscription_stats \n----------------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT :'prev_stats_reset' < stats_reset FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "-- fail - name already exists\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false);\nERROR:  subscription \"regress_testsub\" already exists\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- fail - must be superuser\nSET SESSION AUTHORIZATION 'regress_subscription_user2';\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION foo WITH (connect = false);\nERROR:  permission denied to create subscription\nDETAIL:  Only roles with privileges of the \"pg_create_subscription\" role may create subscriptions.\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SET SESSION AUTHORIZATION 'regress_subscription_user';\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- fail - invalid option combinations\nCREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, copy_data = true);\nERROR:  connect = false and copy_data = true are mutually exclusive options\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, enabled = true);\nERROR:  connect = false and enabled = true are mutually exclusive options\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, create_slot = true);\nERROR:  connect = false and create_slot = true are mutually exclusive options\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, enabled = true);\nERROR:  slot_name = NONE and enabled = true are mutually exclusive options\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, enabled = false, create_slot = true);\nERROR:  slot_name = NONE and create_slot = true are mutually exclusive options\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE);\nERROR:  subscription with slot_name = NONE must also set enabled = false\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, enabled = false);\nERROR:  subscription with slot_name = NONE must also set create_slot = false\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, create_slot = false);\nERROR:  subscription with slot_name = NONE must also set enabled = false\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- ok - with slot_name = NONE\nCREATE SUBSCRIPTION regress_testsub3 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, connect = false);\nWARNING:  subscription was created, but is not connected\nHINT:  To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- fail\nALTER SUBSCRIPTION regress_testsub3 ENABLE;\nERROR:  cannot enable subscription that does not have a slot name\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "ALTER SUBSCRIPTION regress_testsub3 REFRESH PUBLICATION;\nERROR:  ALTER SUBSCRIPTION ... REFRESH is not allowed for disabled subscriptions\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- fail - origin must be either none or any\nCREATE SUBSCRIPTION regress_testsub4 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, connect = false, origin = foo);\nERROR:  unrecognized origin value: \"foo\"\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- now it works\nCREATE SUBSCRIPTION regress_testsub4 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, connect = false, origin = none);\nWARNING:  subscription was created, but is not connected\nHINT:  To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "\\dRs+ regress_testsub4\n                                                                                                           List of subscriptions\n       Name       |           Owner           | Enabled | Publication | Binary | Streaming | Two-phase commit | Disable on error | Origin | Password required | Run as owner? | Synchronous commit |          Conninfo           | Skip LSN \n------------------+---------------------------+---------+-------------+--------+-----------+------------------+------------------+--------+-------------------+---------------+--------------------+-----------------------------+----------\n regress_testsub4 | regress_subscription_user | f       | {testpub}   | f      | off       | d                | f                | none   | t                 | f             | off                | dbname=regress_doesnotexist | 0/0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "ALTER SUBSCRIPTION regress_testsub4 SET (origin = any);\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "\\dRs+ regress_testsub4\n                                                                                                           List of subscriptions\n       Name       |           Owner           | Enabled | Publication | Binary | Streaming | Two-phase commit | Disable on error | Origin | Password required | Run as owner? | Synchronous commit |          Conninfo           | Skip LSN \n------------------+---------------------------+---------+-------------+--------+-----------+------------------+------------------+--------+-------------------+---------------+--------------------+-----------------------------+----------\n regress_testsub4 | regress_subscription_user | f       | {testpub}   | f      | off       | d                | f                | any    | t                 | f             | off                | dbname=regress_doesnotexist | 0/0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "DROP SUBSCRIPTION regress_testsub3;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "DROP SUBSCRIPTION regress_testsub4;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "-- fail, connection string does not parse\nCREATE SUBSCRIPTION regress_testsub5 CONNECTION 'i_dont_exist=param' PUBLICATION testpub;\nERROR:  invalid connection string syntax: invalid connection option \"i_dont_exist\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- fail, connection string parses, but doesn't work (and does so without\n-- connecting, so this is reliable and safe)\nCREATE SUBSCRIPTION regress_testsub5 CONNECTION 'port=-1' PUBLICATION testpub;\nERROR:  could not connect to the publisher: invalid port number: \"-1\"\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- fail - invalid connection string during ALTER\nALTER SUBSCRIPTION regress_testsub CONNECTION 'foobar';\nERROR:  invalid connection string syntax: missing \"=\" after \"foobar\" in connection info string\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "\\dRs+\n                                                                                                           List of subscriptions\n      Name       |           Owner           | Enabled | Publication | Binary | Streaming | Two-phase commit | Disable on error | Origin | Password required | Run as owner? | Synchronous commit |          Conninfo           | Skip LSN \n-----------------+---------------------------+---------+-------------+--------+-----------+------------------+------------------+--------+-------------------+---------------+--------------------+-----------------------------+----------\n regress_testsub | regress_subscription_user | f       | {testpub}   | f      | off       | d                | f                | any    | t                 | f             | off                | dbname=regress_doesnotexist | 0/0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "ALTER SUBSCRIPTION regress_testsub SET PUBLICATION testpub2, testpub3 WITH (refresh = false);\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "ALTER SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist2';\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "ALTER SUBSCRIPTION regress_testsub SET (slot_name = 'newname');\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "ALTER SUBSCRIPTION regress_testsub SET (password_required = false);\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "ALTER SUBSCRIPTION regress_testsub SET (run_as_owner = true);\n",
+    "judged": true
+   },
+   {
+    "step": 52,
+    "expected": "\\dRs+\n                                                                                                               List of subscriptions\n      Name       |           Owner           | Enabled |     Publication     | Binary | Streaming | Two-phase commit | Disable on error | Origin | Password required | Run as owner? | Synchronous commit |           Conninfo           | Skip LSN \n-----------------+---------------------------+---------+---------------------+--------+-----------+------------------+------------------+--------+-------------------+---------------+--------------------+------------------------------+----------\n regress_testsub | regress_subscription_user | f       | {testpub2,testpub3} | f      | off       | d                | f                | any    | f                 | t             | off                | dbname=regress_doesnotexist2 | 0/0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "ALTER SUBSCRIPTION regress_testsub SET (password_required = true);\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "ALTER SUBSCRIPTION regress_testsub SET (run_as_owner = false);\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "f062cddafe6b3dcb6d090111c7cd4afa0c7fa4b3",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- SUBSCRIPTION\n--\n\nCREATE ROLE regress_subscription_user LOGIN SUPERUSER;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "CREATE ROLE regress_subscription_user2;\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE ROLE regress_subscription_user3 IN ROLE pg_create_subscription;\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "CREATE ROLE regress_subscription_user_dummy LOGIN NOSUPERUSER;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "SET SESSION AUTHORIZATION 'regress_subscription_user';\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- fail - no publications\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'foo';\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- fail - no connection\nCREATE SUBSCRIPTION regress_testsub PUBLICATION foo;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- fail - cannot do CREATE SUBSCRIPTION CREATE SLOT inside transaction block\nBEGIN;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE SUBSCRIPTION regress_testsub CONNECTION 'testconn' PUBLICATION testpub WITH (create_slot);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "COMMIT;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- fail - invalid connection string\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'testconn' PUBLICATION testpub;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- fail - duplicate publications\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION foo, testpub, foo WITH (connect = false);\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- ok\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false);\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nCOMMENT ON SUBSCRIPTION regress_testsub IS 'test subscription';\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT obj_description(s.oid, 'pg_subscription') FROM pg_subscription s;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- Check if the subscription stats are created and stats_reset is updated\n-- by pg_stat_reset_subscription_stats().\nSELECT subname, stats_reset IS NULL stats_reset_is_null FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT pg_stat_reset_subscription_stats(oid) FROM pg_subscription WHERE subname = 'regress_testsub';\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT subname, stats_reset IS NULL stats_reset_is_null FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- Reset the stats again and check if the new reset_stats is updated.\nSELECT stats_reset as prev_stats_reset FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub' \\gset\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT pg_stat_reset_subscription_stats(oid) FROM pg_subscription WHERE subname = 'regress_testsub';\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "SELECT :'prev_stats_reset' < stats_reset FROM pg_stat_subscription_stats WHERE subname = 'regress_testsub';\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n-- fail - name already exists\nCREATE SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false);\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- fail - must be superuser\nSET SESSION AUTHORIZATION 'regress_subscription_user2';\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION foo WITH (connect = false);\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SET SESSION AUTHORIZATION 'regress_subscription_user';\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- fail - invalid option combinations\nCREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, copy_data = true);\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, enabled = true);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (connect = false, create_slot = true);\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, enabled = true);\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, enabled = false, create_slot = true);\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE);\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, enabled = false);\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "CREATE SUBSCRIPTION regress_testsub2 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, create_slot = false);\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\n-- ok - with slot_name = NONE\nCREATE SUBSCRIPTION regress_testsub3 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, connect = false);\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "-- fail\nALTER SUBSCRIPTION regress_testsub3 ENABLE;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "ALTER SUBSCRIPTION regress_testsub3 REFRESH PUBLICATION;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n-- fail - origin must be either none or any\nCREATE SUBSCRIPTION regress_testsub4 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, connect = false, origin = foo);\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- now it works\nCREATE SUBSCRIPTION regress_testsub4 CONNECTION 'dbname=regress_doesnotexist' PUBLICATION testpub WITH (slot_name = NONE, connect = false, origin = none);\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\\dRs+ regress_testsub4\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "ALTER SUBSCRIPTION regress_testsub4 SET (origin = any);\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\\dRs+ regress_testsub4\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nDROP SUBSCRIPTION regress_testsub3;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "DROP SUBSCRIPTION regress_testsub4;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\n-- fail, connection string does not parse\nCREATE SUBSCRIPTION regress_testsub5 CONNECTION 'i_dont_exist=param' PUBLICATION testpub;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- fail, connection string parses, but doesn't work (and does so without\n-- connecting, so this is reliable and safe)\nCREATE SUBSCRIPTION regress_testsub5 CONNECTION 'port=-1' PUBLICATION testpub;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- fail - invalid connection string during ALTER\nALTER SUBSCRIPTION regress_testsub CONNECTION 'foobar';\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n\\dRs+\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nALTER SUBSCRIPTION regress_testsub SET PUBLICATION testpub2, testpub3 WITH (refresh = false);\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "ALTER SUBSCRIPTION regress_testsub CONNECTION 'dbname=regress_doesnotexist2';\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "ALTER SUBSCRIPTION regress_testsub SET (slot_name = 'newname');\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "ALTER SUBSCRIPTION regress_testsub SET (password_required = false);\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "ALTER SUBSCRIPTION regress_testsub SET (run_as_owner = true);\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\\dRs+\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nALTER SUBSCRIPTION regress_testsub SET (password_required = true);\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "ALTER SUBSCRIPTION regress_testsub SET (run_as_owner = false);\n",
+   "offset": 101
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/subscription.out\", \"first_judged_line\": 97, \"judged_steps\": [51, 54], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"psql_variable\", \"set\"], \"setup_files\": [], \"steps_lines\": [1, 101], \"test_file\": \"src/test/regress/sql/subscription.sql\", \"unechoed_steps\": []}"
+}

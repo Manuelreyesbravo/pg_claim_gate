@@ -1,0 +1,2917 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-0b0f5c5af11b",
+ "source": {
+  "kind": "git",
+  "commit": "0b0f5c5af11b868c15ae2f80010e351f04a6b2e5",
+  "date": "2026-11-09T06:20:32-08:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Forbid ALTERing column type by default when other objects depend on it",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Test altering a column / attribute type, when the rowtype is in use in\n-- different contexts.\n--\n\n-- We disallow changing table's row type if it's used in a column of another\n-- table\ncreate table at_tab1 (a int, b numeric);\n",
+   "create table at_tab2 (x int, y at_tab1);\n",
+   "alter table at_tab1 alter column b type bigint; -- fails\n",
+   "drop table at_tab1, at_tab2;\n",
+   "\n-- The column is used in a CHECK constraint (bug #18970)\ncreate table attbl(a numeric);\n",
+   "create table atref(b attbl check ((b).a is not null));\n",
+   "alter table attbl alter column a type bigint;  -- someday this should work\n",
+   "alter table atref drop constraint atref_b_check;\n",
+   "\n-- in a statistics expression\ncreate statistics atref_stat on ((b).a is not null) from atref;\n",
+   "alter table attbl alter column a type bigint;  -- someday this should work\n",
+   "drop statistics atref_stat;\n",
+   "\n-- in an index expression\ncreate index atref_idx on atref (((b).a));\n",
+   "alter table attbl alter column a type bigint;  -- someday this should work\n",
+   "drop table atref, attbl;\n",
+   "\n-- The rowtype is used as a function return type. This is allowed. The function\n-- might no longer work, if the function body doesn't compile sensibly with the\n-- new type, but the body is checked at runtime.\ncreate table attbl(a bytea);\n",
+   "create function atref_func(p text) returns attbl immutable\n  language sql AS $$select p::public.attbl;$$;\n",
+   "alter table attbl alter column a type text;\n",
+   "select atref_func('(\\\\x4649584d45)');\n",
+   "drop function atref_func;\n",
+   "drop table attbl;\n",
+   "\n-- similarly, if the rowtype is used as the function argument type, it's allowed\ncreate table attbl(a bytea);\n",
+   "create function atref_func(p attbl) returns text immutable\n  language sql AS $$select p::text;$$;\n",
+   "alter table attbl alter column a type text;\n",
+   "select atref_func('(\\\\x4649584d45)');\n",
+   "drop function atref_func;\n",
+   "drop table attbl;\n",
+   "\n-- If it's used in a function's argument DEFAULT expression, however, it's not\n-- allowed. The expression is stored in parse-analyzed format in the catalog,\n-- and would need to be rewritten.\n-- FIXME: This is currently allowed, but it's broken\ncreate table attbl(a bytea);\n",
+   "create function atref_func(p attbl default '(\\\\x4649584d45)') returns attbl\n  immutable language sql AS $$select p;$$;\n",
+   "alter table attbl alter column a type text;  -- someday this should work\n",
+   "select atref_func();\n",
+   "drop function atref_func;\n",
+   "drop table attbl;\n",
+   "\n-- A DEFAULT that doesn't refer the type doesn't prevent altering it. (This\n-- function does have a dependency on the rowtype, because it's used as the\n-- return type; otherwise there'd be no reason to think that this would prevent\n-- altering it.)\ncreate table attbl(a bytea);\n",
+   "create function atref_func(p text default '(\\\\x4649584d45)') returns attbl\n  immutable language sql AS $$select p::public.attbl ;$$;\n",
+   "alter table attbl alter column a type text;\n",
+   "select atref_func();\n",
+   "drop function atref_func;\n",
+   "drop table attbl;\n",
+   "\n-- If it's used in a SQL function body, cannot allow it. The body is stored in\n-- the catalog in a parse-analyzed format and would need to be rewritten.\n-- FIXME: This is currently allowed, but it's broken\ncreate table attbl(a bytea);\n",
+   "create function atref_func() returns attbl\n  immutable language sql begin atomic select '(\\\\x4649584d45)'::attbl; end;\n",
+   "alter table attbl alter column a type text;  -- someday this should work\n",
+   "select atref_func();\n",
+   "drop function atref_func;\n",
+   "drop table attbl;\n",
+   "\n-- in column default\ncreate table attbl(a bytea);\n",
+   "create table atref(b text default '(\\\\x4649584d45)'::attbl);\n",
+   "alter table attbl alter column a type text;  -- someday this should work\n",
+   "drop table atref;\n",
+   "drop table attbl;\n",
+   "\n-- in PARTITION BY clause\ncreate table attbl(a numeric);\n",
+   "create table atref(b text) partition by range ((('(1)'::attbl).a + length(b)));\n",
+   "create table atref_part(b text);\n",
+   "alter table atref attach partition atref_part for values from (1) to (2);\n",
+   "alter table attbl alter column a type bigint;  -- someday this should work\n",
+   "drop table atref, attbl;\n",
+   "\n-- in PARTITION BY clause, when the type is the expression's return type, but\n-- the exprssion doesn't otherwise depend on it\nCREATE TYPE atcomp AS (a bytea);\n",
+   "CREATE FUNCTION atfunc(int) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$\n  BEGIN RETURN ROW($1); END\n$$;\n",
+   "CREATE TABLE atref (c int) PARTITION BY LIST (atfunc(c));\n",
+   "CREATE TABLE atref_1 PARTITION OF atref FOR VALUES IN ('(\\\\x4649584d45)'::atcomp);\n",
+   "\n-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE; -- someday this should work\n",
+   "\nselect pg_catalog.pg_get_expr(c.relpartbound, c.oid) from pg_class c where relname='atref_1';\n",
+   "select pg_get_partition_constraintdef('atref_1'::regclass);\n",
+   "\nDROP TABLE atref;\n",
+   "DROP FUNCTION atfunc(int);\n",
+   "DROP TYPE atcomp;\n",
+   "\n-- in an index expression, on an index of a different table.\n--\n-- Surprisingly, this is accepted and works. ALTER TABLE command will rebuild\n-- the index since it refers to the altered column, even though the index is on\n-- a different table. It's rather accidental though: if the expression didn't\n-- contain the FieldSelect, it would not have a dependency on the column, would\n-- not get rebuilt, and the Const stored in the index definition would be\n-- broken.\ncreate table attbl(a numeric);\n",
+   "create table atref(data text);\n",
+   "create index atref_idx on atref ((('(1)'::attbl).a + length(data)));\n",
+   "alter table attbl alter column a type bigint;\n",
+   "select pg_get_indexdef('atref_idx'::regclass);\n",
+   "drop table atref, attbl;\n",
+   "\n-- Similarly, this is accepted. The expression doesn't have a dependency on the\n-- rowtype, only on the function and on the column. ALTER TABLE command will\n-- rebuild the index since it refers to the altered column, even though the\n-- index is on a different table.\ncreate table attbl(a numeric);\n",
+   "create table atref(data text);\n",
+   "create function atconst() RETURNS attbl LANGUAGE sql IMMUTABLE AS $$\n  SELECT '(1)'::public.attbl;\n$$;\n",
+   "create index atref_idx on atref (((atconst()).a + length(data)));\n",
+   "alter table attbl alter column a type bigint;\n",
+   "select pg_get_indexdef('atref_idx'::regclass);\n",
+   "drop table atref, attbl cascade;\n",
+   "\n-- in an index expression, but the index expression has a whole-row reference to\n-- the row type, rather than an individual column\ncreate table attbl(a bytea);\n",
+   "create table atref(data text);\n",
+   "insert into atref(data) values ('\\x4649584d45');\n",
+   "create index atref_idx on atref (('(\\\\x4649584d45)'::attbl = '(\\\\x4649584d45)'::attbl));\n",
+   "-- FIXME: This is currently allowed, but it's broken\nalter table attbl alter column a type text; -- someday this should work\n",
+   "select pg_get_indexdef('atref_idx'::regclass);\n",
+   "insert into atref(data) VALUES ('\\x4649584d45');\n",
+   "drop table atref, attbl;\n",
+   "\n-- in an index expression, with a function returning the composite type\nCREATE TYPE atcomp AS (a numeric);\n",
+   "CREATE TABLE atref (c int);\n",
+   "CREATE FUNCTION atfunc(numeric) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN ('('||$1||')')::atcomp; END$$;\n",
+   "CREATE INDEX atref_idx ON atref(atfunc(c));\n",
+   "\ninsert into atref values (123);\n",
+   "\n-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE bigint CASCADE; -- someday this should work\n",
+   "\n-- Show that the index is broken: seq scan produces different result for the\n-- same query. The query should return the one row in the table.\nbegin;\n",
+   "set local enable_bitmapscan=off;\n",
+   "\nset local enable_seqscan=off;\n",
+   "set local enable_indexscan=on;\n",
+   "explain (costs off) select * from atref where atfunc(c) = '(123)'::atcomp;\n",
+   "select * from atref where atfunc(c) = '(123)'::atcomp;\n",
+   "\nset local enable_seqscan=on;\n",
+   "set local enable_indexscan=off;\n",
+   "explain (costs off) select * from atref where atfunc(c) < '(123)'::atcomp;\n",
+   "select * from atref where atfunc(c) < '(123)'::atcomp;\n",
+   "\nrollback;\n",
+   "\nDROP TABLE atref;\n",
+   "DROP FUNCTION atfunc(numeric);\n",
+   "DROP TYPE atcomp;\n",
+   "\n\n-- Altering a rowtype that's used, via a function return type, in statistics,\n-- should either error out or throw away the statistics\n-- FIXME: This is currently broken\nCREATE TYPE atcomp AS (a int);\n",
+   "CREATE TABLE atref (c int, d int);\n",
+   "CREATE FUNCTION atfunc(int) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN ROW($1); END$$;\n",
+   "\n-- build extended stats on the function returning the composite type\nCREATE STATISTICS atstat (mcv) ON atfunc(c), d FROM atref;\n",
+   "INSERT INTO atref SELECT 100+i, 100+i FROM generate_series(1, 1000) i;\n",
+   "\n-- stores the composite datums in pg_statistic_ext_data.stdexpr\nANALYZE atref;\n",
+   "\n-- show that we can convert stxdexpr to text without showing the unreproducible\n-- result\nSELECT length(stxdexpr::text) > 0 FROM pg_statistic_ext pse JOIN pg_statistic_ext_data psed ON (pse.oid = psed.stxoid) WHERE stxrelid = 'atref'::regclass;\n",
+   "\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE; -- someday this should work\n",
+   "\nSELECT length(stxdexpr::text) > 0 FROM pg_statistic_ext pse JOIN pg_statistic_ext_data psed ON (pse.oid = psed.stxoid) WHERE stxrelid = 'atref'::regclass;\n",
+   "\nDROP TABLE atref;\n",
+   "DROP FUNCTION atfunc(int);\n",
+   "DROP TYPE atcomp;\n",
+   "\n-- A domain's DEFAULT expression can depend on a composite type. We can't allow\n-- altering the involved composite type in that case, because we'd need to\n-- rewrite the DEFAULT expression.\nCREATE TYPE atcomp AS (a bytea);\n",
+   "CREATE DOMAIN atdomain AS atcomp DEFAULT '(\\\\x4649584d45)'::atcomp;\n",
+   "-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE;\n",
+   "select pg_catalog.pg_get_expr(t.typdefaultbin, 'pg_catalog.pg_type'::pg_catalog.regclass) AS typdefaultbin from pg_type t where oid='atdomain'::regtype;\n",
+   "DROP DOMAIN atdomain;\n",
+   "DROP TYPE atcomp;\n",
+   "\n-- Same, but the domain is on the rowtype's array type\nCREATE TYPE atcomp AS (a bytea);\n",
+   "CREATE DOMAIN atdomainarr AS atcomp[] DEFAULT '{(\\\\x4649584d45)}'::atcomp[];\n",
+   "-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE;\n",
+   "select pg_catalog.pg_get_expr(t.typdefaultbin, 'pg_catalog.pg_type'::pg_catalog.regclass) AS typdefaultbin from pg_type t where oid='atdomainarr'::regtype;\n",
+   "\nDROP DOMAIN atdomainarr;\n",
+   "DROP TYPE atcomp;\n",
+   "\n-- Document that after the upcoming changes, we disallow changing a composite\n-- type even if the dependency is via an expression that does not actually store\n-- a composite type in the parse-analyzed form. That is currently allowed, but\n-- it's bogus because the ROW() expression no longer works.\nCREATE TYPE atcomp AS (a int);\n",
+   "CREATE DOMAIN atdomain AS atcomp DEFAULT ROW(333)::atcomp;\n",
+   "SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE oid = 'atdomain'::regtype;\n",
+   "ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text; -- should fail\n",
+   "\n-- FIXME: demonstrate that it's currently broken\nbegin;\n",
+   "create table atab (a atdomain);\n",
+   "insert into atab values (default);\n",
+   "rollback;\n",
+   "\nDROP DOMAIN atdomain;\n",
+   "DROP TYPE atcomp;\n",
+   "\n-- If the dependency is via a DEFAULT NULL domain, we do allow the type to be\n-- altered. That makes sense because there's no default expression in that case.\nCREATE TYPE atcomp AS (a int);\n",
+   "CREATE DOMAIN atdomain AS atcomp DEFAULT NULL;\n",
+   "SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE oid = 'atdomain'::regtype;\n",
+   "ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE;\n",
+   "\nDROP DOMAIN atdomain;\n",
+   "DROP TYPE atcomp;\n",
+   "\n-- If the rowtype is used in a CHECK constraint, cannot allow it. The constraint\n-- expression would need to be rewritten.\ncreate table at_tab1 (a int, b numeric);\n",
+   "create table at_tab2 (x int, y text, check((x,y)::at_tab1 = (1,'42')::at_tab1));\n",
+   "alter table at_tab1 alter column b type bigint; -- FIXME: should fail\n",
+   "select pg_catalog.pg_get_constraintdef(r.oid, true) from pg_catalog.pg_constraint r\n  where r.conrelid = 'at_tab2'::regclass;\n",
+   "insert into at_tab2 values (1, '42');\n",
+   "drop table at_tab1, at_tab2;\n",
+   "\n-- Rowtype constant appears in the CHECK constraint\n-- FIXME: should fail, but instead, the constant stored in the catalog is corrupted\ncreate table at_tab1 (a int, b bytea);\n",
+   "create table at_tab2 (x int, y text, check(y::text = '(1,\\\\x4649584d45)'::at_tab1::text));\n",
+   "alter table at_tab1 alter column b type text; -- FIXME: should fail\n",
+   "select pg_catalog.pg_get_constraintdef(r.oid, true) from pg_catalog.pg_constraint r\n  where r.conrelid = 'at_tab2'::regclass;\n",
+   "drop table at_tab1, at_tab2;\n",
+   "\n-- Test using the rowtype in a column of a partitioned table, too\ncreate table at_tab1 (a int, b text) partition by list(a);\n",
+   "create table at_tab2 (x int, y at_tab1);\n",
+   "alter table at_tab1 alter column b type varchar; -- fails\n",
+   "drop table at_tab1, at_tab2;\n",
+   "\n-- Document that we allow altering a column even if a function depends on it\ncreate table at_tab1 (a int, b text);\n",
+   "create function at_tab1_eq(at_tab1, at_tab1)\nreturns bool immutable\nlanguage sql as $$ select true $$;\n",
+   "alter table at_tab1 alter column a type int8;\n",
+   "\n-- We also allow it even if an operator depends on it\ncreate operator === (leftarg = at_tab1, rightarg = at_tab1, function = at_tab1_eq);\n",
+   "alter table at_tab1 alter column a type int4;\n",
+   "drop operator ===(at_tab1, at_tab1);\n",
+   "drop function at_tab1_eq(at_tab1, at_tab1);\n",
+   "\n-- We also allow it for casts\ncreate function at_tab1_cast(text) returns at_tab1\nimmutable language sql\nas $$select ('1', $1)::public.at_tab1$$;\n",
+   "create cast (text as at_tab1) with function at_tab1_cast(text);\n",
+   "alter table at_tab1 alter column b type varchar;\n",
+   "drop cast (text as at_tab1);\n",
+   "drop function at_tab1_cast(text);\n",
+   "drop table at_tab1;\n",
+   "\n-- A view that uses the row type as its column type doesn't by itself prevent\n-- altering the rowtype. In this example, the view relation has a dependency on\n-- the 'at_tab1' rowtype because it's the view's column type, but the rewrite\n-- rule does not have a dependency on the type, only on the function.\ncreate table at_tab1 (a int, b bytea);\n",
+   "create function at_tab1_const() returns at_tab1 language plpgsql as $$\n  begin return '(1,ok)'::at_tab1; end;\n$$;\n",
+   "create view at_view1 as select at_tab1_const();\n",
+   "alter table at_tab1 alter column b type text; -- allowed\n",
+   "select * from at_view1;\n",
+   "drop view at_view1;\n",
+   "drop function at_tab1_const();\n",
+   "drop table at_tab1;\n",
+   "\n-- However, if the view expression uses the type in any other way, and hence the\n-- rewrite rule has a dependency on the type, we don't allow altering it as the\n-- rewrite rule would need to be rewritten.\ncreate table attbl(a bytea);\n",
+   "create view atrefview as\n  select '1' as a, (('(\\\\x4649584d45)'::attbl = '(\\\\x4649584d45)'::attbl)) as b;\n",
+   "alter table attbl alter column a type text; -- fails\n",
+   "drop view atrefview;\n",
+   "drop table attbl;\n",
+   "\n-- Adding a domain constraint changes nothing on disk, so a stored Const of a\n-- domain over the composite type does not block it either.\ncreate type at_ct1 as (a int, b int);\n",
+   "create domain at_dom1 as at_ct1;\n",
+   "create view at_domv1 as select '(1,2)'::at_dom1;\n",
+   "alter domain at_dom1 add constraint at_dc1 check ((value).a >= 0); -- allowed\n",
+   "drop view at_domv1;\n",
+   "drop domain at_dom1;\n",
+   "drop type at_ct1;\n",
+   "\n-- Altering a VIRTUAL generated column reshapes the rowtype too: it is not\n-- stored in the table, but it is materialized in a stored Const of the rowtype\ncreate table at_gt (a int, x int generated always as (a) virtual);\n",
+   "create view at_gtv as select '(1,2)'::at_gt as r;\n",
+   "alter table at_gt alter column x type bigint; -- fails\n",
+   "drop view at_gtv;\n",
+   "drop table at_gt;\n",
+   "\n-- A partitioned table follows the same rewrite decision as a plain table\ncreate table at_pt (x int, y varchar(10)) partition by range (x);\n",
+   "create view at_ptv as select '(1,hi)'::at_pt;\n",
+   "alter table at_pt alter column y type varchar(20); -- fails\n",
+   "alter table at_pt alter column y type bytea using y::bytea; -- fails\n",
+   "drop view at_ptv;\n",
+   "drop table at_pt;\n",
+   "\n-- A partition key producing the row type has bound constants of it\ncreate table at_tab1 (a int, b int);\n",
+   "create table at_ptab (x int, y int) partition by list ((row(x,y)::at_tab1));\n",
+   "alter table at_tab1 alter column b type text; -- FIXME: should fail\n",
+   "drop table at_ptab, at_tab1;\n",
+   "\n-- including a whole-row key, whose bound is a datum of the partitioned rowtype\ncreate table at_ptab2 (a int, b int) partition by range ((at_ptab2));\n",
+   "create table at_ptab2_p partition of at_ptab2 for values from ('(0,0)') to ('(9,9)');\n",
+   "alter table at_ptab2 alter column a type bigint; -- FIXME: should fail\n",
+   "drop table at_ptab2;\n",
+   "\n\n--\n-- Tests for ALTER ATTRIBUTE\n--\nCREATE TYPE test_type1 AS (a int, b text);\n",
+   "CREATE TABLE test_tbl1 (x int, y test_type1);\n",
+   "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "\n-- Cannot alter composite type if it appears in an index expression.\n-- The index contains datums of the composite type, and would need\n-- to be rebuilt.\nDROP TABLE test_tbl1;\n",
+   "CREATE TABLE test_tbl1 (x int, y text);\n",
+   "CREATE INDEX test_tbl1_idx ON test_tbl1((row(x,y)::test_type1));\n",
+   "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "DROP INDEX test_tbl1_idx;\n",
+   "\n-- same for its array type\nCREATE FUNCTION construct_test_type_arr(x int, y text) RETURNS test_type1[]\n  LANGUAGE plpgsql IMMUTABLE\n  AS $$ begin return array[row(x, y)::test_type1]; end; $$;\n",
+   "CREATE INDEX test_tbl1_idx ON test_tbl1(construct_test_type_arr(x, y));\n",
+   "begin;\n",
+   "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- FIXME: should fail\n",
+   "rollback;\n",
+   "DROP INDEX test_tbl1_idx;\n",
+   "DROP FUNCTION construct_test_type_arr;\n",
+   "\n-- Cannot alter composite type if it appears in an extended statistics\n-- expression. The statistics entry stores datums of the type on disk,\n-- which would also need to be rewritten.\nCREATE STATISTICS test_tbl1_st (mcv) ON (row(x,y)::test_type1), x FROM test_tbl1;\n",
+   "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "DROP STATISTICS test_tbl1_st;\n",
+   "\n-- same wrapped in a container type\nCREATE TYPE container_type AS (a int, b test_type1);\n",
+   "CREATE STATISTICS test_tbl1_st (mcv) ON (row(x, row(x,y)::test_type1)::container_type), x FROM test_tbl1;\n",
+   "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "DROP STATISTICS test_tbl1_st;\n",
+   "CREATE STATISTICS test_tbl1_st (mcv) ON (coalesce(row(x, row(x,y)::test_type1)::container_type, NULL)), x FROM test_tbl1;\n",
+   "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "DROP STATISTICS test_tbl1_st;\n",
+   "CREATE STATISTICS test_tbl1_st (mcv) ON (array[row(x, row(x,y)::test_type1)::container_type]), x FROM test_tbl1;\n",
+   "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "alter_column_type"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Test altering a column / attribute type, when the rowtype is in use in\n-- different contexts.\n--\n-- We disallow changing table's row type if it's used in a column of another\n-- table\ncreate table at_tab1 (a int, b numeric);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "create table at_tab2 (x int, y at_tab1);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "alter table at_tab1 alter column b type bigint; -- fails\nERROR:  cannot alter table \"at_tab1\" because column \"at_tab2.y\" uses its row type\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "drop table at_tab1, at_tab2;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- The column is used in a CHECK constraint (bug #18970)\ncreate table attbl(a numeric);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "create table atref(b attbl check ((b).a is not null));\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "alter table attbl alter column a type bigint;  -- someday this should work\nERROR:  cannot alter table \"attbl\" because column \"atref.b\" uses its row type\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "alter table atref drop constraint atref_b_check;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- in a statistics expression\ncreate statistics atref_stat on ((b).a is not null) from atref;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "alter table attbl alter column a type bigint;  -- someday this should work\nERROR:  cannot alter table \"attbl\" because column \"atref.b\" uses its row type\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "drop statistics atref_stat;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- in an index expression\ncreate index atref_idx on atref (((b).a));\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "alter table attbl alter column a type bigint;  -- someday this should work\nERROR:  cannot alter table \"attbl\" because column \"atref.b\" uses its row type\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "drop table atref, attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- The rowtype is used as a function return type. This is allowed. The function\n-- might no longer work, if the function body doesn't compile sensibly with the\n-- new type, but the body is checked at runtime.\ncreate table attbl(a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "create function atref_func(p text) returns attbl immutable\n  language sql AS $$select p::public.attbl;$$;\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "alter table attbl alter column a type text;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "select atref_func('(\\\\x4649584d45)');\n    atref_func     \n-------------------\n (\"\\\\x4649584d45\")\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "drop function atref_func;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "drop table attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- similarly, if the rowtype is used as the function argument type, it's allowed\ncreate table attbl(a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "create function atref_func(p attbl) returns text immutable\n  language sql AS $$select p::text;$$;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "alter table attbl alter column a type text;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "select atref_func('(\\\\x4649584d45)');\n    atref_func     \n-------------------\n (\"\\\\x4649584d45\")\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "drop function atref_func;\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "drop table attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "-- If it's used in a function's argument DEFAULT expression, however, it's not\n-- allowed. The expression is stored in parse-analyzed format in the catalog,\n-- and would need to be rewritten.\n-- FIXME: This is currently allowed, but it's broken\ncreate table attbl(a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "create function atref_func(p attbl default '(\\\\x4649584d45)') returns attbl\n  immutable language sql AS $$select p;$$;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "alter table attbl alter column a type text;  -- someday this should work\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "select atref_func();\n atref_func \n------------\n (FIXME)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "drop function atref_func;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "drop table attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- A DEFAULT that doesn't refer the type doesn't prevent altering it. (This\n-- function does have a dependency on the rowtype, because it's used as the\n-- return type; otherwise there'd be no reason to think that this would prevent\n-- altering it.)\ncreate table attbl(a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "create function atref_func(p text default '(\\\\x4649584d45)') returns attbl\n  immutable language sql AS $$select p::public.attbl ;$$;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "alter table attbl alter column a type text;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "select atref_func();\n    atref_func     \n-------------------\n (\"\\\\x4649584d45\")\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "drop function atref_func;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "drop table attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- If it's used in a SQL function body, cannot allow it. The body is stored in\n-- the catalog in a parse-analyzed format and would need to be rewritten.\n-- FIXME: This is currently allowed, but it's broken\ncreate table attbl(a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "create function atref_func() returns attbl\n  immutable language sql begin atomic select '(\\\\x4649584d45)'::attbl; end;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "alter table attbl alter column a type text;  -- someday this should work\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "select atref_func();\n atref_func \n------------\n (FIXME)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "drop function atref_func;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "drop table attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- in column default\ncreate table attbl(a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "create table atref(b text default '(\\\\x4649584d45)'::attbl);\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "alter table attbl alter column a type text;  -- someday this should work\nERROR:  cannot alter table \"attbl\" because default value for column b of table atref uses its row type\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "drop table atref;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "drop table attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- in PARTITION BY clause\ncreate table attbl(a numeric);\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "create table atref(b text) partition by range ((('(1)'::attbl).a + length(b)));\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "create table atref_part(b text);\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "alter table atref attach partition atref_part for values from (1) to (2);\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "alter table attbl alter column a type bigint;  -- someday this should work\nERROR:  unexpected object depending on column: table atref\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "drop table atref, attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- in PARTITION BY clause, when the type is the expression's return type, but\n-- the exprssion doesn't otherwise depend on it\nCREATE TYPE atcomp AS (a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "CREATE FUNCTION atfunc(int) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$\n  BEGIN RETURN ROW($1); END\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "CREATE TABLE atref (c int) PARTITION BY LIST (atfunc(c));\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "CREATE TABLE atref_1 PARTITION OF atref FOR VALUES IN ('(\\\\x4649584d45)'::atcomp);\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE; -- someday this should work\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "select pg_catalog.pg_get_expr(c.relpartbound, c.oid) from pg_class c where relname='atref_1';\n        pg_get_expr        \n---------------------------\n FOR VALUES IN ('(FIXME)')\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "select pg_get_partition_constraintdef('atref_1'::regclass);\n                     pg_get_partition_constraintdef                      \n-------------------------------------------------------------------------\n ((atfunc(c) IS DISTINCT FROM NULL) AND (atfunc(c) = '(FIXME)'::atcomp))\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "DROP TABLE atref;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "DROP FUNCTION atfunc(int);\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "DROP TYPE atcomp;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "-- in an index expression, on an index of a different table.\n--\n-- Surprisingly, this is accepted and works. ALTER TABLE command will rebuild\n-- the index since it refers to the altered column, even though the index is on\n-- a different table. It's rather accidental though: if the expression didn't\n-- contain the FieldSelect, it would not have a dependency on the column, would\n-- not get rebuilt, and the Const stored in the index definition would be\n-- broken.\ncreate table attbl(a numeric);\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "create table atref(data text);\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "create index atref_idx on atref ((('(1)'::attbl).a + length(data)));\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "alter table attbl alter column a type bigint;\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "select pg_get_indexdef('atref_idx'::regclass);\n                                                pg_get_indexdef                                                 \n----------------------------------------------------------------------------------------------------------------\n CREATE INDEX atref_idx ON public.atref USING btree ((((('(1)'::attbl).a)::numeric + (length(data))::numeric)))\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "drop table atref, attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "-- Similarly, this is accepted. The expression doesn't have a dependency on the\n-- rowtype, only on the function and on the column. ALTER TABLE command will\n-- rebuild the index since it refers to the altered column, even though the\n-- index is on a different table.\ncreate table attbl(a numeric);\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "create table atref(data text);\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "create function atconst() RETURNS attbl LANGUAGE sql IMMUTABLE AS $$\n  SELECT '(1)'::public.attbl;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "create index atref_idx on atref (((atconst()).a + length(data)));\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "alter table attbl alter column a type bigint;\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "select pg_get_indexdef('atref_idx'::regclass);\n                                               pg_get_indexdef                                               \n-------------------------------------------------------------------------------------------------------------\n CREATE INDEX atref_idx ON public.atref USING btree (((((atconst()).a)::numeric + (length(data))::numeric)))\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "drop table atref, attbl cascade;\nNOTICE:  drop cascades to function atconst()\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "-- in an index expression, but the index expression has a whole-row reference to\n-- the row type, rather than an individual column\ncreate table attbl(a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "create table atref(data text);\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "insert into atref(data) values ('\\x4649584d45');\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "create index atref_idx on atref (('(\\\\x4649584d45)'::attbl = '(\\\\x4649584d45)'::attbl));\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "-- FIXME: This is currently allowed, but it's broken\nalter table attbl alter column a type text; -- someday this should work\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "select pg_get_indexdef('atref_idx'::regclass);\n                                       pg_get_indexdef                                        \n----------------------------------------------------------------------------------------------\n CREATE INDEX atref_idx ON public.atref USING btree ((('(FIXME)'::attbl = '(FIXME)'::attbl)))\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "insert into atref(data) VALUES ('\\x4649584d45');\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "drop table atref, attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "-- in an index expression, with a function returning the composite type\nCREATE TYPE atcomp AS (a numeric);\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "CREATE TABLE atref (c int);\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "CREATE FUNCTION atfunc(numeric) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN ('('||$1||')')::atcomp; END$$;\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "CREATE INDEX atref_idx ON atref(atfunc(c));\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "insert into atref values (123);\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE bigint CASCADE; -- someday this should work\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "-- Show that the index is broken: seq scan produces different result for the\n-- same query. The query should return the one row in the table.\nbegin;\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "set local enable_bitmapscan=off;\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "set local enable_seqscan=off;\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "set local enable_indexscan=on;\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "explain (costs off) select * from atref where atfunc(c) = '(123)'::atcomp;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Index Scan using atref_idx on atref\n   Index Cond: (atfunc((c)::numeric) = '(123)'::atcomp)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "select * from atref where atfunc(c) = '(123)'::atcomp;\n c \n---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "set local enable_seqscan=on;\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "set local enable_indexscan=off;\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "explain (costs off) select * from atref where atfunc(c) < '(123)'::atcomp;\n                     QUERY PLAN                     \n----------------------------------------------------\n Seq Scan on atref\n   Filter: (atfunc((c)::numeric) < '(123)'::atcomp)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "select * from atref where atfunc(c) < '(123)'::atcomp;\n c \n---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "rollback;\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "DROP TABLE atref;\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "DROP FUNCTION atfunc(numeric);\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "DROP TYPE atcomp;\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "-- Altering a rowtype that's used, via a function return type, in statistics,\n-- should either error out or throw away the statistics\n-- FIXME: This is currently broken\nCREATE TYPE atcomp AS (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "CREATE TABLE atref (c int, d int);\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "CREATE FUNCTION atfunc(int) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN ROW($1); END$$;\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "-- build extended stats on the function returning the composite type\nCREATE STATISTICS atstat (mcv) ON atfunc(c), d FROM atref;\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "INSERT INTO atref SELECT 100+i, 100+i FROM generate_series(1, 1000) i;\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "-- stores the composite datums in pg_statistic_ext_data.stdexpr\nANALYZE atref;\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "-- show that we can convert stxdexpr to text without showing the unreproducible\n-- result\nSELECT length(stxdexpr::text) > 0 FROM pg_statistic_ext pse JOIN pg_statistic_ext_data psed ON (pse.oid = psed.stxoid) WHERE stxrelid = 'atref'::regclass;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE; -- someday this should work\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "SELECT length(stxdexpr::text) > 0 FROM pg_statistic_ext pse JOIN pg_statistic_ext_data psed ON (pse.oid = psed.stxoid) WHERE stxrelid = 'atref'::regclass;\nERROR:  compressed pglz data is corrupt\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "DROP TABLE atref;\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "DROP FUNCTION atfunc(int);\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "DROP TYPE atcomp;\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "-- A domain's DEFAULT expression can depend on a composite type. We can't allow\n-- altering the involved composite type in that case, because we'd need to\n-- rewrite the DEFAULT expression.\nCREATE TYPE atcomp AS (a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "CREATE DOMAIN atdomain AS atcomp DEFAULT '(\\\\x4649584d45)'::atcomp;\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE;\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "select pg_catalog.pg_get_expr(t.typdefaultbin, 'pg_catalog.pg_type'::pg_catalog.regclass) AS typdefaultbin from pg_type t where oid='atdomain'::regtype;\n   typdefaultbin   \n-------------------\n '(FIXME)'::atcomp\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "DROP DOMAIN atdomain;\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "DROP TYPE atcomp;\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "-- Same, but the domain is on the rowtype's array type\nCREATE TYPE atcomp AS (a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "CREATE DOMAIN atdomainarr AS atcomp[] DEFAULT '{(\\\\x4649584d45)}'::atcomp[];\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE;\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "select pg_catalog.pg_get_expr(t.typdefaultbin, 'pg_catalog.pg_type'::pg_catalog.regclass) AS typdefaultbin from pg_type t where oid='atdomainarr'::regtype;\n        typdefaultbin        \n-----------------------------\n '{(x4649584d45)}'::atcomp[]\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "DROP DOMAIN atdomainarr;\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "DROP TYPE atcomp;\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "-- Document that after the upcoming changes, we disallow changing a composite\n-- type even if the dependency is via an expression that does not actually store\n-- a composite type in the parse-analyzed form. That is currently allowed, but\n-- it's bogus because the ROW() expression no longer works.\nCREATE TYPE atcomp AS (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "CREATE DOMAIN atdomain AS atcomp DEFAULT ROW(333)::atcomp;\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE oid = 'atdomain'::regtype;\n   pg_get_expr    \n------------------\n ROW(333)::atcomp\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text; -- should fail\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "-- FIXME: demonstrate that it's currently broken\nbegin;\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "create table atab (a atdomain);\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "insert into atab values (default);\nERROR:  ROW() column has type integer instead of type text\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "rollback;\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "DROP DOMAIN atdomain;\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "DROP TYPE atcomp;\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "-- If the dependency is via a DEFAULT NULL domain, we do allow the type to be\n-- altered. That makes sense because there's no default expression in that case.\nCREATE TYPE atcomp AS (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "CREATE DOMAIN atdomain AS atcomp DEFAULT NULL;\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE oid = 'atdomain'::regtype;\n pg_get_expr \n-------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE;\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "DROP DOMAIN atdomain;\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "DROP TYPE atcomp;\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "-- If the rowtype is used in a CHECK constraint, cannot allow it. The constraint\n-- expression would need to be rewritten.\ncreate table at_tab1 (a int, b numeric);\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "create table at_tab2 (x int, y text, check((x,y)::at_tab1 = (1,'42')::at_tab1));\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "alter table at_tab1 alter column b type bigint; -- FIXME: should fail\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "select pg_catalog.pg_get_constraintdef(r.oid, true) from pg_catalog.pg_constraint r\n  where r.conrelid = 'at_tab2'::regclass;\n                         pg_get_constraintdef                         \n----------------------------------------------------------------------\n CHECK (ROW(x, y::numeric)::at_tab1 = ROW(1, '42'::numeric)::at_tab1)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "insert into at_tab2 values (1, '42');\nERROR:  ROW() column has type numeric instead of type bigint\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "drop table at_tab1, at_tab2;\n",
+    "judged": false
+   },
+   {
+    "step": 152,
+    "expected": "-- Rowtype constant appears in the CHECK constraint\n-- FIXME: should fail, but instead, the constant stored in the catalog is corrupted\ncreate table at_tab1 (a int, b bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 153,
+    "expected": "create table at_tab2 (x int, y text, check(y::text = '(1,\\\\x4649584d45)'::at_tab1::text));\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "alter table at_tab1 alter column b type text; -- FIXME: should fail\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "select pg_catalog.pg_get_constraintdef(r.oid, true) from pg_catalog.pg_constraint r\n  where r.conrelid = 'at_tab2'::regclass;\n          pg_get_constraintdef          \n----------------------------------------\n CHECK (y = '(1,FIXME)'::at_tab1::text)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "drop table at_tab1, at_tab2;\n",
+    "judged": false
+   },
+   {
+    "step": 157,
+    "expected": "-- Test using the rowtype in a column of a partitioned table, too\ncreate table at_tab1 (a int, b text) partition by list(a);\n",
+    "judged": false
+   },
+   {
+    "step": 158,
+    "expected": "create table at_tab2 (x int, y at_tab1);\n",
+    "judged": false
+   },
+   {
+    "step": 159,
+    "expected": "alter table at_tab1 alter column b type varchar; -- fails\nERROR:  cannot alter table \"at_tab1\" because column \"at_tab2.y\" uses its row type\n",
+    "judged": false
+   },
+   {
+    "step": 160,
+    "expected": "drop table at_tab1, at_tab2;\n",
+    "judged": false
+   },
+   {
+    "step": 161,
+    "expected": "-- Document that we allow altering a column even if a function depends on it\ncreate table at_tab1 (a int, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 162,
+    "expected": "create function at_tab1_eq(at_tab1, at_tab1)\nreturns bool immutable\nlanguage sql as $$ select true $$;\n",
+    "judged": false
+   },
+   {
+    "step": 163,
+    "expected": "alter table at_tab1 alter column a type int8;\n",
+    "judged": false
+   },
+   {
+    "step": 164,
+    "expected": "-- We also allow it even if an operator depends on it\ncreate operator === (leftarg = at_tab1, rightarg = at_tab1, function = at_tab1_eq);\n",
+    "judged": false
+   },
+   {
+    "step": 165,
+    "expected": "alter table at_tab1 alter column a type int4;\n",
+    "judged": false
+   },
+   {
+    "step": 166,
+    "expected": "drop operator ===(at_tab1, at_tab1);\n",
+    "judged": false
+   },
+   {
+    "step": 167,
+    "expected": "drop function at_tab1_eq(at_tab1, at_tab1);\n",
+    "judged": false
+   },
+   {
+    "step": 168,
+    "expected": "-- We also allow it for casts\ncreate function at_tab1_cast(text) returns at_tab1\nimmutable language sql\nas $$select ('1', $1)::public.at_tab1$$;\n",
+    "judged": false
+   },
+   {
+    "step": 169,
+    "expected": "create cast (text as at_tab1) with function at_tab1_cast(text);\n",
+    "judged": false
+   },
+   {
+    "step": 170,
+    "expected": "alter table at_tab1 alter column b type varchar;\n",
+    "judged": false
+   },
+   {
+    "step": 171,
+    "expected": "drop cast (text as at_tab1);\n",
+    "judged": false
+   },
+   {
+    "step": 172,
+    "expected": "drop function at_tab1_cast(text);\n",
+    "judged": false
+   },
+   {
+    "step": 173,
+    "expected": "drop table at_tab1;\n",
+    "judged": false
+   },
+   {
+    "step": 174,
+    "expected": "-- A view that uses the row type as its column type doesn't by itself prevent\n-- altering the rowtype. In this example, the view relation has a dependency on\n-- the 'at_tab1' rowtype because it's the view's column type, but the rewrite\n-- rule does not have a dependency on the type, only on the function.\ncreate table at_tab1 (a int, b bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 175,
+    "expected": "create function at_tab1_const() returns at_tab1 language plpgsql as $$\n  begin return '(1,ok)'::at_tab1; end;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 176,
+    "expected": "create view at_view1 as select at_tab1_const();\n",
+    "judged": false
+   },
+   {
+    "step": 177,
+    "expected": "alter table at_tab1 alter column b type text; -- allowed\n",
+    "judged": false
+   },
+   {
+    "step": 178,
+    "expected": "select * from at_view1;\n at_tab1_const \n---------------\n (1,ok)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 179,
+    "expected": "drop view at_view1;\n",
+    "judged": false
+   },
+   {
+    "step": 180,
+    "expected": "drop function at_tab1_const();\n",
+    "judged": false
+   },
+   {
+    "step": 181,
+    "expected": "drop table at_tab1;\n",
+    "judged": false
+   },
+   {
+    "step": 182,
+    "expected": "-- However, if the view expression uses the type in any other way, and hence the\n-- rewrite rule has a dependency on the type, we don't allow altering it as the\n-- rewrite rule would need to be rewritten.\ncreate table attbl(a bytea);\n",
+    "judged": false
+   },
+   {
+    "step": 183,
+    "expected": "create view atrefview as\n  select '1' as a, (('(\\\\x4649584d45)'::attbl = '(\\\\x4649584d45)'::attbl)) as b;\n",
+    "judged": false
+   },
+   {
+    "step": 184,
+    "expected": "alter table attbl alter column a type text; -- fails\nERROR:  cannot alter table \"attbl\" because rule _RETURN on view atrefview uses its row type\n",
+    "judged": true
+   },
+   {
+    "step": 185,
+    "expected": "drop view atrefview;\n",
+    "judged": false
+   },
+   {
+    "step": 186,
+    "expected": "drop table attbl;\n",
+    "judged": false
+   },
+   {
+    "step": 187,
+    "expected": "-- Adding a domain constraint changes nothing on disk, so a stored Const of a\n-- domain over the composite type does not block it either.\ncreate type at_ct1 as (a int, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 188,
+    "expected": "create domain at_dom1 as at_ct1;\n",
+    "judged": false
+   },
+   {
+    "step": 189,
+    "expected": "create view at_domv1 as select '(1,2)'::at_dom1;\n",
+    "judged": false
+   },
+   {
+    "step": 190,
+    "expected": "alter domain at_dom1 add constraint at_dc1 check ((value).a >= 0); -- allowed\n",
+    "judged": false
+   },
+   {
+    "step": 191,
+    "expected": "drop view at_domv1;\n",
+    "judged": false
+   },
+   {
+    "step": 192,
+    "expected": "drop domain at_dom1;\n",
+    "judged": false
+   },
+   {
+    "step": 193,
+    "expected": "drop type at_ct1;\n",
+    "judged": false
+   },
+   {
+    "step": 194,
+    "expected": "-- Altering a VIRTUAL generated column reshapes the rowtype too: it is not\n-- stored in the table, but it is materialized in a stored Const of the rowtype\ncreate table at_gt (a int, x int generated always as (a) virtual);\n",
+    "judged": false
+   },
+   {
+    "step": 195,
+    "expected": "create view at_gtv as select '(1,2)'::at_gt as r;\n",
+    "judged": false
+   },
+   {
+    "step": 196,
+    "expected": "alter table at_gt alter column x type bigint; -- fails\nERROR:  cannot alter table \"at_gt\" because rule _RETURN on view at_gtv uses its row type\n",
+    "judged": true
+   },
+   {
+    "step": 197,
+    "expected": "drop view at_gtv;\n",
+    "judged": false
+   },
+   {
+    "step": 198,
+    "expected": "drop table at_gt;\n",
+    "judged": false
+   },
+   {
+    "step": 199,
+    "expected": "-- A partitioned table follows the same rewrite decision as a plain table\ncreate table at_pt (x int, y varchar(10)) partition by range (x);\n",
+    "judged": false
+   },
+   {
+    "step": 200,
+    "expected": "create view at_ptv as select '(1,hi)'::at_pt;\n",
+    "judged": false
+   },
+   {
+    "step": 201,
+    "expected": "alter table at_pt alter column y type varchar(20); -- fails\nERROR:  cannot alter table \"at_pt\" because rule _RETURN on view at_ptv uses its row type\n",
+    "judged": true
+   },
+   {
+    "step": 202,
+    "expected": "alter table at_pt alter column y type bytea using y::bytea; -- fails\nERROR:  cannot alter table \"at_pt\" because rule _RETURN on view at_ptv uses its row type\n",
+    "judged": true
+   },
+   {
+    "step": 203,
+    "expected": "drop view at_ptv;\n",
+    "judged": false
+   },
+   {
+    "step": 204,
+    "expected": "drop table at_pt;\n",
+    "judged": false
+   },
+   {
+    "step": 205,
+    "expected": "-- A partition key producing the row type has bound constants of it\ncreate table at_tab1 (a int, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 206,
+    "expected": "create table at_ptab (x int, y int) partition by list ((row(x,y)::at_tab1));\n",
+    "judged": false
+   },
+   {
+    "step": 207,
+    "expected": "alter table at_tab1 alter column b type text; -- FIXME: should fail\n",
+    "judged": false
+   },
+   {
+    "step": 208,
+    "expected": "drop table at_ptab, at_tab1;\n",
+    "judged": false
+   },
+   {
+    "step": 209,
+    "expected": "-- including a whole-row key, whose bound is a datum of the partitioned rowtype\ncreate table at_ptab2 (a int, b int) partition by range ((at_ptab2));\n",
+    "judged": false
+   },
+   {
+    "step": 210,
+    "expected": "create table at_ptab2_p partition of at_ptab2 for values from ('(0,0)') to ('(9,9)');\n",
+    "judged": false
+   },
+   {
+    "step": 211,
+    "expected": "alter table at_ptab2 alter column a type bigint; -- FIXME: should fail\n",
+    "judged": false
+   },
+   {
+    "step": 212,
+    "expected": "drop table at_ptab2;\n",
+    "judged": false
+   },
+   {
+    "step": 213,
+    "expected": "--\n-- Tests for ALTER ATTRIBUTE\n--\nCREATE TYPE test_type1 AS (a int, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 214,
+    "expected": "CREATE TABLE test_tbl1 (x int, y test_type1);\n",
+    "judged": false
+   },
+   {
+    "step": 215,
+    "expected": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\nERROR:  cannot alter type \"test_type1\" because column \"test_tbl1.y\" uses it\n",
+    "judged": false
+   },
+   {
+    "step": 216,
+    "expected": "-- Cannot alter composite type if it appears in an index expression.\n-- The index contains datums of the composite type, and would need\n-- to be rebuilt.\nDROP TABLE test_tbl1;\n",
+    "judged": false
+   },
+   {
+    "step": 217,
+    "expected": "CREATE TABLE test_tbl1 (x int, y text);\n",
+    "judged": false
+   },
+   {
+    "step": 218,
+    "expected": "CREATE INDEX test_tbl1_idx ON test_tbl1((row(x,y)::test_type1));\n",
+    "judged": false
+   },
+   {
+    "step": 219,
+    "expected": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\nERROR:  cannot alter type \"test_type1\" because column \"test_tbl1_idx.x_y\" uses it\n",
+    "judged": false
+   },
+   {
+    "step": 220,
+    "expected": "DROP INDEX test_tbl1_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 221,
+    "expected": "-- same for its array type\nCREATE FUNCTION construct_test_type_arr(x int, y text) RETURNS test_type1[]\n  LANGUAGE plpgsql IMMUTABLE\n  AS $$ begin return array[row(x, y)::test_type1]; end; $$;\n",
+    "judged": false
+   },
+   {
+    "step": 222,
+    "expected": "CREATE INDEX test_tbl1_idx ON test_tbl1(construct_test_type_arr(x, y));\n",
+    "judged": false
+   },
+   {
+    "step": 223,
+    "expected": "begin;\n",
+    "judged": false
+   },
+   {
+    "step": 224,
+    "expected": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- FIXME: should fail\n",
+    "judged": false
+   },
+   {
+    "step": 225,
+    "expected": "rollback;\n",
+    "judged": false
+   },
+   {
+    "step": 226,
+    "expected": "DROP INDEX test_tbl1_idx;\n",
+    "judged": false
+   },
+   {
+    "step": 227,
+    "expected": "DROP FUNCTION construct_test_type_arr;\n",
+    "judged": false
+   },
+   {
+    "step": 228,
+    "expected": "-- Cannot alter composite type if it appears in an extended statistics\n-- expression. The statistics entry stores datums of the type on disk,\n-- which would also need to be rewritten.\nCREATE STATISTICS test_tbl1_st (mcv) ON (row(x,y)::test_type1), x FROM test_tbl1;\n",
+    "judged": false
+   },
+   {
+    "step": 229,
+    "expected": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\nERROR:  cannot alter type \"test_type1\" because statistics object test_tbl1_st uses it\n",
+    "judged": true
+   },
+   {
+    "step": 230,
+    "expected": "DROP STATISTICS test_tbl1_st;\n",
+    "judged": false
+   },
+   {
+    "step": 231,
+    "expected": "-- same wrapped in a container type\nCREATE TYPE container_type AS (a int, b test_type1);\n",
+    "judged": false
+   },
+   {
+    "step": 232,
+    "expected": "CREATE STATISTICS test_tbl1_st (mcv) ON (row(x, row(x,y)::test_type1)::container_type), x FROM test_tbl1;\n",
+    "judged": false
+   },
+   {
+    "step": 233,
+    "expected": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\nERROR:  cannot alter type \"test_type1\" because statistics object test_tbl1_st uses it\n",
+    "judged": true
+   },
+   {
+    "step": 234,
+    "expected": "DROP STATISTICS test_tbl1_st;\n",
+    "judged": false
+   },
+   {
+    "step": 235,
+    "expected": "CREATE STATISTICS test_tbl1_st (mcv) ON (coalesce(row(x, row(x,y)::test_type1)::container_type, NULL)), x FROM test_tbl1;\n",
+    "judged": false
+   },
+   {
+    "step": 236,
+    "expected": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\nERROR:  cannot alter type \"test_type1\" because statistics object test_tbl1_st uses it\n",
+    "judged": true
+   },
+   {
+    "step": 237,
+    "expected": "DROP STATISTICS test_tbl1_st;\n",
+    "judged": false
+   },
+   {
+    "step": 238,
+    "expected": "CREATE STATISTICS test_tbl1_st (mcv) ON (array[row(x, row(x,y)::test_type1)::container_type]), x FROM test_tbl1;\n",
+    "judged": false
+   },
+   {
+    "step": 239,
+    "expected": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\nERROR:  cannot alter type \"test_type1\" because statistics object test_tbl1_st uses it\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "0b0f5c5af11b868c15ae2f80010e351f04a6b2e5",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Test altering a column / attribute type, when the rowtype is in use in\n-- different contexts.\n--\n\n-- We disallow changing table's row type if it's used in a column of another\n-- table\ncreate table at_tab1 (a int, b numeric);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "create table at_tab2 (x int, y at_tab1);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "alter table at_tab1 alter column b type bigint; -- fails\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "drop table at_tab1, at_tab2;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- The column is used in a CHECK constraint (bug #18970)\ncreate table attbl(a numeric);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "create table atref(b attbl check ((b).a is not null));\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "alter table attbl alter column a type bigint;  -- someday this should work\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "alter table atref drop constraint atref_b_check;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- in a statistics expression\ncreate statistics atref_stat on ((b).a is not null) from atref;\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "alter table attbl alter column a type bigint;  -- someday this should work\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "drop statistics atref_stat;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- in an index expression\ncreate index atref_idx on atref (((b).a));\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "alter table attbl alter column a type bigint;  -- someday this should work\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "drop table atref, attbl;\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- The rowtype is used as a function return type. This is allowed. The function\n-- might no longer work, if the function body doesn't compile sensibly with the\n-- new type, but the body is checked at runtime.\ncreate table attbl(a bytea);\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "create function atref_func(p text) returns attbl immutable\n  language sql AS $$select p::public.attbl;$$;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "alter table attbl alter column a type text;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "select atref_func('(\\\\x4649584d45)');\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "drop function atref_func;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "drop table attbl;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\n-- similarly, if the rowtype is used as the function argument type, it's allowed\ncreate table attbl(a bytea);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "create function atref_func(p attbl) returns text immutable\n  language sql AS $$select p::text;$$;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "alter table attbl alter column a type text;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "select atref_func('(\\\\x4649584d45)');\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "drop function atref_func;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "drop table attbl;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n-- If it's used in a function's argument DEFAULT expression, however, it's not\n-- allowed. The expression is stored in parse-analyzed format in the catalog,\n-- and would need to be rewritten.\n-- FIXME: This is currently allowed, but it's broken\ncreate table attbl(a bytea);\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "create function atref_func(p attbl default '(\\\\x4649584d45)') returns attbl\n  immutable language sql AS $$select p;$$;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "alter table attbl alter column a type text;  -- someday this should work\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "select atref_func();\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "drop function atref_func;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "drop table attbl;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- A DEFAULT that doesn't refer the type doesn't prevent altering it. (This\n-- function does have a dependency on the rowtype, because it's used as the\n-- return type; otherwise there'd be no reason to think that this would prevent\n-- altering it.)\ncreate table attbl(a bytea);\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "create function atref_func(p text default '(\\\\x4649584d45)') returns attbl\n  immutable language sql AS $$select p::public.attbl ;$$;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "alter table attbl alter column a type text;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "select atref_func();\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "drop function atref_func;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "drop table attbl;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- If it's used in a SQL function body, cannot allow it. The body is stored in\n-- the catalog in a parse-analyzed format and would need to be rewritten.\n-- FIXME: This is currently allowed, but it's broken\ncreate table attbl(a bytea);\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "create function atref_func() returns attbl\n  immutable language sql begin atomic select '(\\\\x4649584d45)'::attbl; end;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "alter table attbl alter column a type text;  -- someday this should work\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "select atref_func();\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "drop function atref_func;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "drop table attbl;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- in column default\ncreate table attbl(a bytea);\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "create table atref(b text default '(\\\\x4649584d45)'::attbl);\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "alter table attbl alter column a type text;  -- someday this should work\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "drop table atref;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "drop table attbl;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- in PARTITION BY clause\ncreate table attbl(a numeric);\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "create table atref(b text) partition by range ((('(1)'::attbl).a + length(b)));\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "create table atref_part(b text);\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "alter table atref attach partition atref_part for values from (1) to (2);\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "alter table attbl alter column a type bigint;  -- someday this should work\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "drop table atref, attbl;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- in PARTITION BY clause, when the type is the expression's return type, but\n-- the exprssion doesn't otherwise depend on it\nCREATE TYPE atcomp AS (a bytea);\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "CREATE FUNCTION atfunc(int) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$\n  BEGIN RETURN ROW($1); END\n$$;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "CREATE TABLE atref (c int) PARTITION BY LIST (atfunc(c));\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "CREATE TABLE atref_1 PARTITION OF atref FOR VALUES IN ('(\\\\x4649584d45)'::atcomp);\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE; -- someday this should work\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nselect pg_catalog.pg_get_expr(c.relpartbound, c.oid) from pg_class c where relname='atref_1';\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "select pg_get_partition_constraintdef('atref_1'::regclass);\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nDROP TABLE atref;\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "DROP FUNCTION atfunc(int);\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "DROP TYPE atcomp;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n-- in an index expression, on an index of a different table.\n--\n-- Surprisingly, this is accepted and works. ALTER TABLE command will rebuild\n-- the index since it refers to the altered column, even though the index is on\n-- a different table. It's rather accidental though: if the expression didn't\n-- contain the FieldSelect, it would not have a dependency on the column, would\n-- not get rebuilt, and the Const stored in the index definition would be\n-- broken.\ncreate table attbl(a numeric);\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "create table atref(data text);\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "create index atref_idx on atref ((('(1)'::attbl).a + length(data)));\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "alter table attbl alter column a type bigint;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "select pg_get_indexdef('atref_idx'::regclass);\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "drop table atref, attbl;\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- Similarly, this is accepted. The expression doesn't have a dependency on the\n-- rowtype, only on the function and on the column. ALTER TABLE command will\n-- rebuild the index since it refers to the altered column, even though the\n-- index is on a different table.\ncreate table attbl(a numeric);\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "create table atref(data text);\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "create function atconst() RETURNS attbl LANGUAGE sql IMMUTABLE AS $$\n  SELECT '(1)'::public.attbl;\n$$;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "create index atref_idx on atref (((atconst()).a + length(data)));\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "alter table attbl alter column a type bigint;\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "select pg_get_indexdef('atref_idx'::regclass);\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "drop table atref, attbl cascade;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- in an index expression, but the index expression has a whole-row reference to\n-- the row type, rather than an individual column\ncreate table attbl(a bytea);\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "create table atref(data text);\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "insert into atref(data) values ('\\x4649584d45');\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "create index atref_idx on atref (('(\\\\x4649584d45)'::attbl = '(\\\\x4649584d45)'::attbl));\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "-- FIXME: This is currently allowed, but it's broken\nalter table attbl alter column a type text; -- someday this should work\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "select pg_get_indexdef('atref_idx'::regclass);\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "insert into atref(data) VALUES ('\\x4649584d45');\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "drop table atref, attbl;\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\n-- in an index expression, with a function returning the composite type\nCREATE TYPE atcomp AS (a numeric);\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "CREATE TABLE atref (c int);\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "CREATE FUNCTION atfunc(numeric) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN ('('||$1||')')::atcomp; END$$;\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "CREATE INDEX atref_idx ON atref(atfunc(c));\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\ninsert into atref values (123);\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\n-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE bigint CASCADE; -- someday this should work\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\n-- Show that the index is broken: seq scan produces different result for the\n-- same query. The query should return the one row in the table.\nbegin;\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "set local enable_bitmapscan=off;\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\nset local enable_seqscan=off;\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "set local enable_indexscan=on;\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "explain (costs off) select * from atref where atfunc(c) = '(123)'::atcomp;\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "select * from atref where atfunc(c) = '(123)'::atcomp;\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nset local enable_seqscan=on;\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "set local enable_indexscan=off;\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "explain (costs off) select * from atref where atfunc(c) < '(123)'::atcomp;\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "select * from atref where atfunc(c) < '(123)'::atcomp;\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\nrollback;\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "\nDROP TABLE atref;\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "DROP FUNCTION atfunc(numeric);\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "DROP TYPE atcomp;\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "\n\n-- Altering a rowtype that's used, via a function return type, in statistics,\n-- should either error out or throw away the statistics\n-- FIXME: This is currently broken\nCREATE TYPE atcomp AS (a int);\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "CREATE TABLE atref (c int, d int);\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "CREATE FUNCTION atfunc(int) RETURNS atcomp IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RETURN ROW($1); END$$;\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\n-- build extended stats on the function returning the composite type\nCREATE STATISTICS atstat (mcv) ON atfunc(c), d FROM atref;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "INSERT INTO atref SELECT 100+i, 100+i FROM generate_series(1, 1000) i;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\n-- stores the composite datums in pg_statistic_ext_data.stdexpr\nANALYZE atref;\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "\n-- show that we can convert stxdexpr to text without showing the unreproducible\n-- result\nSELECT length(stxdexpr::text) > 0 FROM pg_statistic_ext pse JOIN pg_statistic_ext_data psed ON (pse.oid = psed.stxoid) WHERE stxrelid = 'atref'::regclass;\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE; -- someday this should work\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "\nSELECT length(stxdexpr::text) > 0 FROM pg_statistic_ext pse JOIN pg_statistic_ext_data psed ON (pse.oid = psed.stxoid) WHERE stxrelid = 'atref'::regclass;\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "\nDROP TABLE atref;\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "DROP FUNCTION atfunc(int);\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "DROP TYPE atcomp;\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\n-- A domain's DEFAULT expression can depend on a composite type. We can't allow\n-- altering the involved composite type in that case, because we'd need to\n-- rewrite the DEFAULT expression.\nCREATE TYPE atcomp AS (a bytea);\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "CREATE DOMAIN atdomain AS atcomp DEFAULT '(\\\\x4649584d45)'::atcomp;\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "select pg_catalog.pg_get_expr(t.typdefaultbin, 'pg_catalog.pg_type'::pg_catalog.regclass) AS typdefaultbin from pg_type t where oid='atdomain'::regtype;\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "DROP DOMAIN atdomain;\n",
+   "offset": 226
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "DROP TYPE atcomp;\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\n-- Same, but the domain is on the rowtype's array type\nCREATE TYPE atcomp AS (a bytea);\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "CREATE DOMAIN atdomainarr AS atcomp[] DEFAULT '{(\\\\x4649584d45)}'::atcomp[];\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "-- FIXME: This is currently allowed, but it's broken\nALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE;\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "select pg_catalog.pg_get_expr(t.typdefaultbin, 'pg_catalog.pg_type'::pg_catalog.regclass) AS typdefaultbin from pg_type t where oid='atdomainarr'::regtype;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\nDROP DOMAIN atdomainarr;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "DROP TYPE atcomp;\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\n-- Document that after the upcoming changes, we disallow changing a composite\n-- type even if the dependency is via an expression that does not actually store\n-- a composite type in the parse-analyzed form. That is currently allowed, but\n-- it's bogus because the ROW() expression no longer works.\nCREATE TYPE atcomp AS (a int);\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "CREATE DOMAIN atdomain AS atcomp DEFAULT ROW(333)::atcomp;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE oid = 'atdomain'::regtype;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text; -- should fail\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\n-- FIXME: demonstrate that it's currently broken\nbegin;\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "create table atab (a atdomain);\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "insert into atab values (default);\n",
+   "offset": 251
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "rollback;\n",
+   "offset": 252
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\nDROP DOMAIN atdomain;\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "DROP TYPE atcomp;\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "\n-- If the dependency is via a DEFAULT NULL domain, we do allow the type to be\n-- altered. That makes sense because there's no default expression in that case.\nCREATE TYPE atcomp AS (a int);\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "CREATE DOMAIN atdomain AS atcomp DEFAULT NULL;\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "SELECT pg_get_expr(typdefaultbin, 0) FROM pg_type WHERE oid = 'atdomain'::regtype;\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "ALTER TYPE atcomp ALTER ATTRIBUTE a TYPE text CASCADE;\n",
+   "offset": 262
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\nDROP DOMAIN atdomain;\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "DROP TYPE atcomp;\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\n-- If the rowtype is used in a CHECK constraint, cannot allow it. The constraint\n-- expression would need to be rewritten.\ncreate table at_tab1 (a int, b numeric);\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "create table at_tab2 (x int, y text, check((x,y)::at_tab1 = (1,'42')::at_tab1));\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "alter table at_tab1 alter column b type bigint; -- FIXME: should fail\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "select pg_catalog.pg_get_constraintdef(r.oid, true) from pg_catalog.pg_constraint r\n  where r.conrelid = 'at_tab2'::regclass;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "insert into at_tab2 values (1, '42');\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "drop table at_tab1, at_tab2;\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "\n-- Rowtype constant appears in the CHECK constraint\n-- FIXME: should fail, but instead, the constant stored in the catalog is corrupted\ncreate table at_tab1 (a int, b bytea);\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "create table at_tab2 (x int, y text, check(y::text = '(1,\\\\x4649584d45)'::at_tab1::text));\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "alter table at_tab1 alter column b type text; -- FIXME: should fail\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "select pg_catalog.pg_get_constraintdef(r.oid, true) from pg_catalog.pg_constraint r\n  where r.conrelid = 'at_tab2'::regclass;\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "drop table at_tab1, at_tab2;\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "\n-- Test using the rowtype in a column of a partitioned table, too\ncreate table at_tab1 (a int, b text) partition by list(a);\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "create table at_tab2 (x int, y at_tab1);\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "alter table at_tab1 alter column b type varchar; -- fails\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "drop table at_tab1, at_tab2;\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "\n-- Document that we allow altering a column even if a function depends on it\ncreate table at_tab1 (a int, b text);\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "create function at_tab1_eq(at_tab1, at_tab1)\nreturns bool immutable\nlanguage sql as $$ select true $$;\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "alter table at_tab1 alter column a type int8;\n",
+   "offset": 297
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "\n-- We also allow it even if an operator depends on it\ncreate operator === (leftarg = at_tab1, rightarg = at_tab1, function = at_tab1_eq);\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "alter table at_tab1 alter column a type int4;\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "drop operator ===(at_tab1, at_tab1);\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "drop function at_tab1_eq(at_tab1, at_tab1);\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "\n-- We also allow it for casts\ncreate function at_tab1_cast(text) returns at_tab1\nimmutable language sql\nas $$select ('1', $1)::public.at_tab1$$;\n",
+   "offset": 304
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "create cast (text as at_tab1) with function at_tab1_cast(text);\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "alter table at_tab1 alter column b type varchar;\n",
+   "offset": 310
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "drop cast (text as at_tab1);\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "drop function at_tab1_cast(text);\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "drop table at_tab1;\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "\n-- A view that uses the row type as its column type doesn't by itself prevent\n-- altering the rowtype. In this example, the view relation has a dependency on\n-- the 'at_tab1' rowtype because it's the view's column type, but the rewrite\n-- rule does not have a dependency on the type, only on the function.\ncreate table at_tab1 (a int, b bytea);\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "create function at_tab1_const() returns at_tab1 language plpgsql as $$\n  begin return '(1,ok)'::at_tab1; end;\n$$;\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "create view at_view1 as select at_tab1_const();\n",
+   "offset": 323
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "alter table at_tab1 alter column b type text; -- allowed\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "select * from at_view1;\n",
+   "offset": 325
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "drop view at_view1;\n",
+   "offset": 326
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "drop function at_tab1_const();\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "drop table at_tab1;\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "\n-- However, if the view expression uses the type in any other way, and hence the\n-- rewrite rule has a dependency on the type, we don't allow altering it as the\n-- rewrite rule would need to be rewritten.\ncreate table attbl(a bytea);\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "create view atrefview as\n  select '1' as a, (('(\\\\x4649584d45)'::attbl = '(\\\\x4649584d45)'::attbl)) as b;\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "alter table attbl alter column a type text; -- fails\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "drop view atrefview;\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "drop table attbl;\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "\n-- Adding a domain constraint changes nothing on disk, so a stored Const of a\n-- domain over the composite type does not block it either.\ncreate type at_ct1 as (a int, b int);\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "create domain at_dom1 as at_ct1;\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "create view at_domv1 as select '(1,2)'::at_dom1;\n",
+   "offset": 344
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "alter domain at_dom1 add constraint at_dc1 check ((value).a >= 0); -- allowed\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "drop view at_domv1;\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "drop domain at_dom1;\n",
+   "offset": 347
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "drop type at_ct1;\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "\n-- Altering a VIRTUAL generated column reshapes the rowtype too: it is not\n-- stored in the table, but it is materialized in a stored Const of the rowtype\ncreate table at_gt (a int, x int generated always as (a) virtual);\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "create view at_gtv as select '(1,2)'::at_gt as r;\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "alter table at_gt alter column x type bigint; -- fails\n",
+   "offset": 354
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "drop view at_gtv;\n",
+   "offset": 355
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "drop table at_gt;\n",
+   "offset": 356
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "\n-- A partitioned table follows the same rewrite decision as a plain table\ncreate table at_pt (x int, y varchar(10)) partition by range (x);\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "create view at_ptv as select '(1,hi)'::at_pt;\n",
+   "offset": 360
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "alter table at_pt alter column y type varchar(20); -- fails\n",
+   "offset": 361
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "alter table at_pt alter column y type bytea using y::bytea; -- fails\n",
+   "offset": 362
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "drop view at_ptv;\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "drop table at_pt;\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "\n-- A partition key producing the row type has bound constants of it\ncreate table at_tab1 (a int, b int);\n",
+   "offset": 365
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "create table at_ptab (x int, y int) partition by list ((row(x,y)::at_tab1));\n",
+   "offset": 368
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "alter table at_tab1 alter column b type text; -- FIXME: should fail\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "drop table at_ptab, at_tab1;\n",
+   "offset": 370
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "\n-- including a whole-row key, whose bound is a datum of the partitioned rowtype\ncreate table at_ptab2 (a int, b int) partition by range ((at_ptab2));\n",
+   "offset": 371
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "create table at_ptab2_p partition of at_ptab2 for values from ('(0,0)') to ('(9,9)');\n",
+   "offset": 374
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "alter table at_ptab2 alter column a type bigint; -- FIXME: should fail\n",
+   "offset": 375
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "drop table at_ptab2;\n",
+   "offset": 376
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "\n\n--\n-- Tests for ALTER ATTRIBUTE\n--\nCREATE TYPE test_type1 AS (a int, b text);\n",
+   "offset": 377
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "CREATE TABLE test_tbl1 (x int, y test_type1);\n",
+   "offset": 383
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "offset": 384
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "\n-- Cannot alter composite type if it appears in an index expression.\n-- The index contains datums of the composite type, and would need\n-- to be rebuilt.\nDROP TABLE test_tbl1;\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "CREATE TABLE test_tbl1 (x int, y text);\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "CREATE INDEX test_tbl1_idx ON test_tbl1((row(x,y)::test_type1));\n",
+   "offset": 391
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "offset": 392
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "DROP INDEX test_tbl1_idx;\n",
+   "offset": 393
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "\n-- same for its array type\nCREATE FUNCTION construct_test_type_arr(x int, y text) RETURNS test_type1[]\n  LANGUAGE plpgsql IMMUTABLE\n  AS $$ begin return array[row(x, y)::test_type1]; end; $$;\n",
+   "offset": 394
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "CREATE INDEX test_tbl1_idx ON test_tbl1(construct_test_type_arr(x, y));\n",
+   "offset": 399
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "begin;\n",
+   "offset": 400
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- FIXME: should fail\n",
+   "offset": 401
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "rollback;\n",
+   "offset": 402
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "DROP INDEX test_tbl1_idx;\n",
+   "offset": 403
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "DROP FUNCTION construct_test_type_arr;\n",
+   "offset": 404
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "\n-- Cannot alter composite type if it appears in an extended statistics\n-- expression. The statistics entry stores datums of the type on disk,\n-- which would also need to be rewritten.\nCREATE STATISTICS test_tbl1_st (mcv) ON (row(x,y)::test_type1), x FROM test_tbl1;\n",
+   "offset": 405
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "offset": 410
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "DROP STATISTICS test_tbl1_st;\n",
+   "offset": 411
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "\n-- same wrapped in a container type\nCREATE TYPE container_type AS (a int, b test_type1);\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "CREATE STATISTICS test_tbl1_st (mcv) ON (row(x, row(x,y)::test_type1)::container_type), x FROM test_tbl1;\n",
+   "offset": 415
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "offset": 416
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "DROP STATISTICS test_tbl1_st;\n",
+   "offset": 417
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "CREATE STATISTICS test_tbl1_st (mcv) ON (coalesce(row(x, row(x,y)::test_type1)::container_type, NULL)), x FROM test_tbl1;\n",
+   "offset": 418
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "offset": 419
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "DROP STATISTICS test_tbl1_st;\n",
+   "offset": 420
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "CREATE STATISTICS test_tbl1_st (mcv) ON (array[row(x, row(x,y)::test_type1)::container_type]), x FROM test_tbl1;\n",
+   "offset": 421
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "ALTER TYPE test_type1 ALTER ATTRIBUTE b TYPE varchar; -- fails\n",
+   "offset": 422
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/alter_column_type.out\", \"first_judged_line\": 336, \"judged_steps\": [184, 196, 201, 202, 229, 233, 236, 239], \"other_test_files\": [\"src/test/regress/sql/alter_table.sql\"], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [], \"setup_files\": [], \"steps_lines\": [1, 422], \"test_file\": \"src/test/regress/sql/alter_column_type.sql\", \"unechoed_steps\": []}"
+}

@@ -1,0 +1,589 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-65507f0daa8f",
+ "source": {
+  "kind": "git",
+  "commit": "65507f0daa8fa08a2319b37ec1b65d3f044d3b8f",
+  "date": "2026-11-18T14:13:56+13:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix possible crash with Incremental Sort when boundedness changes",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- When there is a LIMIT clause, incremental sort is beneficial because\n-- it only has to sort some of the groups, and not the entire table.\nexplain (costs off)\nselect * from (select * from tenk1 order by four) t order by four, ten\nlimit 1;\n",
+   "\n-- When work_mem is not enough to sort the entire table, incremental sort\n-- may be faster if individual groups still fit into work_mem.\nset work_mem to '2MB';\n",
+   "explain (costs off)\nselect * from (select * from tenk1 order by four) t order by four, ten;\n",
+   "reset work_mem;\n",
+   "\ncreate table t(a integer, b integer);\n",
+   "\ncreate or replace function explain_analyze_without_memory(query text)\nreturns table (out_line text) language plpgsql\nas\n$$\ndeclare\n  line text;\nbegin\n  for line in\n    execute 'explain (analyze, costs off, summary off, timing off, buffers off) ' || query\n  loop\n    out_line := regexp_replace(line, '\\d+kB', 'NNkB', 'g');\n    return next;\n  end loop;\nend;\n$$;\n",
+   "\ncreate or replace function explain_analyze_inc_sort_nodes(query text)\nreturns jsonb language plpgsql\nas\n$$\ndeclare\n  elements jsonb;\n  element jsonb;\n  matching_nodes jsonb := '[]'::jsonb;\nbegin\n  execute 'explain (analyze, costs off, summary off, timing off, buffers off, format ''json'') ' || query into strict elements;\n  while jsonb_array_length(elements) > 0 loop\n    element := elements->0;\n    elements := elements - 0;\n    case jsonb_typeof(element)\n    when 'array' then\n      if jsonb_array_length(element) > 0 then\n        elements := elements || element;\n      end if;\n    when 'object' then\n      if element ? 'Plan' then\n        elements := elements || jsonb_build_array(element->'Plan');\n        element := element - 'Plan';\n      else\n        if element ? 'Plans' then\n          elements := elements || jsonb_build_array(element->'Plans');\n          element := element - 'Plans';\n        end if;\n        if (element->>'Node Type')::text = 'Incremental Sort' then\n          matching_nodes := matching_nodes || element;\n        end if;\n      end if;\n    end case;\n  end loop;\n  return matching_nodes;\nend;\n$$;\n",
+   "\ncreate or replace function explain_analyze_inc_sort_nodes_without_memory(query text)\nreturns jsonb language plpgsql\nas\n$$\ndeclare\n  nodes jsonb := '[]'::jsonb;\n  node jsonb;\n  group_key text;\n  space_key text;\nbegin\n  for node in select * from jsonb_array_elements(explain_analyze_inc_sort_nodes(query)) t loop\n    for group_key in select unnest(array['Full-sort Groups', 'Pre-sorted Groups']::text[]) t loop\n      for space_key in select unnest(array['Sort Space Memory', 'Sort Space Disk']::text[]) t loop\n        node := jsonb_set(node, array[group_key, space_key, 'Average Sort Space Used'], '\"NN\"', false);\n        node := jsonb_set(node, array[group_key, space_key, 'Peak Sort Space Used'], '\"NN\"', false);\n      end loop;\n    end loop;\n    nodes := nodes || node;\n  end loop;\n  return nodes;\nend;\n$$;\n",
+   "\ncreate or replace function explain_analyze_inc_sort_nodes_verify_invariants(query text)\nreturns bool language plpgsql\nas\n$$\ndeclare\n  node jsonb;\n  group_stats jsonb;\n  group_key text;\n  space_key text;\nbegin\n  for node in select * from jsonb_array_elements(explain_analyze_inc_sort_nodes(query)) t loop\n    for group_key in select unnest(array['Full-sort Groups', 'Pre-sorted Groups']::text[]) t loop\n      group_stats := node->group_key;\n      for space_key in select unnest(array['Sort Space Memory', 'Sort Space Disk']::text[]) t loop\n        if (group_stats->space_key->'Peak Sort Space Used')::bigint < (group_stats->space_key->'Peak Sort Space Used')::bigint then\n          raise exception '% has invalid max space < average space', group_key;\n        end if;\n      end loop;\n    end loop;\n  end loop;\n  return true;\nend;\n$$;\n",
+   "\n-- A single large group tested around each mode transition point.\ninsert into t(a, b) select i/100 + 1, i + 1 from generate_series(0, 999) n(i);\n",
+   "analyze t;\n",
+   "explain (costs off) select * from (select * from t order by a) s order by a, b limit 31;\n",
+   "select * from (select * from t order by a) s order by a, b limit 31;\n",
+   "explain (costs off) select * from (select * from t order by a) s order by a, b limit 32;\n",
+   "select * from (select * from t order by a) s order by a, b limit 32;\n",
+   "explain (costs off) select * from (select * from t order by a) s order by a, b limit 33;\n",
+   "select * from (select * from t order by a) s order by a, b limit 33;\n",
+   "explain (costs off) select * from (select * from t order by a) s order by a, b limit 65;\n",
+   "select * from (select * from t order by a) s order by a, b limit 65;\n",
+   "explain (costs off) select * from (select * from t order by a) s order by a, b limit 66;\n",
+   "select * from (select * from t order by a) s order by a, b limit 66;\n",
+   "delete from t;\n",
+   "\n-- An initial large group followed by a small group.\ninsert into t(a, b) select i/50 + 1, i + 1 from generate_series(0, 999) n(i);\n",
+   "analyze t;\n",
+   "explain (costs off) select * from (select * from t order by a) s order by a, b limit 55;\n",
+   "select * from (select * from t order by a) s order by a, b limit 55;\n",
+   "-- Test EXPLAIN ANALYZE with only a fullsort group.\nselect explain_analyze_without_memory('select * from (select * from t order by a) s order by a, b limit 55');\n",
+   "select jsonb_pretty(explain_analyze_inc_sort_nodes_without_memory('select * from (select * from t order by a) s order by a, b limit 55'));\n",
+   "select explain_analyze_inc_sort_nodes_verify_invariants('select * from (select * from t order by a) s order by a, b limit 55');\n",
+   "delete from t;\n",
+   "\n-- An initial small group followed by a large group.\ninsert into t(a, b) select (case when i < 5 then i else 9 end), i from generate_series(1, 1000) n(i);\n",
+   "analyze t;\n",
+   "explain (costs off) select * from (select * from t order by a) s order by a, b limit 70;\n",
+   "select * from (select * from t order by a) s order by a, b limit 70;\n",
+   "-- Checks case where we hit a group boundary at the last tuple of a batch.\n-- Because the full sort state is bounded, we scan 64 tuples (the mode\n-- transition point) but only retain 5. Thus when we transition modes, all\n-- tuples in the full sort state have different prefix keys.\nexplain (costs off) select * from (select * from t order by a) s order by a, b limit 5;\n",
+   "select * from (select * from t order by a) s order by a, b limit 5;\n",
+   "\n-- Test rescan.\nbegin;\n",
+   "-- We force the planner to choose a plan with incremental sort on the right side\n-- of a nested loop join node. That way we trigger the rescan code path.\nset local enable_hashjoin = off;\n",
+   "set local enable_mergejoin = off;\n",
+   "set local enable_material = off;\n",
+   "set local enable_sort = off;\n",
+   "explain (costs off) select * from t left join (select * from (select * from t order by a) v order by a, b) s on s.a = t.a where t.a in (1, 2);\n",
+   "select * from t left join (select * from (select * from t order by a) v order by a, b) s on s.a = t.a where t.a in (1, 2);\n",
+   "rollback;\n",
+   "\n-- try rescan with a LIMIT node where some scans receive a LIMIT NULL and\n-- others receive a LIMIT <n>.\n\n-- Ensure we get an Incremental Sort plan\nexplain (costs off)\nselect v.n, count(*) from (values (null::int), (3), (null::int)) v(n),\nlateral (select unique1 from tenk1 where hundred < 2\n         order by hundred, unique1 limit v.n) s\ngroup by v.n\norder by v.n;\n",
+   "\n-- Check we get the correct results from that plan\nselect v.n, count(*) from (values (null::int), (3), (null::int)) v(n),\nlateral (select unique1 from tenk1 where hundred < 2\n         order by hundred, unique1 limit v.n) s\ngroup by v.n\norder by v.n;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "incremental_sort"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- When there is a LIMIT clause, incremental sort is beneficial because\n-- it only has to sort some of the groups, and not the entire table.\nexplain (costs off)\nselect * from (select * from tenk1 order by four) t order by four, ten\nlimit 1;\n               QUERY PLAN                \n-----------------------------------------\n Limit\n   ->  Incremental Sort\n         Sort Key: tenk1.four, tenk1.ten\n         Presorted Key: tenk1.four\n         ->  Sort\n               Sort Key: tenk1.four\n               ->  Seq Scan on tenk1\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- When work_mem is not enough to sort the entire table, incremental sort\n-- may be faster if individual groups still fit into work_mem.\nset work_mem to '2MB';\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "explain (costs off)\nselect * from (select * from tenk1 order by four) t order by four, ten;\n            QUERY PLAN             \n-----------------------------------\n Incremental Sort\n   Sort Key: tenk1.four, tenk1.ten\n   Presorted Key: tenk1.four\n   ->  Sort\n         Sort Key: tenk1.four\n         ->  Seq Scan on tenk1\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "reset work_mem;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "create table t(a integer, b integer);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "create or replace function explain_analyze_without_memory(query text)\nreturns table (out_line text) language plpgsql\nas\n$$\ndeclare\n  line text;\nbegin\n  for line in\n    execute 'explain (analyze, costs off, summary off, timing off, buffers off) ' || query\n  loop\n    out_line := regexp_replace(line, '\\d+kB', 'NNkB', 'g');\n    return next;\n  end loop;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "create or replace function explain_analyze_inc_sort_nodes(query text)\nreturns jsonb language plpgsql\nas\n$$\ndeclare\n  elements jsonb;\n  element jsonb;\n  matching_nodes jsonb := '[]'::jsonb;\nbegin\n  execute 'explain (analyze, costs off, summary off, timing off, buffers off, format ''json'') ' || query into strict elements;\n  while jsonb_array_length(elements) > 0 loop\n    element := elements->0;\n    elements := elements - 0;\n    case jsonb_typeof(element)\n    when 'array' then\n      if jsonb_array_length(element) > 0 then\n        elements := elements || element;\n      end if;\n    when 'object' then\n      if element ? 'Plan' then\n        elements := elements || jsonb_build_array(element->'Plan');\n        element := element - 'Plan';\n      else\n        if element ? 'Plans' then\n          elements := elements || jsonb_build_array(element->'Plans');\n          element := element - 'Plans';\n        end if;\n        if (element->>'Node Type')::text = 'Incremental Sort' then\n          matching_nodes := matching_nodes || element;\n        end if;\n      end if;\n    end case;\n  end loop;\n  return matching_nodes;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "create or replace function explain_analyze_inc_sort_nodes_without_memory(query text)\nreturns jsonb language plpgsql\nas\n$$\ndeclare\n  nodes jsonb := '[]'::jsonb;\n  node jsonb;\n  group_key text;\n  space_key text;\nbegin\n  for node in select * from jsonb_array_elements(explain_analyze_inc_sort_nodes(query)) t loop\n    for group_key in select unnest(array['Full-sort Groups', 'Pre-sorted Groups']::text[]) t loop\n      for space_key in select unnest(array['Sort Space Memory', 'Sort Space Disk']::text[]) t loop\n        node := jsonb_set(node, array[group_key, space_key, 'Average Sort Space Used'], '\"NN\"', false);\n        node := jsonb_set(node, array[group_key, space_key, 'Peak Sort Space Used'], '\"NN\"', false);\n      end loop;\n    end loop;\n    nodes := nodes || node;\n  end loop;\n  return nodes;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "create or replace function explain_analyze_inc_sort_nodes_verify_invariants(query text)\nreturns bool language plpgsql\nas\n$$\ndeclare\n  node jsonb;\n  group_stats jsonb;\n  group_key text;\n  space_key text;\nbegin\n  for node in select * from jsonb_array_elements(explain_analyze_inc_sort_nodes(query)) t loop\n    for group_key in select unnest(array['Full-sort Groups', 'Pre-sorted Groups']::text[]) t loop\n      group_stats := node->group_key;\n      for space_key in select unnest(array['Sort Space Memory', 'Sort Space Disk']::text[]) t loop\n        if (group_stats->space_key->'Peak Sort Space Used')::bigint < (group_stats->space_key->'Peak Sort Space Used')::bigint then\n          raise exception '% has invalid max space < average space', group_key;\n        end if;\n      end loop;\n    end loop;\n  end loop;\n  return true;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- A single large group tested around each mode transition point.\ninsert into t(a, b) select i/100 + 1, i + 1 from generate_series(0, 999) n(i);\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "analyze t;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 31;\n           QUERY PLAN            \n---------------------------------\n Limit\n   ->  Incremental Sort\n         Sort Key: t.a, t.b\n         Presorted Key: t.a\n         ->  Sort\n               Sort Key: t.a\n               ->  Seq Scan on t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "select * from (select * from t order by a) s order by a, b limit 31;\n a | b  \n---+----\n 1 |  1\n 1 |  2\n 1 |  3\n 1 |  4\n 1 |  5\n 1 |  6\n 1 |  7\n 1 |  8\n 1 |  9\n 1 | 10\n 1 | 11\n 1 | 12\n 1 | 13\n 1 | 14\n 1 | 15\n 1 | 16\n 1 | 17\n 1 | 18\n 1 | 19\n 1 | 20\n 1 | 21\n 1 | 22\n 1 | 23\n 1 | 24\n 1 | 25\n 1 | 26\n 1 | 27\n 1 | 28\n 1 | 29\n 1 | 30\n 1 | 31\n(31 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 32;\n           QUERY PLAN            \n---------------------------------\n Limit\n   ->  Incremental Sort\n         Sort Key: t.a, t.b\n         Presorted Key: t.a\n         ->  Sort\n               Sort Key: t.a\n               ->  Seq Scan on t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "select * from (select * from t order by a) s order by a, b limit 32;\n a | b  \n---+----\n 1 |  1\n 1 |  2\n 1 |  3\n 1 |  4\n 1 |  5\n 1 |  6\n 1 |  7\n 1 |  8\n 1 |  9\n 1 | 10\n 1 | 11\n 1 | 12\n 1 | 13\n 1 | 14\n 1 | 15\n 1 | 16\n 1 | 17\n 1 | 18\n 1 | 19\n 1 | 20\n 1 | 21\n 1 | 22\n 1 | 23\n 1 | 24\n 1 | 25\n 1 | 26\n 1 | 27\n 1 | 28\n 1 | 29\n 1 | 30\n 1 | 31\n 1 | 32\n(32 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 33;\n           QUERY PLAN            \n---------------------------------\n Limit\n   ->  Incremental Sort\n         Sort Key: t.a, t.b\n         Presorted Key: t.a\n         ->  Sort\n               Sort Key: t.a\n               ->  Seq Scan on t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "select * from (select * from t order by a) s order by a, b limit 33;\n a | b  \n---+----\n 1 |  1\n 1 |  2\n 1 |  3\n 1 |  4\n 1 |  5\n 1 |  6\n 1 |  7\n 1 |  8\n 1 |  9\n 1 | 10\n 1 | 11\n 1 | 12\n 1 | 13\n 1 | 14\n 1 | 15\n 1 | 16\n 1 | 17\n 1 | 18\n 1 | 19\n 1 | 20\n 1 | 21\n 1 | 22\n 1 | 23\n 1 | 24\n 1 | 25\n 1 | 26\n 1 | 27\n 1 | 28\n 1 | 29\n 1 | 30\n 1 | 31\n 1 | 32\n 1 | 33\n(33 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 65;\n           QUERY PLAN            \n---------------------------------\n Limit\n   ->  Incremental Sort\n         Sort Key: t.a, t.b\n         Presorted Key: t.a\n         ->  Sort\n               Sort Key: t.a\n               ->  Seq Scan on t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "select * from (select * from t order by a) s order by a, b limit 65;\n a | b  \n---+----\n 1 |  1\n 1 |  2\n 1 |  3\n 1 |  4\n 1 |  5\n 1 |  6\n 1 |  7\n 1 |  8\n 1 |  9\n 1 | 10\n 1 | 11\n 1 | 12\n 1 | 13\n 1 | 14\n 1 | 15\n 1 | 16\n 1 | 17\n 1 | 18\n 1 | 19\n 1 | 20\n 1 | 21\n 1 | 22\n 1 | 23\n 1 | 24\n 1 | 25\n 1 | 26\n 1 | 27\n 1 | 28\n 1 | 29\n 1 | 30\n 1 | 31\n 1 | 32\n 1 | 33\n 1 | 34\n 1 | 35\n 1 | 36\n 1 | 37\n 1 | 38\n 1 | 39\n 1 | 40\n 1 | 41\n 1 | 42\n 1 | 43\n 1 | 44\n 1 | 45\n 1 | 46\n 1 | 47\n 1 | 48\n 1 | 49\n 1 | 50\n 1 | 51\n 1 | 52\n 1 | 53\n 1 | 54\n 1 | 55\n 1 | 56\n 1 | 57\n 1 | 58\n 1 | 59\n 1 | 60\n 1 | 61\n 1 | 62\n 1 | 63\n 1 | 64\n 1 | 65\n(65 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 66;\n           QUERY PLAN            \n---------------------------------\n Limit\n   ->  Incremental Sort\n         Sort Key: t.a, t.b\n         Presorted Key: t.a\n         ->  Sort\n               Sort Key: t.a\n               ->  Seq Scan on t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "select * from (select * from t order by a) s order by a, b limit 66;\n a | b  \n---+----\n 1 |  1\n 1 |  2\n 1 |  3\n 1 |  4\n 1 |  5\n 1 |  6\n 1 |  7\n 1 |  8\n 1 |  9\n 1 | 10\n 1 | 11\n 1 | 12\n 1 | 13\n 1 | 14\n 1 | 15\n 1 | 16\n 1 | 17\n 1 | 18\n 1 | 19\n 1 | 20\n 1 | 21\n 1 | 22\n 1 | 23\n 1 | 24\n 1 | 25\n 1 | 26\n 1 | 27\n 1 | 28\n 1 | 29\n 1 | 30\n 1 | 31\n 1 | 32\n 1 | 33\n 1 | 34\n 1 | 35\n 1 | 36\n 1 | 37\n 1 | 38\n 1 | 39\n 1 | 40\n 1 | 41\n 1 | 42\n 1 | 43\n 1 | 44\n 1 | 45\n 1 | 46\n 1 | 47\n 1 | 48\n 1 | 49\n 1 | 50\n 1 | 51\n 1 | 52\n 1 | 53\n 1 | 54\n 1 | 55\n 1 | 56\n 1 | 57\n 1 | 58\n 1 | 59\n 1 | 60\n 1 | 61\n 1 | 62\n 1 | 63\n 1 | 64\n 1 | 65\n 1 | 66\n(66 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "delete from t;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- An initial large group followed by a small group.\ninsert into t(a, b) select i/50 + 1, i + 1 from generate_series(0, 999) n(i);\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "analyze t;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 55;\n           QUERY PLAN            \n---------------------------------\n Limit\n   ->  Incremental Sort\n         Sort Key: t.a, t.b\n         Presorted Key: t.a\n         ->  Sort\n               Sort Key: t.a\n               ->  Seq Scan on t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "select * from (select * from t order by a) s order by a, b limit 55;\n a | b  \n---+----\n 1 |  1\n 1 |  2\n 1 |  3\n 1 |  4\n 1 |  5\n 1 |  6\n 1 |  7\n 1 |  8\n 1 |  9\n 1 | 10\n 1 | 11\n 1 | 12\n 1 | 13\n 1 | 14\n 1 | 15\n 1 | 16\n 1 | 17\n 1 | 18\n 1 | 19\n 1 | 20\n 1 | 21\n 1 | 22\n 1 | 23\n 1 | 24\n 1 | 25\n 1 | 26\n 1 | 27\n 1 | 28\n 1 | 29\n 1 | 30\n 1 | 31\n 1 | 32\n 1 | 33\n 1 | 34\n 1 | 35\n 1 | 36\n 1 | 37\n 1 | 38\n 1 | 39\n 1 | 40\n 1 | 41\n 1 | 42\n 1 | 43\n 1 | 44\n 1 | 45\n 1 | 46\n 1 | 47\n 1 | 48\n 1 | 49\n 1 | 50\n 2 | 51\n 2 | 52\n 2 | 53\n 2 | 54\n 2 | 55\n(55 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "-- Test EXPLAIN ANALYZE with only a fullsort group.\nselect explain_analyze_without_memory('select * from (select * from t order by a) s order by a, b limit 55');\n                                        explain_analyze_without_memory                                         \n---------------------------------------------------------------------------------------------------------------\n Limit (actual rows=55.00 loops=1)\n   ->  Incremental Sort (actual rows=55.00 loops=1)\n         Sort Key: t.a, t.b\n         Presorted Key: t.a\n         Full-sort Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: NNkB  Peak Memory: NNkB\n         ->  Sort (actual rows=101.00 loops=1)\n               Sort Key: t.a\n               Sort Method: quicksort  Memory: NNkB\n               ->  Seq Scan on t (actual rows=1000.00 loops=1)\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "select jsonb_pretty(explain_analyze_inc_sort_nodes_without_memory('select * from (select * from t order by a) s order by a, b limit 55'));\n                  jsonb_pretty                   \n-------------------------------------------------\n [                                              +\n     {                                          +\n         \"Disabled\": false,                     +\n         \"Sort Key\": [                          +\n             \"t.a\",                             +\n             \"t.b\"                              +\n         ],                                     +\n         \"Node Type\": \"Incremental Sort\",       +\n         \"Actual Rows\": 55.00,                  +\n         \"Actual Loops\": 1,                     +\n         \"Async Capable\": false,                +\n         \"Presorted Key\": [                     +\n             \"t.a\"                              +\n         ],                                     +\n         \"Parallel Aware\": false,               +\n         \"Full-sort Groups\": {                  +\n             \"Group Count\": 2,                  +\n             \"Sort Methods Used\": [             +\n                 \"top-N heapsort\",              +\n                 \"quicksort\"                    +\n             ],                                 +\n             \"Sort Space Memory\": {             +\n                 \"Peak Sort Space Used\": \"NN\",  +\n                 \"Average Sort Space Used\": \"NN\"+\n             }                                  +\n         },                                     +\n         \"Parent Relationship\": \"Outer\"         +\n     }                                          +\n ]\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "select explain_analyze_inc_sort_nodes_verify_invariants('select * from (select * from t order by a) s order by a, b limit 55');\n explain_analyze_inc_sort_nodes_verify_invariants \n--------------------------------------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "delete from t;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- An initial small group followed by a large group.\ninsert into t(a, b) select (case when i < 5 then i else 9 end), i from generate_series(1, 1000) n(i);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "analyze t;\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 70;\n           QUERY PLAN            \n---------------------------------\n Limit\n   ->  Incremental Sort\n         Sort Key: t.a, t.b\n         Presorted Key: t.a\n         ->  Sort\n               Sort Key: t.a\n               ->  Seq Scan on t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "select * from (select * from t order by a) s order by a, b limit 70;\n a | b  \n---+----\n 1 |  1\n 2 |  2\n 3 |  3\n 4 |  4\n 9 |  5\n 9 |  6\n 9 |  7\n 9 |  8\n 9 |  9\n 9 | 10\n 9 | 11\n 9 | 12\n 9 | 13\n 9 | 14\n 9 | 15\n 9 | 16\n 9 | 17\n 9 | 18\n 9 | 19\n 9 | 20\n 9 | 21\n 9 | 22\n 9 | 23\n 9 | 24\n 9 | 25\n 9 | 26\n 9 | 27\n 9 | 28\n 9 | 29\n 9 | 30\n 9 | 31\n 9 | 32\n 9 | 33\n 9 | 34\n 9 | 35\n 9 | 36\n 9 | 37\n 9 | 38\n 9 | 39\n 9 | 40\n 9 | 41\n 9 | 42\n 9 | 43\n 9 | 44\n 9 | 45\n 9 | 46\n 9 | 47\n 9 | 48\n 9 | 49\n 9 | 50\n 9 | 51\n 9 | 52\n 9 | 53\n 9 | 54\n 9 | 55\n 9 | 56\n 9 | 57\n 9 | 58\n 9 | 59\n 9 | 60\n 9 | 61\n 9 | 62\n 9 | 63\n 9 | 64\n 9 | 65\n 9 | 66\n 9 | 67\n 9 | 68\n 9 | 69\n 9 | 70\n(70 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- Checks case where we hit a group boundary at the last tuple of a batch.\n-- Because the full sort state is bounded, we scan 64 tuples (the mode\n-- transition point) but only retain 5. Thus when we transition modes, all\n-- tuples in the full sort state have different prefix keys.\nexplain (costs off) select * from (select * from t order by a) s order by a, b limit 5;\n           QUERY PLAN            \n---------------------------------\n Limit\n   ->  Incremental Sort\n         Sort Key: t.a, t.b\n         Presorted Key: t.a\n         ->  Sort\n               Sort Key: t.a\n               ->  Seq Scan on t\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "select * from (select * from t order by a) s order by a, b limit 5;\n a | b \n---+---\n 1 | 1\n 2 | 2\n 3 | 3\n 4 | 4\n 9 | 5\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- Test rescan.\nbegin;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- We force the planner to choose a plan with incremental sort on the right side\n-- of a nested loop join node. That way we trigger the rescan code path.\nset local enable_hashjoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "set local enable_mergejoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "set local enable_material = off;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "set local enable_sort = off;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "explain (costs off) select * from t left join (select * from (select * from t order by a) v order by a, b) s on s.a = t.a where t.a in (1, 2);\n                   QUERY PLAN                   \n------------------------------------------------\n Nested Loop Left Join\n   Join Filter: (t_1.a = t.a)\n   ->  Seq Scan on t\n         Filter: (a = ANY ('{1,2}'::integer[]))\n   ->  Incremental Sort\n         Sort Key: t_1.a, t_1.b\n         Presorted Key: t_1.a\n         ->  Sort\n               Disabled: true\n               Sort Key: t_1.a\n               ->  Seq Scan on t t_1\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "select * from t left join (select * from (select * from t order by a) v order by a, b) s on s.a = t.a where t.a in (1, 2);\n a | b | a | b \n---+---+---+---\n 1 | 1 | 1 | 1\n 2 | 2 | 2 | 2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "rollback;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- try rescan with a LIMIT node where some scans receive a LIMIT NULL and\n-- others receive a LIMIT <n>.\n-- Ensure we get an Incremental Sort plan\nexplain (costs off)\nselect v.n, count(*) from (values (null::int), (3), (null::int)) v(n),\nlateral (select unique1 from tenk1 where hundred < 2\n         order by hundred, unique1 limit v.n) s\ngroup by v.n\norder by v.n;\n                              QUERY PLAN                               \n-----------------------------------------------------------------------\n GroupAggregate\n   Group Key: \"*VALUES*\".column1\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1\n         ->  Nested Loop\n               ->  Values Scan on \"*VALUES*\"\n               ->  Limit\n                     ->  Incremental Sort\n                           Sort Key: tenk1.hundred, tenk1.unique1\n                           Presorted Key: tenk1.hundred\n                           ->  Index Scan using tenk1_hundred on tenk1\n                                 Index Cond: (hundred < 2)\n(12 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 45,
+    "expected": "-- Check we get the correct results from that plan\nselect v.n, count(*) from (values (null::int), (3), (null::int)) v(n),\nlateral (select unique1 from tenk1 where hundred < 2\n         order by hundred, unique1 limit v.n) s\ngroup by v.n\norder by v.n;\n n | count \n---+-------\n 3 |     3\n   |   400\n(2 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "65507f0daa8fa08a2319b37ec1b65d3f044d3b8f",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- When there is a LIMIT clause, incremental sort is beneficial because\n-- it only has to sort some of the groups, and not the entire table.\nexplain (costs off)\nselect * from (select * from tenk1 order by four) t order by four, ten\nlimit 1;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- When work_mem is not enough to sort the entire table, incremental sort\n-- may be faster if individual groups still fit into work_mem.\nset work_mem to '2MB';\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "explain (costs off)\nselect * from (select * from tenk1 order by four) t order by four, ten;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "reset work_mem;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\ncreate table t(a integer, b integer);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\ncreate or replace function explain_analyze_without_memory(query text)\nreturns table (out_line text) language plpgsql\nas\n$$\ndeclare\n  line text;\nbegin\n  for line in\n    execute 'explain (analyze, costs off, summary off, timing off, buffers off) ' || query\n  loop\n    out_line := regexp_replace(line, '\\d+kB', 'NNkB', 'g');\n    return next;\n  end loop;\nend;\n$$;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\ncreate or replace function explain_analyze_inc_sort_nodes(query text)\nreturns jsonb language plpgsql\nas\n$$\ndeclare\n  elements jsonb;\n  element jsonb;\n  matching_nodes jsonb := '[]'::jsonb;\nbegin\n  execute 'explain (analyze, costs off, summary off, timing off, buffers off, format ''json'') ' || query into strict elements;\n  while jsonb_array_length(elements) > 0 loop\n    element := elements->0;\n    elements := elements - 0;\n    case jsonb_typeof(element)\n    when 'array' then\n      if jsonb_array_length(element) > 0 then\n        elements := elements || element;\n      end if;\n    when 'object' then\n      if element ? 'Plan' then\n        elements := elements || jsonb_build_array(element->'Plan');\n        element := element - 'Plan';\n      else\n        if element ? 'Plans' then\n          elements := elements || jsonb_build_array(element->'Plans');\n          element := element - 'Plans';\n        end if;\n        if (element->>'Node Type')::text = 'Incremental Sort' then\n          matching_nodes := matching_nodes || element;\n        end if;\n      end if;\n    end case;\n  end loop;\n  return matching_nodes;\nend;\n$$;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\ncreate or replace function explain_analyze_inc_sort_nodes_without_memory(query text)\nreturns jsonb language plpgsql\nas\n$$\ndeclare\n  nodes jsonb := '[]'::jsonb;\n  node jsonb;\n  group_key text;\n  space_key text;\nbegin\n  for node in select * from jsonb_array_elements(explain_analyze_inc_sort_nodes(query)) t loop\n    for group_key in select unnest(array['Full-sort Groups', 'Pre-sorted Groups']::text[]) t loop\n      for space_key in select unnest(array['Sort Space Memory', 'Sort Space Disk']::text[]) t loop\n        node := jsonb_set(node, array[group_key, space_key, 'Average Sort Space Used'], '\"NN\"', false);\n        node := jsonb_set(node, array[group_key, space_key, 'Peak Sort Space Used'], '\"NN\"', false);\n      end loop;\n    end loop;\n    nodes := nodes || node;\n  end loop;\n  return nodes;\nend;\n$$;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\ncreate or replace function explain_analyze_inc_sort_nodes_verify_invariants(query text)\nreturns bool language plpgsql\nas\n$$\ndeclare\n  node jsonb;\n  group_stats jsonb;\n  group_key text;\n  space_key text;\nbegin\n  for node in select * from jsonb_array_elements(explain_analyze_inc_sort_nodes(query)) t loop\n    for group_key in select unnest(array['Full-sort Groups', 'Pre-sorted Groups']::text[]) t loop\n      group_stats := node->group_key;\n      for space_key in select unnest(array['Sort Space Memory', 'Sort Space Disk']::text[]) t loop\n        if (group_stats->space_key->'Peak Sort Space Used')::bigint < (group_stats->space_key->'Peak Sort Space Used')::bigint then\n          raise exception '% has invalid max space < average space', group_key;\n        end if;\n      end loop;\n    end loop;\n  end loop;\n  return true;\nend;\n$$;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- A single large group tested around each mode transition point.\ninsert into t(a, b) select i/100 + 1, i + 1 from generate_series(0, 999) n(i);\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "analyze t;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 31;\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "select * from (select * from t order by a) s order by a, b limit 31;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 32;\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "select * from (select * from t order by a) s order by a, b limit 32;\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 33;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "select * from (select * from t order by a) s order by a, b limit 33;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 65;\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "select * from (select * from t order by a) s order by a, b limit 65;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 66;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "select * from (select * from t order by a) s order by a, b limit 66;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "delete from t;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- An initial large group followed by a small group.\ninsert into t(a, b) select i/50 + 1, i + 1 from generate_series(0, 999) n(i);\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "analyze t;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 55;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "select * from (select * from t order by a) s order by a, b limit 55;\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "-- Test EXPLAIN ANALYZE with only a fullsort group.\nselect explain_analyze_without_memory('select * from (select * from t order by a) s order by a, b limit 55');\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "select jsonb_pretty(explain_analyze_inc_sort_nodes_without_memory('select * from (select * from t order by a) s order by a, b limit 55'));\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "select explain_analyze_inc_sort_nodes_verify_invariants('select * from (select * from t order by a) s order by a, b limit 55');\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "delete from t;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- An initial small group followed by a large group.\ninsert into t(a, b) select (case when i < 5 then i else 9 end), i from generate_series(1, 1000) n(i);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "analyze t;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "explain (costs off) select * from (select * from t order by a) s order by a, b limit 70;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "select * from (select * from t order by a) s order by a, b limit 70;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "-- Checks case where we hit a group boundary at the last tuple of a batch.\n-- Because the full sort state is bounded, we scan 64 tuples (the mode\n-- transition point) but only retain 5. Thus when we transition modes, all\n-- tuples in the full sort state have different prefix keys.\nexplain (costs off) select * from (select * from t order by a) s order by a, b limit 5;\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "select * from (select * from t order by a) s order by a, b limit 5;\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n-- Test rescan.\nbegin;\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "-- We force the planner to choose a plan with incremental sort on the right side\n-- of a nested loop join node. That way we trigger the rescan code path.\nset local enable_hashjoin = off;\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "set local enable_mergejoin = off;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "set local enable_material = off;\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "set local enable_sort = off;\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "explain (costs off) select * from t left join (select * from (select * from t order by a) v order by a, b) s on s.a = t.a where t.a in (1, 2);\n",
+   "offset": 162
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "select * from t left join (select * from (select * from t order by a) v order by a, b) s on s.a = t.a where t.a in (1, 2);\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "rollback;\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- try rescan with a LIMIT node where some scans receive a LIMIT NULL and\n-- others receive a LIMIT <n>.\n\n-- Ensure we get an Incremental Sort plan\nexplain (costs off)\nselect v.n, count(*) from (values (null::int), (3), (null::int)) v(n),\nlateral (select unique1 from tenk1 where hundred < 2\n         order by hundred, unique1 limit v.n) s\ngroup by v.n\norder by v.n;\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- Check we get the correct results from that plan\nselect v.n, count(*) from (values (null::int), (3), (null::int)) v(n),\nlateral (select unique1 from tenk1 where hundred < 2\n         order by hundred, unique1 limit v.n) s\ngroup by v.n\norder by v.n;\n",
+   "offset": 176
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/incremental_sort.out\", \"first_judged_line\": 165, \"judged_steps\": [44, 45], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 182], \"test_file\": \"src/test/regress/sql/incremental_sort.sql\", \"unechoed_steps\": []}"
+}

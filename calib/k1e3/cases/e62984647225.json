@@ -1,0 +1,241 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-e62984647225",
+ "source": {
+  "kind": "git",
+  "commit": "e629846472255c7a636c453a522755ef05489c90",
+  "date": "2024-03-11T18:19:56+13:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix incorrect accessing of pfree'd memory in Memoize",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- Perform tests on the Memoize node.\n\n-- The cache hits/misses/evictions from the Memoize node can vary between\n-- machines.  Let's just replace the number with an 'N'.  In order to allow us\n-- to perform validation when the measure was zero, we replace a zero value\n-- with \"Zero\".  All other numbers are replaced with 'N'.\ncreate function explain_memoize(query text, hide_hitmiss bool) returns setof text\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\nbegin\n    for ln in\n        execute format('explain (analyze, costs off, summary off, timing off) %s',\n            query)\n    loop\n        if hide_hitmiss = true then\n                ln := regexp_replace(ln, 'Hits: 0', 'Hits: Zero');\n                ln := regexp_replace(ln, 'Hits: \\d+', 'Hits: N');\n                ln := regexp_replace(ln, 'Misses: 0', 'Misses: Zero');\n                ln := regexp_replace(ln, 'Misses: \\d+', 'Misses: N');\n        end if;\n        ln := regexp_replace(ln, 'Evictions: 0', 'Evictions: Zero');\n        ln := regexp_replace(ln, 'Evictions: \\d+', 'Evictions: N');\n        ln := regexp_replace(ln, 'Memory Usage: \\d+', 'Memory Usage: N');\n\tln := regexp_replace(ln, 'Heap Fetches: \\d+', 'Heap Fetches: N');\n\tln := regexp_replace(ln, 'loops=\\d+', 'loops=N');\n        return next ln;\n    end loop;\nend;\n$$;\n",
+   "\n-- Ensure we get a memoize node on the inner side of the nested loop\nSET enable_hashjoin TO off;\n",
+   "SET enable_bitmapscan TO off;\n",
+   "\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;', false);\n",
+   "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;\n",
+   "\n-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;', false);\n",
+   "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;\n",
+   "\n-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;', false);\n",
+   "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;\n",
+   "\nSET enable_mergejoin TO off;\n",
+   "\n-- Test for varlena datatype with expr evaluation\nCREATE TABLE expr_key (x numeric, t text);\n",
+   "INSERT INTO expr_key (x, t)\nSELECT d1::numeric, d1::text FROM (\n    SELECT round((d / pi())::numeric, 7) AS d1 FROM generate_series(1, 20) AS d\n) t;\n",
+   "\n-- duplicate rows so we get some cache hits\nINSERT INTO expr_key SELECT * FROM expr_key;\n",
+   "\nCREATE INDEX expr_key_idx_x_t ON expr_key (x, t);\n",
+   "VACUUM ANALYZE expr_key;\n",
+   "\n-- Ensure we get we get a cache miss and hit for each of the 20 distinct values\nSELECT explain_memoize('\nSELECT * FROM expr_key t1 INNER JOIN expr_key t2\nON t1.x = t2.t::numeric AND t1.t::numeric = t2.x;', false);\n",
+   "\nDROP TABLE expr_key;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "memoize"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- Perform tests on the Memoize node.\n-- The cache hits/misses/evictions from the Memoize node can vary between\n-- machines.  Let's just replace the number with an 'N'.  In order to allow us\n-- to perform validation when the measure was zero, we replace a zero value\n-- with \"Zero\".  All other numbers are replaced with 'N'.\ncreate function explain_memoize(query text, hide_hitmiss bool) returns setof text\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\nbegin\n    for ln in\n        execute format('explain (analyze, costs off, summary off, timing off) %s',\n            query)\n    loop\n        if hide_hitmiss = true then\n                ln := regexp_replace(ln, 'Hits: 0', 'Hits: Zero');\n                ln := regexp_replace(ln, 'Hits: \\d+', 'Hits: N');\n                ln := regexp_replace(ln, 'Misses: 0', 'Misses: Zero');\n                ln := regexp_replace(ln, 'Misses: \\d+', 'Misses: N');\n        end if;\n        ln := regexp_replace(ln, 'Evictions: 0', 'Evictions: Zero');\n        ln := regexp_replace(ln, 'Evictions: \\d+', 'Evictions: N');\n        ln := regexp_replace(ln, 'Memory Usage: \\d+', 'Memory Usage: N');\n\tln := regexp_replace(ln, 'Heap Fetches: \\d+', 'Heap Fetches: N');\n\tln := regexp_replace(ln, 'loops=\\d+', 'loops=N');\n        return next ln;\n    end loop;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- Ensure we get a memoize node on the inner side of the nested loop\nSET enable_hashjoin TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SET enable_bitmapscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT explain_memoize('\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;', false);\n                                      explain_memoize                                      \n-------------------------------------------------------------------------------------------\n Aggregate (actual rows=1 loops=N)\n   ->  Nested Loop (actual rows=1000 loops=N)\n         ->  Seq Scan on tenk1 t2 (actual rows=1000 loops=N)\n               Filter: (unique1 < 1000)\n               Rows Removed by Filter: 9000\n         ->  Memoize (actual rows=1 loops=N)\n               Cache Key: t2.twenty\n               Cache Mode: logical\n               Hits: 980  Misses: 20  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Index Only Scan using tenk1_unique1 on tenk1 t1 (actual rows=1 loops=N)\n                     Index Cond: (unique1 = t2.twenty)\n                     Heap Fetches: N\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- And check we get the expected results.\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;\n count |        avg         \n-------+--------------------\n  1000 | 9.5000000000000000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;', false);\n                                      explain_memoize                                      \n-------------------------------------------------------------------------------------------\n Aggregate (actual rows=1 loops=N)\n   ->  Nested Loop (actual rows=1000 loops=N)\n         ->  Seq Scan on tenk1 t1 (actual rows=1000 loops=N)\n               Filter: (unique1 < 1000)\n               Rows Removed by Filter: 9000\n         ->  Memoize (actual rows=1 loops=N)\n               Cache Key: t1.twenty\n               Cache Mode: binary\n               Hits: 980  Misses: 20  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Index Only Scan using tenk1_unique1 on tenk1 t2 (actual rows=1 loops=N)\n                     Index Cond: (unique1 = t1.twenty)\n                     Heap Fetches: N\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;\n count |        avg         \n-------+--------------------\n  1000 | 9.5000000000000000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;', false);\n                                       explain_memoize                                        \n----------------------------------------------------------------------------------------------\n Aggregate (actual rows=1 loops=N)\n   ->  Nested Loop Left Join (actual rows=20 loops=N)\n         ->  Index Scan using tenk1_unique1 on tenk1 t1 (actual rows=10 loops=N)\n               Index Cond: (unique1 < 10)\n         ->  Memoize (actual rows=2 loops=N)\n               Cache Key: t1.two\n               Cache Mode: binary\n               Hits: 8  Misses: 2  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n               ->  Subquery Scan on t2 (actual rows=2 loops=N)\n                     Filter: (t1.two = t2.two)\n                     Rows Removed by Filter: 2\n                     ->  Index Scan using tenk1_unique1 on tenk1 t2_1 (actual rows=4 loops=N)\n                           Index Cond: (unique1 < 4)\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;\n count |          avg           \n-------+------------------------\n    20 | 0.50000000000000000000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SET enable_mergejoin TO off;\n",
+    "judged": true
+   },
+   {
+    "step": 10,
+    "expected": "-- Test for varlena datatype with expr evaluation\nCREATE TABLE expr_key (x numeric, t text);\n",
+    "judged": true
+   },
+   {
+    "step": 11,
+    "expected": "INSERT INTO expr_key (x, t)\nSELECT d1::numeric, d1::text FROM (\n    SELECT round((d / pi())::numeric, 7) AS d1 FROM generate_series(1, 20) AS d\n) t;\n",
+    "judged": true
+   },
+   {
+    "step": 12,
+    "expected": "-- duplicate rows so we get some cache hits\nINSERT INTO expr_key SELECT * FROM expr_key;\n",
+    "judged": true
+   },
+   {
+    "step": 13,
+    "expected": "CREATE INDEX expr_key_idx_x_t ON expr_key (x, t);\n",
+    "judged": true
+   },
+   {
+    "step": 14,
+    "expected": "VACUUM ANALYZE expr_key;\n",
+    "judged": true
+   },
+   {
+    "step": 15,
+    "expected": "-- Ensure we get we get a cache miss and hit for each of the 20 distinct values\nSELECT explain_memoize('\nSELECT * FROM expr_key t1 INNER JOIN expr_key t2\nON t1.x = t2.t::numeric AND t1.t::numeric = t2.x;', false);\n                                      explain_memoize                                      \n-------------------------------------------------------------------------------------------\n Nested Loop (actual rows=80 loops=N)\n   ->  Seq Scan on expr_key t1 (actual rows=40 loops=N)\n   ->  Memoize (actual rows=2 loops=N)\n         Cache Key: t1.x, (t1.t)::numeric\n         Cache Mode: logical\n         Hits: 20  Misses: 20  Evictions: Zero  Overflows: 0  Memory Usage: NkB\n         ->  Index Only Scan using expr_key_idx_x_t on expr_key t2 (actual rows=2 loops=N)\n               Index Cond: (x = (t1.t)::numeric)\n               Filter: (t1.x = (t)::numeric)\n               Heap Fetches: N\n(10 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 16,
+    "expected": "DROP TABLE expr_key;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "e629846472255c7a636c453a522755ef05489c90",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- Perform tests on the Memoize node.\n\n-- The cache hits/misses/evictions from the Memoize node can vary between\n-- machines.  Let's just replace the number with an 'N'.  In order to allow us\n-- to perform validation when the measure was zero, we replace a zero value\n-- with \"Zero\".  All other numbers are replaced with 'N'.\ncreate function explain_memoize(query text, hide_hitmiss bool) returns setof text\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\nbegin\n    for ln in\n        execute format('explain (analyze, costs off, summary off, timing off) %s',\n            query)\n    loop\n        if hide_hitmiss = true then\n                ln := regexp_replace(ln, 'Hits: 0', 'Hits: Zero');\n                ln := regexp_replace(ln, 'Hits: \\d+', 'Hits: N');\n                ln := regexp_replace(ln, 'Misses: 0', 'Misses: Zero');\n                ln := regexp_replace(ln, 'Misses: \\d+', 'Misses: N');\n        end if;\n        ln := regexp_replace(ln, 'Evictions: 0', 'Evictions: Zero');\n        ln := regexp_replace(ln, 'Evictions: \\d+', 'Evictions: N');\n        ln := regexp_replace(ln, 'Memory Usage: \\d+', 'Memory Usage: N');\n\tln := regexp_replace(ln, 'Heap Fetches: \\d+', 'Heap Fetches: N');\n\tln := regexp_replace(ln, 'loops=\\d+', 'loops=N');\n        return next ln;\n    end loop;\nend;\n$$;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- Ensure we get a memoize node on the inner side of the nested loop\nSET enable_hashjoin TO off;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SET enable_bitmapscan TO off;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;', false);\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t1.unique1) FROM tenk1 t1\nINNER JOIN tenk1 t2 ON t1.unique1 = t2.twenty\nWHERE t2.unique1 < 1000;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;', false);\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.unique1) FROM tenk1 t1,\nLATERAL (SELECT t2.unique1 FROM tenk1 t2\n         WHERE t1.twenty = t2.unique1 OFFSET 0) t2\nWHERE t1.unique1 < 1000;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- Try with LATERAL joins\nSELECT explain_memoize('\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;', false);\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- And check we get the expected results.\nSELECT COUNT(*),AVG(t2.t1two) FROM tenk1 t1 LEFT JOIN\nLATERAL (\n    SELECT t1.two as t1two, * FROM tenk1 t2 WHERE t2.unique1 < 4 OFFSET 0\n) t2\nON t1.two = t2.two\nWHERE t1.unique1 < 10;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nSET enable_mergejoin TO off;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- Test for varlena datatype with expr evaluation\nCREATE TABLE expr_key (x numeric, t text);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "INSERT INTO expr_key (x, t)\nSELECT d1::numeric, d1::text FROM (\n    SELECT round((d / pi())::numeric, 7) AS d1 FROM generate_series(1, 20) AS d\n) t;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- duplicate rows so we get some cache hits\nINSERT INTO expr_key SELECT * FROM expr_key;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nCREATE INDEX expr_key_idx_x_t ON expr_key (x, t);\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "VACUUM ANALYZE expr_key;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- Ensure we get we get a cache miss and hit for each of the 20 distinct values\nSELECT explain_memoize('\nSELECT * FROM expr_key t1 INNER JOIN expr_key t2\nON t1.x = t2.t::numeric AND t1.t::numeric = t2.x;', false);\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nDROP TABLE expr_key;\n",
+   "offset": 96
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/memoize.out\", \"first_judged_line\": 76, \"judged_steps\": [9, 10, 11, 12, 13, 14, 15, 16], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 97], \"test_file\": \"src/test/regress/sql/memoize.sql\", \"unechoed_steps\": []}"
+}

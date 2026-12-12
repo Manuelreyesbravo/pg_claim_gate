@@ -1,0 +1,852 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-8c15c2cb5c49",
+ "source": {
+  "kind": "git",
+  "commit": "8c15c2cb5c49efcc6fa845f09d7619e0163e3259",
+  "date": "2026-11-18T10:39:17-05:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix pgstattuple_approx handling of unknown tuple estimates",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "CREATE EXTENSION pgstattuple;\n",
+   "\n--\n-- It's difficult to come up with platform-independent test cases for\n-- the pgstattuple functions, but the results for empty tables and\n-- indexes should be that.\n--\n\ncreate table test (a int primary key, b int[]);\n",
+   "\nselect * from pgstattuple('test');\n",
+   "select * from pgstattuple('test'::text);\n",
+   "select * from pgstattuple('test'::name);\n",
+   "select * from pgstattuple('test'::regclass);\n",
+   "select pgstattuple(oid) from pg_class where relname = 'test';\n",
+   "select pgstattuple(relname) from pg_class where relname = 'test';\n",
+   "\nselect version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey');\n",
+   "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey'::text);\n",
+   "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey'::name);\n",
+   "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey'::regclass);\n",
+   "\nselect pg_relpages('test');\n",
+   "select pg_relpages('test_pkey');\n",
+   "select pg_relpages('test_pkey'::text);\n",
+   "select pg_relpages('test_pkey'::name);\n",
+   "select pg_relpages('test_pkey'::regclass);\n",
+   "select pg_relpages(oid) from pg_class where relname = 'test_pkey';\n",
+   "select pg_relpages(relname) from pg_class where relname = 'test_pkey';\n",
+   "\ncreate index test_ginidx on test using gin (b);\n",
+   "\nselect * from pgstatginindex('test_ginidx');\n",
+   "\ncreate index test_hashidx on test using hash (b);\n",
+   "\nselect * from pgstathashindex('test_hashidx');\n",
+   "\n-- these should error with the wrong type\nselect pgstatginindex('test_pkey');\n",
+   "select pgstathashindex('test_pkey');\n",
+   "\nselect pgstatindex('test_ginidx');\n",
+   "select pgstathashindex('test_ginidx');\n",
+   "\nselect pgstatindex('test_hashidx');\n",
+   "select pgstatginindex('test_hashidx');\n",
+   "\n-- check that using any of these functions with unsupported relations will fail\ncreate table test_partitioned (a int) partition by range (a);\n",
+   "create index test_partitioned_index on test_partitioned(a);\n",
+   "create index test_partitioned_hash_index on test_partitioned using hash(a);\n",
+   "-- these should all fail\nselect pgstattuple('test_partitioned');\n",
+   "select pgstattuple('test_partitioned_index');\n",
+   "select pgstattuple_approx('test_partitioned');\n",
+   "select pg_relpages('test_partitioned');\n",
+   "select pgstatindex('test_partitioned');\n",
+   "select pgstatginindex('test_partitioned');\n",
+   "select pgstathashindex('test_partitioned');\n",
+   "select pgstathashindex('test_partitioned_hash_index');\n",
+   "\ncreate view test_view as select 1;\n",
+   "-- these should all fail\nselect pgstattuple('test_view');\n",
+   "select pgstattuple_approx('test_view');\n",
+   "select pg_relpages('test_view');\n",
+   "select pgstatindex('test_view');\n",
+   "select pgstatginindex('test_view');\n",
+   "select pgstathashindex('test_view');\n",
+   "\ncreate foreign data wrapper dummy;\n",
+   "create server dummy_server foreign data wrapper dummy;\n",
+   "create foreign table test_foreign_table () server dummy_server;\n",
+   "-- these should all fail\nselect pgstattuple('test_foreign_table');\n",
+   "select pgstattuple_approx('test_foreign_table');\n",
+   "select pg_relpages('test_foreign_table');\n",
+   "select pgstatindex('test_foreign_table');\n",
+   "select pgstatginindex('test_foreign_table');\n",
+   "select pgstathashindex('test_foreign_table');\n",
+   "\n-- a partition of a partitioned table should work though\ncreate table test_partition partition of test_partitioned for values from (1) to (100);\n",
+   "select pgstattuple('test_partition');\n",
+   "select pgstattuple_approx('test_partition');\n",
+   "select pg_relpages('test_partition');\n",
+   "\n-- toast tables should work\nselect pgstattuple((select reltoastrelid from pg_class where relname = 'test'));\n",
+   "select pgstattuple_approx((select reltoastrelid from pg_class where relname = 'test'));\n",
+   "select pg_relpages((select reltoastrelid from pg_class where relname = 'test'));\n",
+   "\n-- An unknown approximate tuple count is reported as zero.\nbegin;\n",
+   "create temp table test_approx_unknown (id int);\n",
+   "copy test_approx_unknown from stdin with (freeze);\n1\n\\.\n",
+   "commit;\n",
+   "select scanned_percent, approx_tuple_count\n  from pgstattuple_approx('test_approx_unknown');\n"
+  ],
+  "extensions": [
+   "pgstattuple"
+  ]
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "CREATE EXTENSION pgstattuple;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "--\n-- It's difficult to come up with platform-independent test cases for\n-- the pgstattuple functions, but the results for empty tables and\n-- indexes should be that.\n--\ncreate table test (a int primary key, b int[]);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "select * from pgstattuple('test');\n table_len | tuple_count | tuple_len | tuple_percent | dead_tuple_count | dead_tuple_len | dead_tuple_percent | free_space | free_percent \n-----------+-------------+-----------+---------------+------------------+----------------+--------------------+------------+--------------\n         0 |           0 |         0 |             0 |                0 |              0 |                  0 |          0 |            0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "select * from pgstattuple('test'::text);\n table_len | tuple_count | tuple_len | tuple_percent | dead_tuple_count | dead_tuple_len | dead_tuple_percent | free_space | free_percent \n-----------+-------------+-----------+---------------+------------------+----------------+--------------------+------------+--------------\n         0 |           0 |         0 |             0 |                0 |              0 |                  0 |          0 |            0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "select * from pgstattuple('test'::name);\n table_len | tuple_count | tuple_len | tuple_percent | dead_tuple_count | dead_tuple_len | dead_tuple_percent | free_space | free_percent \n-----------+-------------+-----------+---------------+------------------+----------------+--------------------+------------+--------------\n         0 |           0 |         0 |             0 |                0 |              0 |                  0 |          0 |            0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "select * from pgstattuple('test'::regclass);\n table_len | tuple_count | tuple_len | tuple_percent | dead_tuple_count | dead_tuple_len | dead_tuple_percent | free_space | free_percent \n-----------+-------------+-----------+---------------+------------------+----------------+--------------------+------------+--------------\n         0 |           0 |         0 |             0 |                0 |              0 |                  0 |          0 |            0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "select pgstattuple(oid) from pg_class where relname = 'test';\n     pgstattuple     \n---------------------\n (0,0,0,0,0,0,0,0,0)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "select pgstattuple(relname) from pg_class where relname = 'test';\n     pgstattuple     \n---------------------\n (0,0,0,0,0,0,0,0,0)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey');\n version | tree_level | index_size | root_block_no | internal_pages | leaf_pages | empty_pages | deleted_pages | avg_leaf_density | leaf_fragmentation \n---------+------------+------------+---------------+----------------+------------+-------------+---------------+------------------+--------------------\n       4 |          0 |          1 |             0 |              0 |          0 |           0 |             0 |              NaN |                NaN\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey'::text);\n version | tree_level | index_size | root_block_no | internal_pages | leaf_pages | empty_pages | deleted_pages | avg_leaf_density | leaf_fragmentation \n---------+------------+------------+---------------+----------------+------------+-------------+---------------+------------------+--------------------\n       4 |          0 |          1 |             0 |              0 |          0 |           0 |             0 |              NaN |                NaN\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey'::name);\n version | tree_level | index_size | root_block_no | internal_pages | leaf_pages | empty_pages | deleted_pages | avg_leaf_density | leaf_fragmentation \n---------+------------+------------+---------------+----------------+------------+-------------+---------------+------------------+--------------------\n       4 |          0 |          1 |             0 |              0 |          0 |           0 |             0 |              NaN |                NaN\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey'::regclass);\n version | tree_level | index_size | root_block_no | internal_pages | leaf_pages | empty_pages | deleted_pages | avg_leaf_density | leaf_fragmentation \n---------+------------+------------+---------------+----------------+------------+-------------+---------------+------------------+--------------------\n       4 |          0 |          1 |             0 |              0 |          0 |           0 |             0 |              NaN |                NaN\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "select pg_relpages('test');\n pg_relpages \n-------------\n           0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "select pg_relpages('test_pkey');\n pg_relpages \n-------------\n           1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "select pg_relpages('test_pkey'::text);\n pg_relpages \n-------------\n           1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "select pg_relpages('test_pkey'::name);\n pg_relpages \n-------------\n           1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "select pg_relpages('test_pkey'::regclass);\n pg_relpages \n-------------\n           1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "select pg_relpages(oid) from pg_class where relname = 'test_pkey';\n pg_relpages \n-------------\n           1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "select pg_relpages(relname) from pg_class where relname = 'test_pkey';\n pg_relpages \n-------------\n           1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "create index test_ginidx on test using gin (b);\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "select * from pgstatginindex('test_ginidx');\n version | pending_pages | pending_tuples \n---------+---------------+----------------\n       2 |             0 |              0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "create index test_hashidx on test using hash (b);\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "select * from pgstathashindex('test_hashidx');\n version | bucket_pages | overflow_pages | bitmap_pages | unused_pages | live_items | dead_items | free_percent \n---------+--------------+----------------+--------------+--------------+------------+------------+--------------\n       4 |            4 |              0 |            1 |            0 |          0 |          0 |          100\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- these should error with the wrong type\nselect pgstatginindex('test_pkey');\nERROR:  relation \"test_pkey\" is not a GIN index\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "select pgstathashindex('test_pkey');\nERROR:  relation \"test_pkey\" is not a hash index\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "select pgstatindex('test_ginidx');\nERROR:  relation \"test_ginidx\" is not a btree index\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "select pgstathashindex('test_ginidx');\nERROR:  relation \"test_ginidx\" is not a hash index\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "select pgstatindex('test_hashidx');\nERROR:  relation \"test_hashidx\" is not a btree index\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "select pgstatginindex('test_hashidx');\nERROR:  relation \"test_hashidx\" is not a GIN index\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- check that using any of these functions with unsupported relations will fail\ncreate table test_partitioned (a int) partition by range (a);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "create index test_partitioned_index on test_partitioned(a);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "create index test_partitioned_hash_index on test_partitioned using hash(a);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- these should all fail\nselect pgstattuple('test_partitioned');\nERROR:  cannot get tuple-level statistics for relation \"test_partitioned\"\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "select pgstattuple('test_partitioned_index');\nERROR:  cannot get tuple-level statistics for relation \"test_partitioned_index\"\nDETAIL:  This operation is not supported for partitioned indexes.\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "select pgstattuple_approx('test_partitioned');\nERROR:  relation \"test_partitioned\" is of wrong relation kind\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "select pg_relpages('test_partitioned');\nERROR:  cannot get page count of relation \"test_partitioned\"\nDETAIL:  This operation is not supported for partitioned tables.\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "select pgstatindex('test_partitioned');\nERROR:  relation \"test_partitioned\" is not a btree index\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "select pgstatginindex('test_partitioned');\nERROR:  relation \"test_partitioned\" is not a GIN index\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "select pgstathashindex('test_partitioned');\nERROR:  relation \"test_partitioned\" is not a hash index\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "select pgstathashindex('test_partitioned_hash_index');\nERROR:  relation \"test_partitioned_hash_index\" is not a hash index\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "create view test_view as select 1;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- these should all fail\nselect pgstattuple('test_view');\nERROR:  cannot get tuple-level statistics for relation \"test_view\"\nDETAIL:  This operation is not supported for views.\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "select pgstattuple_approx('test_view');\nERROR:  relation \"test_view\" is of wrong relation kind\nDETAIL:  This operation is not supported for views.\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "select pg_relpages('test_view');\nERROR:  cannot get page count of relation \"test_view\"\nDETAIL:  This operation is not supported for views.\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "select pgstatindex('test_view');\nERROR:  relation \"test_view\" is not a btree index\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "select pgstatginindex('test_view');\nERROR:  relation \"test_view\" is not a GIN index\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "select pgstathashindex('test_view');\nERROR:  relation \"test_view\" is not a hash index\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "create foreign data wrapper dummy;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "create server dummy_server foreign data wrapper dummy;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "create foreign table test_foreign_table () server dummy_server;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- these should all fail\nselect pgstattuple('test_foreign_table');\nERROR:  cannot get tuple-level statistics for relation \"test_foreign_table\"\nDETAIL:  This operation is not supported for foreign tables.\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "select pgstattuple_approx('test_foreign_table');\nERROR:  relation \"test_foreign_table\" is of wrong relation kind\nDETAIL:  This operation is not supported for foreign tables.\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "select pg_relpages('test_foreign_table');\nERROR:  cannot get page count of relation \"test_foreign_table\"\nDETAIL:  This operation is not supported for foreign tables.\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "select pgstatindex('test_foreign_table');\nERROR:  relation \"test_foreign_table\" is not a btree index\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "select pgstatginindex('test_foreign_table');\nERROR:  relation \"test_foreign_table\" is not a GIN index\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "select pgstathashindex('test_foreign_table');\nERROR:  relation \"test_foreign_table\" is not a hash index\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- a partition of a partitioned table should work though\ncreate table test_partition partition of test_partitioned for values from (1) to (100);\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "select pgstattuple('test_partition');\n     pgstattuple     \n---------------------\n (0,0,0,0,0,0,0,0,0)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "select pgstattuple_approx('test_partition');\n  pgstattuple_approx   \n-----------------------\n (0,0,0,0,0,0,0,0,0,0)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "select pg_relpages('test_partition');\n pg_relpages \n-------------\n           0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- toast tables should work\nselect pgstattuple((select reltoastrelid from pg_class where relname = 'test'));\n     pgstattuple     \n---------------------\n (0,0,0,0,0,0,0,0,0)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "select pgstattuple_approx((select reltoastrelid from pg_class where relname = 'test'));\n  pgstattuple_approx   \n-----------------------\n (0,0,0,0,0,0,0,0,0,0)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "select pg_relpages((select reltoastrelid from pg_class where relname = 'test'));\n pg_relpages \n-------------\n           0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "-- An unknown approximate tuple count is reported as zero.\nbegin;\n",
+    "judged": true
+   },
+   {
+    "step": 64,
+    "expected": "create temp table test_approx_unknown (id int);\n",
+    "judged": true
+   },
+   {
+    "step": 65,
+    "expected": "copy test_approx_unknown from stdin with (freeze);\n",
+    "judged": true
+   },
+   {
+    "step": 66,
+    "expected": "commit;\n",
+    "judged": true
+   },
+   {
+    "step": 67,
+    "expected": "select scanned_percent, approx_tuple_count\n  from pgstattuple_approx('test_approx_unknown');\n scanned_percent | approx_tuple_count \n-----------------+--------------------\n               0 |                  0\n(1 row)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "8c15c2cb5c49efcc6fa845f09d7619e0163e3259",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "CREATE EXTENSION pgstattuple;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n--\n-- It's difficult to come up with platform-independent test cases for\n-- the pgstattuple functions, but the results for empty tables and\n-- indexes should be that.\n--\n\ncreate table test (a int primary key, b int[]);\n",
+   "offset": 2
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nselect * from pgstattuple('test');\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "select * from pgstattuple('test'::text);\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "select * from pgstattuple('test'::name);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "select * from pgstattuple('test'::regclass);\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "select pgstattuple(oid) from pg_class where relname = 'test';\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "select pgstattuple(relname) from pg_class where relname = 'test';\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nselect version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey');\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey'::text);\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey'::name);\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "select version, tree_level,\n    index_size / current_setting('block_size')::int as index_size,\n    root_block_no, internal_pages, leaf_pages, empty_pages, deleted_pages,\n    avg_leaf_density, leaf_fragmentation\n    from pgstatindex('test_pkey'::regclass);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nselect pg_relpages('test');\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "select pg_relpages('test_pkey');\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "select pg_relpages('test_pkey'::text);\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "select pg_relpages('test_pkey'::name);\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "select pg_relpages('test_pkey'::regclass);\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "select pg_relpages(oid) from pg_class where relname = 'test_pkey';\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "select pg_relpages(relname) from pg_class where relname = 'test_pkey';\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\ncreate index test_ginidx on test using gin (b);\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nselect * from pgstatginindex('test_ginidx');\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\ncreate index test_hashidx on test using hash (b);\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nselect * from pgstathashindex('test_hashidx');\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- these should error with the wrong type\nselect pgstatginindex('test_pkey');\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "select pgstathashindex('test_pkey');\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nselect pgstatindex('test_ginidx');\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "select pgstathashindex('test_ginidx');\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nselect pgstatindex('test_hashidx');\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "select pgstatginindex('test_hashidx');\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- check that using any of these functions with unsupported relations will fail\ncreate table test_partitioned (a int) partition by range (a);\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "create index test_partitioned_index on test_partitioned(a);\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "create index test_partitioned_hash_index on test_partitioned using hash(a);\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "-- these should all fail\nselect pgstattuple('test_partitioned');\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "select pgstattuple('test_partitioned_index');\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "select pgstattuple_approx('test_partitioned');\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "select pg_relpages('test_partitioned');\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "select pgstatindex('test_partitioned');\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "select pgstatginindex('test_partitioned');\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "select pgstathashindex('test_partitioned');\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "select pgstathashindex('test_partitioned_hash_index');\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\ncreate view test_view as select 1;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "-- these should all fail\nselect pgstattuple('test_view');\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "select pgstattuple_approx('test_view');\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "select pg_relpages('test_view');\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "select pgstatindex('test_view');\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "select pgstatginindex('test_view');\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "select pgstathashindex('test_view');\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\ncreate foreign data wrapper dummy;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "create server dummy_server foreign data wrapper dummy;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "create foreign table test_foreign_table () server dummy_server;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "-- these should all fail\nselect pgstattuple('test_foreign_table');\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "select pgstattuple_approx('test_foreign_table');\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "select pg_relpages('test_foreign_table');\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "select pgstatindex('test_foreign_table');\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "select pgstatginindex('test_foreign_table');\n",
+   "offset": 96
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "select pgstathashindex('test_foreign_table');\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- a partition of a partitioned table should work though\ncreate table test_partition partition of test_partitioned for values from (1) to (100);\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "select pgstattuple('test_partition');\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "select pgstattuple_approx('test_partition');\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "select pg_relpages('test_partition');\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- toast tables should work\nselect pgstattuple((select reltoastrelid from pg_class where relname = 'test'));\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "select pgstattuple_approx((select reltoastrelid from pg_class where relname = 'test'));\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "select pg_relpages((select reltoastrelid from pg_class where relname = 'test'));\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\n-- An unknown approximate tuple count is reported as zero.\nbegin;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "create temp table test_approx_unknown (id int);\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "copy test_approx_unknown from stdin with (freeze);\n1\n\\.\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "commit;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "select scanned_percent, approx_tuple_count\n  from pgstattuple_approx('test_approx_unknown');\n",
+   "offset": 117
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/pgstattuple/expected/pgstattuple.out\", \"first_judged_line\": 109, \"judged_steps\": [63, 64, 65, 66, 67], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [], \"setup_files\": [], \"steps_lines\": [1, 118], \"test_file\": \"contrib/pgstattuple/sql/pgstattuple.sql\", \"unechoed_steps\": []}"
+}

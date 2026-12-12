@@ -111,6 +111,12 @@ def build_jobs(camp: dict, claims: dict, *, trusted_regress: bool, grid=None,
                subject_of=None) -> list:
     from pg_claim_gate import verify
     flavor = str(camp.get("flavor") or "cassert")
+    # round r30b: a campaign runs under the bisect rule it was registered with. Without
+    # bisect_schema (E1, E2) that is bisect/v1 (FOUND at a feature boundary); E3 declares v2.
+    schema = camp.get("bisect_schema", bisect.BISECT_SCHEMA_V1)
+    if schema not in bisect.ACCEPTED_BISECT_SCHEMAS:
+        raise ValueError(f"campaign bisect_schema {str(schema)[:60]!r} is not known")
+    present_since = schema == bisect.BISECT_SCHEMA
     out = []
     for j in camp["jobs"]:
         jid, csha = str(j.get("id") or ""), j["claim_sha256"]
@@ -127,7 +133,8 @@ def build_jobs(camp: dict, claims: dict, *, trusted_regress: bool, grid=None,
                                         steering=verify.steering_flags(claims[csha]),
                                         trusted_regress=bisect.steering_trusted(
                                             claims[csha], trusted_regress), flavor=flavor,
-                                        subject_of=subject_of, id=jid))
+                                        subject_of=subject_of, id=jid,
+                                        present_since=present_since))
         elif j["type"] == "twopoint":
             out.append(sched.TwoPointJob(jid, bug_at=_sha40(j.get("bug_at"), "bug_at"),
                                          clean_at=_sha40(j.get("clean_at"), "clean_at"),

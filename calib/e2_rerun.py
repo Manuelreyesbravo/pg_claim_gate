@@ -65,8 +65,8 @@ def final_pair_jobs(camp: dict, res: dict, out: str) -> tuple:
     jobs, files, skipped = [], {}, []
     for job in camp["jobs"]:
         r = res.get(job["id"])
-        if not r or r.get("status") != "FOUND":
-            continue
+        if not r or r.get("status") not in ("FOUND", "PRESENT_SINCE"):
+            continue                 # r30b: a PRESENT_SINCE bound is re-measured like a FOUND
         x = (r.get("first") or {}).get("idx")
         at = {s["idx"]: s for s in r.get("steps") or [] if s.get("obs") in ("R", "NR", "FA")}
         if x is None or x not in at or (x - 1) not in at:
@@ -120,7 +120,8 @@ def write(kind: str, camp_dir: str, out: str, name: str, n: int = RESEARCH_N, *,
     camp, csha, res = _orig(camp_dir)
     if kind == "final-pair":
         jobs, files, skipped = final_pair_jobs(camp, res, out)
-        rule = ("every FOUND job of the original: one two-point job at its final pair "
+        rule = ("every FOUND or PRESENT_SINCE job of the original: one two-point job at its "
+                "final pair "
                 "(X^, X); none chosen by its outcome")
     else:
         jobs, files = research_jobs(camp, out, n)
@@ -132,6 +133,8 @@ def write(kind: str, camp_dir: str, out: str, name: str, n: int = RESEARCH_N, *,
                                "kind": kind, "rule": rule, "count": len(jobs),
                                "skipped": skipped},
            "grid": camp.get("grid"), "jobs": jobs}
+    if "bisect_schema" in camp:      # r30b: a rerun keeps the rule its original ran under
+        new["bisect_schema"] = camp["bisect_schema"]
     # e2_run refuses an inverse-bisect campaign without the registered cost_model (design
     # 9.7); the rerun carries the original's registered one unchanged (night I, r29b: the 16
     # research jobs were refused because it was left out). Never a new or edited model.

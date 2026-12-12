@@ -1,0 +1,2353 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-c426f7c2b36a",
+ "source": {
+  "kind": "git",
+  "commit": "c426f7c2b36a5efd9bcef2a2dfcc559f7879cd84",
+  "date": "2023-12-07T08:31:02+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix assertion failure with REINDEX and event triggers",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- should fail, return type mismatch\ncreate event trigger regress_event_trigger\n   on ddl_command_start\n   execute procedure pg_backend_pid();\n",
+   "\n-- OK\ncreate function test_event_trigger() returns event_trigger as $$\nBEGIN\n    RAISE NOTICE 'test_event_trigger: % %', tg_event, tg_tag;\nEND\n$$ language plpgsql;\n",
+   "\n-- should fail, can't call it as a plain function\nSELECT test_event_trigger();\n",
+   "\n-- should fail, event triggers cannot have declared arguments\ncreate function test_event_trigger_arg(name text)\nreturns event_trigger as $$ BEGIN RETURN 1; END $$ language plpgsql;\n",
+   "\n-- should fail, SQL functions cannot be event triggers\ncreate function test_event_trigger_sql() returns event_trigger as $$\nSELECT 1 $$ language sql;\n",
+   "\n-- should fail, no elephant_bootstrap entry point\ncreate event trigger regress_event_trigger on elephant_bootstrap\n   execute procedure test_event_trigger();\n",
+   "\n-- OK\ncreate event trigger regress_event_trigger on ddl_command_start\n   execute procedure test_event_trigger();\n",
+   "\n-- OK\ncreate event trigger regress_event_trigger_end on ddl_command_end\n   execute function test_event_trigger();\n",
+   "\n-- should fail, food is not a valid filter variable\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when food in ('sandwich')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, sandwich is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('sandwich')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, create skunkcabbage is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'create skunkcabbage')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have event triggers on event triggers\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('DROP EVENT TRIGGER')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE ROLE')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE DATABASE')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE TABLESPACE')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have same filter variable twice\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table') and tag in ('CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+   "\n-- should fail, can't have arguments\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   execute procedure test_event_trigger('argument not allowed');\n",
+   "\n-- OK\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+   "\n-- OK\ncomment on event trigger regress_event_trigger is 'test comment';\n",
+   "\n-- drop as non-superuser should fail\ncreate role regress_evt_user;\n",
+   "set role regress_evt_user;\n",
+   "create event trigger regress_event_trigger_noperms on ddl_command_start\n   execute procedure test_event_trigger();\n",
+   "reset role;\n",
+   "\n-- test enabling and disabling\nalter event trigger regress_event_trigger disable;\n",
+   "-- fires _trigger2 and _trigger_end should fire, but not _trigger\ncreate table event_trigger_fire1 (a int);\n",
+   "alter event trigger regress_event_trigger enable;\n",
+   "set session_replication_role = replica;\n",
+   "-- fires nothing\ncreate table event_trigger_fire2 (a int);\n",
+   "alter event trigger regress_event_trigger enable replica;\n",
+   "-- fires only _trigger\ncreate table event_trigger_fire3 (a int);\n",
+   "alter event trigger regress_event_trigger enable always;\n",
+   "-- fires only _trigger\ncreate table event_trigger_fire4 (a int);\n",
+   "reset session_replication_role;\n",
+   "-- fires all three\ncreate table event_trigger_fire5 (a int);\n",
+   "-- non-top-level command\ncreate function f1() returns int\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire6 (a int);\n  return 0;\nend $$;\n",
+   "select f1();\n",
+   "-- non-top-level command\ncreate procedure p1()\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire7 (a int);\nend $$;\n",
+   "call p1();\n",
+   "\n-- clean up\nalter event trigger regress_event_trigger disable;\n",
+   "drop table event_trigger_fire2, event_trigger_fire3, event_trigger_fire4, event_trigger_fire5, event_trigger_fire6, event_trigger_fire7;\n",
+   "drop routine f1(), p1();\n",
+   "\n-- regress_event_trigger_end should fire on these commands\ngrant all on table event_trigger_fire1 to public;\n",
+   "comment on table event_trigger_fire1 is 'here is a comment';\n",
+   "revoke all on table event_trigger_fire1 from public;\n",
+   "drop table event_trigger_fire1;\n",
+   "create foreign data wrapper useless;\n",
+   "create server useless_server foreign data wrapper useless;\n",
+   "create user mapping for regress_evt_user server useless_server;\n",
+   "alter default privileges for role regress_evt_user\n revoke delete on tables from regress_evt_user;\n",
+   "\n-- alter owner to non-superuser should fail\nalter event trigger regress_event_trigger owner to regress_evt_user;\n",
+   "\n-- alter owner to superuser should work\nalter role regress_evt_user superuser;\n",
+   "alter event trigger regress_event_trigger owner to regress_evt_user;\n",
+   "\n-- should fail, name collision\nalter event trigger regress_event_trigger rename to regress_event_trigger2;\n",
+   "\n-- OK\nalter event trigger regress_event_trigger rename to regress_event_trigger3;\n",
+   "\n-- should fail, doesn't exist any more\ndrop event trigger regress_event_trigger;\n",
+   "\n-- should fail, regress_evt_user owns some objects\ndrop role regress_evt_user;\n",
+   "\n-- cleanup before next test\n-- these are all OK; the second one should emit a NOTICE\ndrop event trigger if exists regress_event_trigger2;\n",
+   "drop event trigger if exists regress_event_trigger2;\n",
+   "drop event trigger regress_event_trigger3;\n",
+   "drop event trigger regress_event_trigger_end;\n",
+   "\n-- test support for dropped objects\nCREATE SCHEMA schema_one authorization regress_evt_user;\n",
+   "CREATE SCHEMA schema_two authorization regress_evt_user;\n",
+   "CREATE SCHEMA audit_tbls authorization regress_evt_user;\n",
+   "CREATE TEMP TABLE a_temp_tbl ();\n",
+   "SET SESSION AUTHORIZATION regress_evt_user;\n",
+   "\nCREATE TABLE schema_one.table_one(a int);\n",
+   "CREATE TABLE schema_one.\"table two\"(a int);\n",
+   "CREATE TABLE schema_one.table_three(a int);\n",
+   "CREATE TABLE audit_tbls.schema_one_table_two(the_value text);\n",
+   "\nCREATE TABLE schema_two.table_two(a int);\n",
+   "CREATE TABLE schema_two.table_three(a int, b text);\n",
+   "CREATE TABLE audit_tbls.schema_two_table_three(the_value text);\n",
+   "\nCREATE OR REPLACE FUNCTION schema_two.add(int, int) RETURNS int LANGUAGE plpgsql\n  CALLED ON NULL INPUT\n  AS $$ BEGIN RETURN coalesce($1,0) + coalesce($2,0); END; $$;\n",
+   "CREATE AGGREGATE schema_two.newton\n  (BASETYPE = int, SFUNC = schema_two.add, STYPE = int);\n",
+   "\nRESET SESSION AUTHORIZATION;\n",
+   "\nCREATE TABLE undroppable_objs (\n\tobject_type text,\n\tobject_identity text\n);\n",
+   "INSERT INTO undroppable_objs VALUES\n('table', 'schema_one.table_three'),\n('table', 'audit_tbls.schema_two_table_three');\n",
+   "\nCREATE TABLE dropped_objects (\n\ttype text,\n\tschema text,\n\tobject text\n);\n",
+   "\n-- This tests errors raised within event triggers; the one in audit_tbls\n-- uses 2nd-level recursive invocation via test_evtrig_dropped_objects().\nCREATE OR REPLACE FUNCTION undroppable() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n\tobj record;\nBEGIN\n\tPERFORM 1 FROM pg_tables WHERE tablename = 'undroppable_objs';\n\tIF NOT FOUND THEN\n\t\tRAISE NOTICE 'table undroppable_objs not found, skipping';\n\t\tRETURN;\n\tEND IF;\n\tFOR obj IN\n\t\tSELECT * FROM pg_event_trigger_dropped_objects() JOIN\n\t\t\tundroppable_objs USING (object_type, object_identity)\n\tLOOP\n\t\tRAISE EXCEPTION 'object % of type % cannot be dropped',\n\t\t\tobj.object_identity, obj.object_type;\n\tEND LOOP;\nEND;\n$$;\n",
+   "\nCREATE EVENT TRIGGER undroppable ON sql_drop\n\tEXECUTE PROCEDURE undroppable();\n",
+   "\nCREATE OR REPLACE FUNCTION test_evtrig_dropped_objects() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n    obj record;\nBEGIN\n    FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects()\n    LOOP\n        IF obj.object_type = 'table' THEN\n                EXECUTE format('DROP TABLE IF EXISTS audit_tbls.%I',\n\t\t\t\t\tformat('%s_%s', obj.schema_name, obj.object_name));\n        END IF;\n\n\tINSERT INTO dropped_objects\n\t\t(type, schema, object) VALUES\n\t\t(obj.object_type, obj.schema_name, obj.object_identity);\n    END LOOP;\nEND\n$$;\n",
+   "\nCREATE EVENT TRIGGER regress_event_trigger_drop_objects ON sql_drop\n\tWHEN TAG IN ('drop table', 'drop function', 'drop view',\n\t\t'drop owned', 'drop schema', 'alter table')\n\tEXECUTE PROCEDURE test_evtrig_dropped_objects();\n",
+   "\nALTER TABLE schema_one.table_one DROP COLUMN a;\n",
+   "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "DELETE FROM undroppable_objs WHERE object_identity = 'audit_tbls.schema_two_table_three';\n",
+   "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "DELETE FROM undroppable_objs WHERE object_identity = 'schema_one.table_three';\n",
+   "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "\nSELECT * FROM dropped_objects WHERE schema IS NULL OR schema <> 'pg_toast';\n",
+   "\nDROP OWNED BY regress_evt_user;\n",
+   "SELECT * FROM dropped_objects WHERE type = 'schema';\n",
+   "\nDROP ROLE regress_evt_user;\n",
+   "\nDROP EVENT TRIGGER regress_event_trigger_drop_objects;\n",
+   "DROP EVENT TRIGGER undroppable;\n",
+   "\n-- Event triggers on relations.\nCREATE OR REPLACE FUNCTION event_trigger_report_dropped()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r record;\nBEGIN\n    FOR r IN SELECT * from pg_event_trigger_dropped_objects()\n    LOOP\n    IF NOT r.normal AND NOT r.original THEN\n        CONTINUE;\n    END IF;\n    RAISE NOTICE 'NORMAL: orig=% normal=% istemp=% type=% identity=% name=% args=%',\n        r.original, r.normal, r.is_temporary, r.object_type,\n        r.object_identity, r.address_names, r.address_args;\n    END LOOP;\nEND; $$;\n",
+   "CREATE EVENT TRIGGER regress_event_trigger_report_dropped ON sql_drop\n    EXECUTE PROCEDURE event_trigger_report_dropped();\n",
+   "CREATE OR REPLACE FUNCTION event_trigger_report_end()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r RECORD;\nBEGIN\n    FOR r IN SELECT * FROM pg_event_trigger_ddl_commands()\n    LOOP\n        RAISE NOTICE 'END: command_tag=% type=% identity=%',\n            r.command_tag, r.object_type, r.object_identity;\n    END LOOP;\nEND; $$;\n",
+   "CREATE EVENT TRIGGER regress_event_trigger_report_end ON ddl_command_end\n  EXECUTE PROCEDURE event_trigger_report_end();\n",
+   "\nCREATE SCHEMA evttrig\n\tCREATE TABLE one (col_a SERIAL PRIMARY KEY, col_b text DEFAULT 'forty two', col_c SERIAL)\n\tCREATE INDEX one_idx ON one (col_b)\n\tCREATE TABLE two (col_c INTEGER CHECK (col_c > 0) REFERENCES one DEFAULT 42)\n\tCREATE TABLE id (col_d int NOT NULL GENERATED ALWAYS AS IDENTITY);\n",
+   "\n-- Partitioned tables with a partitioned index\nCREATE TABLE evttrig.parted (\n    id int PRIMARY KEY)\n    PARTITION BY RANGE (id);\n",
+   "CREATE TABLE evttrig.part_1_10 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (1) TO (10);\n",
+   "CREATE TABLE evttrig.part_10_20 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);\n",
+   "CREATE TABLE evttrig.part_10_15 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (10) TO (15);\n",
+   "CREATE TABLE evttrig.part_15_20 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (15) TO (20);\n",
+   "\nALTER TABLE evttrig.two DROP COLUMN col_c;\n",
+   "ALTER TABLE evttrig.one ALTER COLUMN col_b DROP DEFAULT;\n",
+   "ALTER TABLE evttrig.one DROP CONSTRAINT one_pkey;\n",
+   "ALTER TABLE evttrig.one DROP COLUMN col_c;\n",
+   "ALTER TABLE evttrig.id ALTER COLUMN col_d SET DATA TYPE bigint;\n",
+   "ALTER TABLE evttrig.id ALTER COLUMN col_d DROP IDENTITY,\n  ALTER COLUMN col_d SET DATA TYPE int;\n",
+   "DROP INDEX evttrig.one_idx;\n",
+   "DROP SCHEMA evttrig CASCADE;\n",
+   "DROP TABLE a_temp_tbl;\n",
+   "\n-- CREATE OPERATOR CLASS without FAMILY clause should report\n-- both CREATE OPERATOR FAMILY and CREATE OPERATOR CLASS\nCREATE OPERATOR CLASS evttrigopclass FOR TYPE int USING btree AS STORAGE int;\n",
+   "\nDROP EVENT TRIGGER regress_event_trigger_report_dropped;\n",
+   "DROP EVENT TRIGGER regress_event_trigger_report_end;\n",
+   "\n-- only allowed from within an event trigger function, should fail\nselect pg_event_trigger_table_rewrite_oid();\n",
+   "\n-- test Table Rewrite Event Trigger\nCREATE OR REPLACE FUNCTION test_evtrig_no_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n  RAISE EXCEPTION 'rewrites not allowed';\nEND;\n$$;\n",
+   "\ncreate event trigger no_rewrite_allowed on table_rewrite\n  execute procedure test_evtrig_no_rewrite();\n",
+   "\ncreate table rewriteme (id serial primary key, foo float, bar timestamptz);\n",
+   "insert into rewriteme\n     select x * 1.001 from generate_series(1, 500) as t(x);\n",
+   "alter table rewriteme alter column foo type numeric;\n",
+   "alter table rewriteme add column baz int default 0;\n",
+   "\n-- test with more than one reason to rewrite a single table\nCREATE OR REPLACE FUNCTION test_evtrig_no_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'Table ''%'' is being rewritten (reason = %)',\n               pg_event_trigger_table_rewrite_oid()::regclass,\n               pg_event_trigger_table_rewrite_reason();\nEND;\n$$;\n",
+   "\nalter table rewriteme\n add column onemore int default 0,\n add column another int default -1,\n alter column foo type numeric(10,4);\n",
+   "\n-- matview rewrite when changing access method\nCREATE MATERIALIZED VIEW heapmv USING heap AS SELECT 1 AS a;\n",
+   "ALTER MATERIALIZED VIEW heapmv SET ACCESS METHOD heap2;\n",
+   "DROP MATERIALIZED VIEW heapmv;\n",
+   "\n-- shouldn't trigger a table_rewrite event\nalter table rewriteme alter column foo type numeric(12,4);\n",
+   "begin;\n",
+   "set timezone to 'UTC';\n",
+   "alter table rewriteme alter column bar type timestamp;\n",
+   "set timezone to '0';\n",
+   "alter table rewriteme alter column bar type timestamptz;\n",
+   "set timezone to 'Europe/London';\n",
+   "alter table rewriteme alter column bar type timestamp; -- does rewrite\n",
+   "rollback;\n",
+   "\n-- typed tables are rewritten when their type changes.  Don't emit table\n-- name, because firing order is not stable.\nCREATE OR REPLACE FUNCTION test_evtrig_no_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'Table is being rewritten (reason = %)',\n               pg_event_trigger_table_rewrite_reason();\nEND;\n$$;\n",
+   "\ncreate type rewritetype as (a int);\n",
+   "create table rewritemetoo1 of rewritetype;\n",
+   "create table rewritemetoo2 of rewritetype;\n",
+   "alter type rewritetype alter attribute a type text cascade;\n",
+   "\n-- but this doesn't work\ncreate table rewritemetoo3 (a rewritetype);\n",
+   "alter type rewritetype alter attribute a type varchar cascade;\n",
+   "\ndrop table rewriteme;\n",
+   "drop event trigger no_rewrite_allowed;\n",
+   "drop function test_evtrig_no_rewrite();\n",
+   "\n-- Tests for REINDEX\nCREATE OR REPLACE FUNCTION reindex_start_command()\nRETURNS event_trigger AS $$\nBEGIN\n    RAISE NOTICE 'REINDEX START: % %', tg_event, tg_tag;\nEND;\n$$ LANGUAGE plpgsql;\n",
+   "CREATE EVENT TRIGGER regress_reindex_start ON ddl_command_start\n    WHEN TAG IN ('REINDEX')\n    EXECUTE PROCEDURE reindex_start_command();\n",
+   "CREATE FUNCTION reindex_end_command()\nRETURNS event_trigger AS $$\nDECLARE\n    obj record;\nBEGIN\n    FOR obj IN SELECT * FROM pg_event_trigger_ddl_commands()\n    LOOP\n        RAISE NOTICE 'REINDEX END: command_tag=% type=% identity=%',\n\t    obj.command_tag, obj.object_type, obj.object_identity;\n    END LOOP;\nEND;\n$$ LANGUAGE plpgsql;\n",
+   "CREATE EVENT TRIGGER regress_reindex_end ON ddl_command_end\n    WHEN TAG IN ('REINDEX')\n    EXECUTE PROCEDURE reindex_end_command();\n",
+   "-- Extra event to force the use of a snapshot.\nCREATE FUNCTION reindex_end_command_snap() RETURNS EVENT_TRIGGER\n    AS $$ BEGIN PERFORM 1; END $$ LANGUAGE plpgsql;\n",
+   "CREATE EVENT TRIGGER regress_reindex_end_snap ON ddl_command_end\n    EXECUTE FUNCTION reindex_end_command_snap();\n",
+   "\n-- With simple relation\nCREATE TABLE concur_reindex_tab (c1 int);\n",
+   "CREATE INDEX concur_reindex_ind ON concur_reindex_tab (c1);\n",
+   "-- Both start and end triggers enabled.\nREINDEX INDEX concur_reindex_ind;\n",
+   "REINDEX TABLE concur_reindex_tab;\n",
+   "REINDEX INDEX CONCURRENTLY concur_reindex_ind;\n",
+   "REINDEX TABLE CONCURRENTLY concur_reindex_tab;\n",
+   "-- with start trigger disabled.\nALTER EVENT TRIGGER regress_reindex_start DISABLE;\n",
+   "REINDEX INDEX concur_reindex_ind;\n",
+   "REINDEX INDEX CONCURRENTLY concur_reindex_ind;\n",
+   "-- without an index\nDROP INDEX concur_reindex_ind;\n",
+   "REINDEX TABLE concur_reindex_tab;\n",
+   "REINDEX TABLE CONCURRENTLY concur_reindex_tab;\n",
+   "\n-- With a Schema\nCREATE SCHEMA concur_reindex_schema;\n",
+   "-- No indexes\nREINDEX SCHEMA concur_reindex_schema;\n",
+   "REINDEX SCHEMA CONCURRENTLY concur_reindex_schema;\n",
+   "CREATE TABLE concur_reindex_schema.tab (a int);\n",
+   "CREATE INDEX ind ON concur_reindex_schema.tab (a);\n",
+   "-- One index reported\nREINDEX SCHEMA concur_reindex_schema;\n",
+   "REINDEX SCHEMA CONCURRENTLY concur_reindex_schema;\n",
+   "-- One table on schema but no indexes\nDROP INDEX concur_reindex_schema.ind;\n",
+   "REINDEX SCHEMA concur_reindex_schema;\n",
+   "REINDEX SCHEMA CONCURRENTLY concur_reindex_schema;\n",
+   "DROP SCHEMA concur_reindex_schema CASCADE;\n",
+   "\n-- With a partitioned table, and nothing else.\nCREATE TABLE concur_reindex_part (id int) PARTITION BY RANGE (id);\n",
+   "REINDEX TABLE concur_reindex_part;\n",
+   "REINDEX TABLE CONCURRENTLY concur_reindex_part;\n",
+   "-- Partition that would be reindexed, still nothing.\nCREATE TABLE concur_reindex_child PARTITION OF concur_reindex_part\n  FOR VALUES FROM (0) TO (10);\n",
+   "REINDEX TABLE concur_reindex_part;\n",
+   "REINDEX TABLE CONCURRENTLY concur_reindex_part;\n",
+   "-- Now add some indexes.\nCREATE INDEX concur_reindex_partidx ON concur_reindex_part (id);\n",
+   "REINDEX INDEX concur_reindex_partidx;\n",
+   "REINDEX INDEX CONCURRENTLY concur_reindex_partidx;\n",
+   "REINDEX TABLE concur_reindex_part;\n",
+   "REINDEX TABLE CONCURRENTLY concur_reindex_part;\n",
+   "DROP TABLE concur_reindex_part;\n",
+   "\n-- Clean up\nDROP EVENT TRIGGER regress_reindex_start;\n",
+   "DROP EVENT TRIGGER regress_reindex_end;\n",
+   "DROP EVENT TRIGGER regress_reindex_end_snap;\n",
+   "DROP FUNCTION reindex_end_command();\n",
+   "DROP FUNCTION reindex_end_command_snap();\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "event_trigger"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- should fail, return type mismatch\ncreate event trigger regress_event_trigger\n   on ddl_command_start\n   execute procedure pg_backend_pid();\nERROR:  function pg_backend_pid must return type event_trigger\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- OK\ncreate function test_event_trigger() returns event_trigger as $$\nBEGIN\n    RAISE NOTICE 'test_event_trigger: % %', tg_event, tg_tag;\nEND\n$$ language plpgsql;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- should fail, can't call it as a plain function\nSELECT test_event_trigger();\nERROR:  trigger functions can only be called as triggers\nCONTEXT:  compilation of PL/pgSQL function \"test_event_trigger\" near line 1\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- should fail, event triggers cannot have declared arguments\ncreate function test_event_trigger_arg(name text)\nreturns event_trigger as $$ BEGIN RETURN 1; END $$ language plpgsql;\nERROR:  event trigger functions cannot have declared arguments\nCONTEXT:  compilation of PL/pgSQL function \"test_event_trigger_arg\" near line 1\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- should fail, SQL functions cannot be event triggers\ncreate function test_event_trigger_sql() returns event_trigger as $$\nSELECT 1 $$ language sql;\nERROR:  SQL functions cannot return type event_trigger\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- should fail, no elephant_bootstrap entry point\ncreate event trigger regress_event_trigger on elephant_bootstrap\n   execute procedure test_event_trigger();\nERROR:  unrecognized event name \"elephant_bootstrap\"\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- OK\ncreate event trigger regress_event_trigger on ddl_command_start\n   execute procedure test_event_trigger();\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "-- OK\ncreate event trigger regress_event_trigger_end on ddl_command_end\n   execute function test_event_trigger();\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- should fail, food is not a valid filter variable\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when food in ('sandwich')\n   execute procedure test_event_trigger();\nERROR:  unrecognized filter variable \"food\"\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "-- should fail, sandwich is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('sandwich')\n   execute procedure test_event_trigger();\nERROR:  filter value \"sandwich\" not recognized for filter variable \"tag\"\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- should fail, create skunkcabbage is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'create skunkcabbage')\n   execute procedure test_event_trigger();\nERROR:  filter value \"create skunkcabbage\" not recognized for filter variable \"tag\"\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- should fail, can't have event triggers on event triggers\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('DROP EVENT TRIGGER')\n   execute procedure test_event_trigger();\nERROR:  event triggers are not supported for DROP EVENT TRIGGER\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE ROLE')\n   execute procedure test_event_trigger();\nERROR:  event triggers are not supported for CREATE ROLE\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE DATABASE')\n   execute procedure test_event_trigger();\nERROR:  event triggers are not supported for CREATE DATABASE\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE TABLESPACE')\n   execute procedure test_event_trigger();\nERROR:  event triggers are not supported for CREATE TABLESPACE\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- should fail, can't have same filter variable twice\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table') and tag in ('CREATE FUNCTION')\n   execute procedure test_event_trigger();\nERROR:  filter variable \"tag\" specified more than once\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- should fail, can't have arguments\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   execute procedure test_event_trigger('argument not allowed');\nERROR:  syntax error at or near \"'argument not allowed'\"\nLINE 2:    execute procedure test_event_trigger('argument not allowe...\n                                                ^\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- OK\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- OK\ncomment on event trigger regress_event_trigger is 'test comment';\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- drop as non-superuser should fail\ncreate role regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "set role regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "create event trigger regress_event_trigger_noperms on ddl_command_start\n   execute procedure test_event_trigger();\nERROR:  permission denied to create event trigger \"regress_event_trigger_noperms\"\nHINT:  Must be superuser to create an event trigger.\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "reset role;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "-- test enabling and disabling\nalter event trigger regress_event_trigger disable;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- fires _trigger2 and _trigger_end should fire, but not _trigger\ncreate table event_trigger_fire1 (a int);\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_end CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "alter event trigger regress_event_trigger enable;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "set session_replication_role = replica;\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- fires nothing\ncreate table event_trigger_fire2 (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "alter event trigger regress_event_trigger enable replica;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- fires only _trigger\ncreate table event_trigger_fire3 (a int);\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "alter event trigger regress_event_trigger enable always;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- fires only _trigger\ncreate table event_trigger_fire4 (a int);\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "reset session_replication_role;\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- fires all three\ncreate table event_trigger_fire5 (a int);\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_end CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "-- non-top-level command\ncreate function f1() returns int\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire6 (a int);\n  return 0;\nend $$;\nNOTICE:  test_event_trigger: ddl_command_start CREATE FUNCTION\nNOTICE:  test_event_trigger: ddl_command_start CREATE FUNCTION\nNOTICE:  test_event_trigger: ddl_command_end CREATE FUNCTION\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "select f1();\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_end CREATE TABLE\n f1 \n----\n  0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "-- non-top-level command\ncreate procedure p1()\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire7 (a int);\nend $$;\nNOTICE:  test_event_trigger: ddl_command_start CREATE PROCEDURE\nNOTICE:  test_event_trigger: ddl_command_end CREATE PROCEDURE\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "call p1();\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_start CREATE TABLE\nNOTICE:  test_event_trigger: ddl_command_end CREATE TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- clean up\nalter event trigger regress_event_trigger disable;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "drop table event_trigger_fire2, event_trigger_fire3, event_trigger_fire4, event_trigger_fire5, event_trigger_fire6, event_trigger_fire7;\nNOTICE:  test_event_trigger: ddl_command_end DROP TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "drop routine f1(), p1();\nNOTICE:  test_event_trigger: ddl_command_end DROP ROUTINE\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- regress_event_trigger_end should fire on these commands\ngrant all on table event_trigger_fire1 to public;\nNOTICE:  test_event_trigger: ddl_command_end GRANT\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "comment on table event_trigger_fire1 is 'here is a comment';\nNOTICE:  test_event_trigger: ddl_command_end COMMENT\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "revoke all on table event_trigger_fire1 from public;\nNOTICE:  test_event_trigger: ddl_command_end REVOKE\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "drop table event_trigger_fire1;\nNOTICE:  test_event_trigger: ddl_command_end DROP TABLE\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "create foreign data wrapper useless;\nNOTICE:  test_event_trigger: ddl_command_end CREATE FOREIGN DATA WRAPPER\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "create server useless_server foreign data wrapper useless;\nNOTICE:  test_event_trigger: ddl_command_end CREATE SERVER\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "create user mapping for regress_evt_user server useless_server;\nNOTICE:  test_event_trigger: ddl_command_end CREATE USER MAPPING\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "alter default privileges for role regress_evt_user\n revoke delete on tables from regress_evt_user;\nNOTICE:  test_event_trigger: ddl_command_end ALTER DEFAULT PRIVILEGES\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "-- alter owner to non-superuser should fail\nalter event trigger regress_event_trigger owner to regress_evt_user;\nERROR:  permission denied to change owner of event trigger \"regress_event_trigger\"\nHINT:  The owner of an event trigger must be a superuser.\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- alter owner to superuser should work\nalter role regress_evt_user superuser;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "alter event trigger regress_event_trigger owner to regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- should fail, name collision\nalter event trigger regress_event_trigger rename to regress_event_trigger2;\nERROR:  event trigger \"regress_event_trigger2\" already exists\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "-- OK\nalter event trigger regress_event_trigger rename to regress_event_trigger3;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- should fail, doesn't exist any more\ndrop event trigger regress_event_trigger;\nERROR:  event trigger \"regress_event_trigger\" does not exist\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- should fail, regress_evt_user owns some objects\ndrop role regress_evt_user;\nERROR:  role \"regress_evt_user\" cannot be dropped because some objects depend on it\nDETAIL:  owner of event trigger regress_event_trigger3\nowner of user mapping for regress_evt_user on server useless_server\nowner of default privileges on new relations belonging to role regress_evt_user\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- cleanup before next test\n-- these are all OK; the second one should emit a NOTICE\ndrop event trigger if exists regress_event_trigger2;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "drop event trigger if exists regress_event_trigger2;\nNOTICE:  event trigger \"regress_event_trigger2\" does not exist, skipping\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "drop event trigger regress_event_trigger3;\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "drop event trigger regress_event_trigger_end;\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- test support for dropped objects\nCREATE SCHEMA schema_one authorization regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "CREATE SCHEMA schema_two authorization regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "CREATE SCHEMA audit_tbls authorization regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "CREATE TEMP TABLE a_temp_tbl ();\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "SET SESSION AUTHORIZATION regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "CREATE TABLE schema_one.table_one(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "CREATE TABLE schema_one.\"table two\"(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "CREATE TABLE schema_one.table_three(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "CREATE TABLE audit_tbls.schema_one_table_two(the_value text);\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "CREATE TABLE schema_two.table_two(a int);\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "CREATE TABLE schema_two.table_three(a int, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "CREATE TABLE audit_tbls.schema_two_table_three(the_value text);\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "CREATE OR REPLACE FUNCTION schema_two.add(int, int) RETURNS int LANGUAGE plpgsql\n  CALLED ON NULL INPUT\n  AS $$ BEGIN RETURN coalesce($1,0) + coalesce($2,0); END; $$;\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "CREATE AGGREGATE schema_two.newton\n  (BASETYPE = int, SFUNC = schema_two.add, STYPE = int);\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "RESET SESSION AUTHORIZATION;\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "CREATE TABLE undroppable_objs (\n\tobject_type text,\n\tobject_identity text\n);\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "INSERT INTO undroppable_objs VALUES\n('table', 'schema_one.table_three'),\n('table', 'audit_tbls.schema_two_table_three');\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "CREATE TABLE dropped_objects (\n\ttype text,\n\tschema text,\n\tobject text\n);\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "-- This tests errors raised within event triggers; the one in audit_tbls\n-- uses 2nd-level recursive invocation via test_evtrig_dropped_objects().\nCREATE OR REPLACE FUNCTION undroppable() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n\tobj record;\nBEGIN\n\tPERFORM 1 FROM pg_tables WHERE tablename = 'undroppable_objs';\n\tIF NOT FOUND THEN\n\t\tRAISE NOTICE 'table undroppable_objs not found, skipping';\n\t\tRETURN;\n\tEND IF;\n\tFOR obj IN\n\t\tSELECT * FROM pg_event_trigger_dropped_objects() JOIN\n\t\t\tundroppable_objs USING (object_type, object_identity)\n\tLOOP\n\t\tRAISE EXCEPTION 'object % of type % cannot be dropped',\n\t\t\tobj.object_identity, obj.object_type;\n\tEND LOOP;\nEND;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "CREATE EVENT TRIGGER undroppable ON sql_drop\n\tEXECUTE PROCEDURE undroppable();\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "CREATE OR REPLACE FUNCTION test_evtrig_dropped_objects() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n    obj record;\nBEGIN\n    FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects()\n    LOOP\n        IF obj.object_type = 'table' THEN\n                EXECUTE format('DROP TABLE IF EXISTS audit_tbls.%I',\n\t\t\t\t\tformat('%s_%s', obj.schema_name, obj.object_name));\n        END IF;\n\n\tINSERT INTO dropped_objects\n\t\t(type, schema, object) VALUES\n\t\t(obj.object_type, obj.schema_name, obj.object_identity);\n    END LOOP;\nEND\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "CREATE EVENT TRIGGER regress_event_trigger_drop_objects ON sql_drop\n\tWHEN TAG IN ('drop table', 'drop function', 'drop view',\n\t\t'drop owned', 'drop schema', 'alter table')\n\tEXECUTE PROCEDURE test_evtrig_dropped_objects();\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "ALTER TABLE schema_one.table_one DROP COLUMN a;\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "DROP SCHEMA schema_one, schema_two CASCADE;\nNOTICE:  drop cascades to 7 other objects\nDETAIL:  drop cascades to table schema_two.table_two\ndrop cascades to table schema_two.table_three\ndrop cascades to function schema_two.add(integer,integer)\ndrop cascades to function schema_two.newton(integer)\ndrop cascades to table schema_one.table_one\ndrop cascades to table schema_one.\"table two\"\ndrop cascades to table schema_one.table_three\nNOTICE:  table \"schema_two_table_two\" does not exist, skipping\nNOTICE:  table \"audit_tbls_schema_two_table_three\" does not exist, skipping\nERROR:  object audit_tbls.schema_two_table_three of type table cannot be dropped\nCONTEXT:  PL/pgSQL function undroppable() line 14 at RAISE\nSQL statement \"DROP TABLE IF EXISTS audit_tbls.schema_two_table_three\"\nPL/pgSQL function test_evtrig_dropped_objects() line 8 at EXECUTE\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "DELETE FROM undroppable_objs WHERE object_identity = 'audit_tbls.schema_two_table_three';\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "DROP SCHEMA schema_one, schema_two CASCADE;\nNOTICE:  drop cascades to 7 other objects\nDETAIL:  drop cascades to table schema_two.table_two\ndrop cascades to table schema_two.table_three\ndrop cascades to function schema_two.add(integer,integer)\ndrop cascades to function schema_two.newton(integer)\ndrop cascades to table schema_one.table_one\ndrop cascades to table schema_one.\"table two\"\ndrop cascades to table schema_one.table_three\nNOTICE:  table \"schema_two_table_two\" does not exist, skipping\nNOTICE:  table \"audit_tbls_schema_two_table_three\" does not exist, skipping\nNOTICE:  table \"schema_one_table_one\" does not exist, skipping\nNOTICE:  table \"schema_one_table two\" does not exist, skipping\nNOTICE:  table \"schema_one_table_three\" does not exist, skipping\nERROR:  object schema_one.table_three of type table cannot be dropped\nCONTEXT:  PL/pgSQL function undroppable() line 14 at RAISE\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "DELETE FROM undroppable_objs WHERE object_identity = 'schema_one.table_three';\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "DROP SCHEMA schema_one, schema_two CASCADE;\nNOTICE:  drop cascades to 7 other objects\nDETAIL:  drop cascades to table schema_two.table_two\ndrop cascades to table schema_two.table_three\ndrop cascades to function schema_two.add(integer,integer)\ndrop cascades to function schema_two.newton(integer)\ndrop cascades to table schema_one.table_one\ndrop cascades to table schema_one.\"table two\"\ndrop cascades to table schema_one.table_three\nNOTICE:  table \"schema_two_table_two\" does not exist, skipping\nNOTICE:  table \"audit_tbls_schema_two_table_three\" does not exist, skipping\nNOTICE:  table \"schema_one_table_one\" does not exist, skipping\nNOTICE:  table \"schema_one_table two\" does not exist, skipping\nNOTICE:  table \"schema_one_table_three\" does not exist, skipping\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "SELECT * FROM dropped_objects WHERE schema IS NULL OR schema <> 'pg_toast';\n     type     |   schema   |               object                \n--------------+------------+-------------------------------------\n table column | schema_one | schema_one.table_one.a\n schema       |            | schema_two\n table        | schema_two | schema_two.table_two\n type         | schema_two | schema_two.table_two\n type         | schema_two | schema_two.table_two[]\n table        | audit_tbls | audit_tbls.schema_two_table_three\n type         | audit_tbls | audit_tbls.schema_two_table_three\n type         | audit_tbls | audit_tbls.schema_two_table_three[]\n table        | schema_two | schema_two.table_three\n type         | schema_two | schema_two.table_three\n type         | schema_two | schema_two.table_three[]\n function     | schema_two | schema_two.add(integer,integer)\n aggregate    | schema_two | schema_two.newton(integer)\n schema       |            | schema_one\n table        | schema_one | schema_one.table_one\n type         | schema_one | schema_one.table_one\n type         | schema_one | schema_one.table_one[]\n table        | schema_one | schema_one.\"table two\"\n type         | schema_one | schema_one.\"table two\"\n type         | schema_one | schema_one.\"table two\"[]\n table        | schema_one | schema_one.table_three\n type         | schema_one | schema_one.table_three\n type         | schema_one | schema_one.table_three[]\n(23 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "DROP OWNED BY regress_evt_user;\nNOTICE:  schema \"audit_tbls\" does not exist, skipping\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "SELECT * FROM dropped_objects WHERE type = 'schema';\n  type  | schema |   object   \n--------+--------+------------\n schema |        | schema_two\n schema |        | schema_one\n schema |        | audit_tbls\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "DROP ROLE regress_evt_user;\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "DROP EVENT TRIGGER regress_event_trigger_drop_objects;\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "DROP EVENT TRIGGER undroppable;\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "-- Event triggers on relations.\nCREATE OR REPLACE FUNCTION event_trigger_report_dropped()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r record;\nBEGIN\n    FOR r IN SELECT * from pg_event_trigger_dropped_objects()\n    LOOP\n    IF NOT r.normal AND NOT r.original THEN\n        CONTINUE;\n    END IF;\n    RAISE NOTICE 'NORMAL: orig=% normal=% istemp=% type=% identity=% name=% args=%',\n        r.original, r.normal, r.is_temporary, r.object_type,\n        r.object_identity, r.address_names, r.address_args;\n    END LOOP;\nEND; $$;\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "CREATE EVENT TRIGGER regress_event_trigger_report_dropped ON sql_drop\n    EXECUTE PROCEDURE event_trigger_report_dropped();\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "CREATE OR REPLACE FUNCTION event_trigger_report_end()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r RECORD;\nBEGIN\n    FOR r IN SELECT * FROM pg_event_trigger_ddl_commands()\n    LOOP\n        RAISE NOTICE 'END: command_tag=% type=% identity=%',\n            r.command_tag, r.object_type, r.object_identity;\n    END LOOP;\nEND; $$;\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "CREATE EVENT TRIGGER regress_event_trigger_report_end ON ddl_command_end\n  EXECUTE PROCEDURE event_trigger_report_end();\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "CREATE SCHEMA evttrig\n\tCREATE TABLE one (col_a SERIAL PRIMARY KEY, col_b text DEFAULT 'forty two', col_c SERIAL)\n\tCREATE INDEX one_idx ON one (col_b)\n\tCREATE TABLE two (col_c INTEGER CHECK (col_c > 0) REFERENCES one DEFAULT 42)\n\tCREATE TABLE id (col_d int NOT NULL GENERATED ALWAYS AS IDENTITY);\nNOTICE:  END: command_tag=CREATE SCHEMA type=schema identity=evttrig\nNOTICE:  END: command_tag=CREATE SEQUENCE type=sequence identity=evttrig.one_col_a_seq\nNOTICE:  END: command_tag=CREATE SEQUENCE type=sequence identity=evttrig.one_col_c_seq\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.one\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.one\nNOTICE:  END: command_tag=CREATE INDEX type=index identity=evttrig.one_pkey\nNOTICE:  END: command_tag=ALTER SEQUENCE type=sequence identity=evttrig.one_col_a_seq\nNOTICE:  END: command_tag=ALTER SEQUENCE type=sequence identity=evttrig.one_col_c_seq\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.two\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.two\nNOTICE:  END: command_tag=CREATE SEQUENCE type=sequence identity=evttrig.id_col_d_seq\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.id\nNOTICE:  END: command_tag=ALTER SEQUENCE type=sequence identity=evttrig.id_col_d_seq\nNOTICE:  END: command_tag=CREATE INDEX type=index identity=evttrig.one_idx\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "-- Partitioned tables with a partitioned index\nCREATE TABLE evttrig.parted (\n    id int PRIMARY KEY)\n    PARTITION BY RANGE (id);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.parted\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.parted\nNOTICE:  END: command_tag=CREATE INDEX type=index identity=evttrig.parted_pkey\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "CREATE TABLE evttrig.part_1_10 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (1) TO (10);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.part_1_10\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "CREATE TABLE evttrig.part_10_20 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.part_10_20\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "CREATE TABLE evttrig.part_10_15 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (10) TO (15);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.part_10_15\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "CREATE TABLE evttrig.part_15_20 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (15) TO (20);\nNOTICE:  END: command_tag=CREATE TABLE type=table identity=evttrig.part_15_20\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "ALTER TABLE evttrig.two DROP COLUMN col_c;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=table column identity=evttrig.two.col_c name={evttrig,two,col_c} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table constraint identity=two_col_c_check on evttrig.two name={evttrig,two,two_col_c_check} args={}\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.two\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "ALTER TABLE evttrig.one ALTER COLUMN col_b DROP DEFAULT;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=default value identity=for evttrig.one.col_b name={evttrig,one,col_b} args={}\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.one\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "ALTER TABLE evttrig.one DROP CONSTRAINT one_pkey;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=table constraint identity=one_pkey on evttrig.one name={evttrig,one,one_pkey} args={}\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.one\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "ALTER TABLE evttrig.one DROP COLUMN col_c;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=table column identity=evttrig.one.col_c name={evttrig,one,col_c} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=default value identity=for evttrig.one.col_c name={evttrig,one,col_c} args={}\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.one\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "ALTER TABLE evttrig.id ALTER COLUMN col_d SET DATA TYPE bigint;\nNOTICE:  END: command_tag=ALTER SEQUENCE type=sequence identity=evttrig.id_col_d_seq\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.id\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "ALTER TABLE evttrig.id ALTER COLUMN col_d DROP IDENTITY,\n  ALTER COLUMN col_d SET DATA TYPE int;\nNOTICE:  END: command_tag=ALTER TABLE type=table identity=evttrig.id\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "DROP INDEX evttrig.one_idx;\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=index identity=evttrig.one_idx name={evttrig,one_idx} args={}\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "DROP SCHEMA evttrig CASCADE;\nNOTICE:  drop cascades to 4 other objects\nDETAIL:  drop cascades to table evttrig.one\ndrop cascades to table evttrig.two\ndrop cascades to table evttrig.id\ndrop cascades to table evttrig.parted\nNOTICE:  NORMAL: orig=t normal=f istemp=f type=schema identity=evttrig name={evttrig} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.one name={evttrig,one} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=sequence identity=evttrig.one_col_a_seq name={evttrig,one_col_a_seq} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=default value identity=for evttrig.one.col_a name={evttrig,one,col_a} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.two name={evttrig,two} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.id name={evttrig,id} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.parted name={evttrig,parted} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.part_1_10 name={evttrig,part_1_10} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.part_10_20 name={evttrig,part_10_20} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.part_10_15 name={evttrig,part_10_15} args={}\nNOTICE:  NORMAL: orig=f normal=t istemp=f type=table identity=evttrig.part_15_20 name={evttrig,part_15_20} args={}\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "DROP TABLE a_temp_tbl;\nNOTICE:  NORMAL: orig=t normal=f istemp=t type=table identity=pg_temp.a_temp_tbl name={pg_temp,a_temp_tbl} args={}\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "-- CREATE OPERATOR CLASS without FAMILY clause should report\n-- both CREATE OPERATOR FAMILY and CREATE OPERATOR CLASS\nCREATE OPERATOR CLASS evttrigopclass FOR TYPE int USING btree AS STORAGE int;\nNOTICE:  END: command_tag=CREATE OPERATOR FAMILY type=operator family identity=public.evttrigopclass USING btree\nNOTICE:  END: command_tag=CREATE OPERATOR CLASS type=operator class identity=public.evttrigopclass USING btree\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "DROP EVENT TRIGGER regress_event_trigger_report_dropped;\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "DROP EVENT TRIGGER regress_event_trigger_report_end;\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "-- only allowed from within an event trigger function, should fail\nselect pg_event_trigger_table_rewrite_oid();\nERROR:  pg_event_trigger_table_rewrite_oid() can only be called in a table_rewrite event trigger function\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "-- test Table Rewrite Event Trigger\nCREATE OR REPLACE FUNCTION test_evtrig_no_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n  RAISE EXCEPTION 'rewrites not allowed';\nEND;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "create event trigger no_rewrite_allowed on table_rewrite\n  execute procedure test_evtrig_no_rewrite();\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "create table rewriteme (id serial primary key, foo float, bar timestamptz);\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "insert into rewriteme\n     select x * 1.001 from generate_series(1, 500) as t(x);\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "alter table rewriteme alter column foo type numeric;\nERROR:  rewrites not allowed\nCONTEXT:  PL/pgSQL function test_evtrig_no_rewrite() line 3 at RAISE\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "alter table rewriteme add column baz int default 0;\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "-- test with more than one reason to rewrite a single table\nCREATE OR REPLACE FUNCTION test_evtrig_no_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'Table ''%'' is being rewritten (reason = %)',\n               pg_event_trigger_table_rewrite_oid()::regclass,\n               pg_event_trigger_table_rewrite_reason();\nEND;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "alter table rewriteme\n add column onemore int default 0,\n add column another int default -1,\n alter column foo type numeric(10,4);\nNOTICE:  Table 'rewriteme' is being rewritten (reason = 4)\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "-- matview rewrite when changing access method\nCREATE MATERIALIZED VIEW heapmv USING heap AS SELECT 1 AS a;\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "ALTER MATERIALIZED VIEW heapmv SET ACCESS METHOD heap2;\nNOTICE:  Table 'heapmv' is being rewritten (reason = 8)\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "DROP MATERIALIZED VIEW heapmv;\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "-- shouldn't trigger a table_rewrite event\nalter table rewriteme alter column foo type numeric(12,4);\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "begin;\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "set timezone to 'UTC';\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "alter table rewriteme alter column bar type timestamp;\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "set timezone to '0';\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "alter table rewriteme alter column bar type timestamptz;\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "set timezone to 'Europe/London';\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "alter table rewriteme alter column bar type timestamp; -- does rewrite\nNOTICE:  Table 'rewriteme' is being rewritten (reason = 4)\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "rollback;\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "-- typed tables are rewritten when their type changes.  Don't emit table\n-- name, because firing order is not stable.\nCREATE OR REPLACE FUNCTION test_evtrig_no_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'Table is being rewritten (reason = %)',\n               pg_event_trigger_table_rewrite_reason();\nEND;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "create type rewritetype as (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "create table rewritemetoo1 of rewritetype;\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "create table rewritemetoo2 of rewritetype;\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "alter type rewritetype alter attribute a type text cascade;\nNOTICE:  Table is being rewritten (reason = 4)\nNOTICE:  Table is being rewritten (reason = 4)\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "-- but this doesn't work\ncreate table rewritemetoo3 (a rewritetype);\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "alter type rewritetype alter attribute a type varchar cascade;\nERROR:  cannot alter type \"rewritetype\" because column \"rewritemetoo3.a\" uses it\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "drop table rewriteme;\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "drop event trigger no_rewrite_allowed;\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "drop function test_evtrig_no_rewrite();\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "-- Tests for REINDEX\nCREATE OR REPLACE FUNCTION reindex_start_command()\nRETURNS event_trigger AS $$\nBEGIN\n    RAISE NOTICE 'REINDEX START: % %', tg_event, tg_tag;\nEND;\n$$ LANGUAGE plpgsql;\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "CREATE EVENT TRIGGER regress_reindex_start ON ddl_command_start\n    WHEN TAG IN ('REINDEX')\n    EXECUTE PROCEDURE reindex_start_command();\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "CREATE FUNCTION reindex_end_command()\nRETURNS event_trigger AS $$\nDECLARE\n    obj record;\nBEGIN\n    FOR obj IN SELECT * FROM pg_event_trigger_ddl_commands()\n    LOOP\n        RAISE NOTICE 'REINDEX END: command_tag=% type=% identity=%',\n\t    obj.command_tag, obj.object_type, obj.object_identity;\n    END LOOP;\nEND;\n$$ LANGUAGE plpgsql;\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "CREATE EVENT TRIGGER regress_reindex_end ON ddl_command_end\n    WHEN TAG IN ('REINDEX')\n    EXECUTE PROCEDURE reindex_end_command();\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "-- Extra event to force the use of a snapshot.\nCREATE FUNCTION reindex_end_command_snap() RETURNS EVENT_TRIGGER\n    AS $$ BEGIN PERFORM 1; END $$ LANGUAGE plpgsql;\n",
+    "judged": true
+   },
+   {
+    "step": 152,
+    "expected": "CREATE EVENT TRIGGER regress_reindex_end_snap ON ddl_command_end\n    EXECUTE FUNCTION reindex_end_command_snap();\n",
+    "judged": true
+   },
+   {
+    "step": 153,
+    "expected": "-- With simple relation\nCREATE TABLE concur_reindex_tab (c1 int);\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "CREATE INDEX concur_reindex_ind ON concur_reindex_tab (c1);\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "-- Both start and end triggers enabled.\nREINDEX INDEX concur_reindex_ind;\nNOTICE:  REINDEX START: ddl_command_start REINDEX\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_ind\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "REINDEX TABLE concur_reindex_tab;\nNOTICE:  REINDEX START: ddl_command_start REINDEX\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_ind\n",
+    "judged": false
+   },
+   {
+    "step": 157,
+    "expected": "REINDEX INDEX CONCURRENTLY concur_reindex_ind;\nNOTICE:  REINDEX START: ddl_command_start REINDEX\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_ind\n",
+    "judged": false
+   },
+   {
+    "step": 158,
+    "expected": "REINDEX TABLE CONCURRENTLY concur_reindex_tab;\nNOTICE:  REINDEX START: ddl_command_start REINDEX\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_ind\n",
+    "judged": false
+   },
+   {
+    "step": 159,
+    "expected": "-- with start trigger disabled.\nALTER EVENT TRIGGER regress_reindex_start DISABLE;\n",
+    "judged": false
+   },
+   {
+    "step": 160,
+    "expected": "REINDEX INDEX concur_reindex_ind;\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_ind\n",
+    "judged": false
+   },
+   {
+    "step": 161,
+    "expected": "REINDEX INDEX CONCURRENTLY concur_reindex_ind;\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_ind\n",
+    "judged": false
+   },
+   {
+    "step": 162,
+    "expected": "-- without an index\nDROP INDEX concur_reindex_ind;\n",
+    "judged": true
+   },
+   {
+    "step": 163,
+    "expected": "REINDEX TABLE concur_reindex_tab;\nNOTICE:  table \"concur_reindex_tab\" has no indexes to reindex\n",
+    "judged": true
+   },
+   {
+    "step": 164,
+    "expected": "REINDEX TABLE CONCURRENTLY concur_reindex_tab;\nNOTICE:  table \"concur_reindex_tab\" has no indexes that can be reindexed concurrently\n",
+    "judged": true
+   },
+   {
+    "step": 165,
+    "expected": "-- With a Schema\nCREATE SCHEMA concur_reindex_schema;\n",
+    "judged": true
+   },
+   {
+    "step": 166,
+    "expected": "-- No indexes\nREINDEX SCHEMA concur_reindex_schema;\n",
+    "judged": true
+   },
+   {
+    "step": 167,
+    "expected": "REINDEX SCHEMA CONCURRENTLY concur_reindex_schema;\n",
+    "judged": true
+   },
+   {
+    "step": 168,
+    "expected": "CREATE TABLE concur_reindex_schema.tab (a int);\n",
+    "judged": true
+   },
+   {
+    "step": 169,
+    "expected": "CREATE INDEX ind ON concur_reindex_schema.tab (a);\n",
+    "judged": true
+   },
+   {
+    "step": 170,
+    "expected": "-- One index reported\nREINDEX SCHEMA concur_reindex_schema;\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=concur_reindex_schema.ind\n",
+    "judged": true
+   },
+   {
+    "step": 171,
+    "expected": "REINDEX SCHEMA CONCURRENTLY concur_reindex_schema;\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=concur_reindex_schema.ind\n",
+    "judged": true
+   },
+   {
+    "step": 172,
+    "expected": "-- One table on schema but no indexes\nDROP INDEX concur_reindex_schema.ind;\n",
+    "judged": true
+   },
+   {
+    "step": 173,
+    "expected": "REINDEX SCHEMA concur_reindex_schema;\n",
+    "judged": true
+   },
+   {
+    "step": 174,
+    "expected": "REINDEX SCHEMA CONCURRENTLY concur_reindex_schema;\n",
+    "judged": true
+   },
+   {
+    "step": 175,
+    "expected": "DROP SCHEMA concur_reindex_schema CASCADE;\nNOTICE:  drop cascades to table concur_reindex_schema.tab\n",
+    "judged": true
+   },
+   {
+    "step": 176,
+    "expected": "-- With a partitioned table, and nothing else.\nCREATE TABLE concur_reindex_part (id int) PARTITION BY RANGE (id);\n",
+    "judged": true
+   },
+   {
+    "step": 177,
+    "expected": "REINDEX TABLE concur_reindex_part;\n",
+    "judged": true
+   },
+   {
+    "step": 178,
+    "expected": "REINDEX TABLE CONCURRENTLY concur_reindex_part;\n",
+    "judged": true
+   },
+   {
+    "step": 179,
+    "expected": "-- Partition that would be reindexed, still nothing.\nCREATE TABLE concur_reindex_child PARTITION OF concur_reindex_part\n  FOR VALUES FROM (0) TO (10);\n",
+    "judged": true
+   },
+   {
+    "step": 180,
+    "expected": "REINDEX TABLE concur_reindex_part;\n",
+    "judged": true
+   },
+   {
+    "step": 181,
+    "expected": "REINDEX TABLE CONCURRENTLY concur_reindex_part;\n",
+    "judged": true
+   },
+   {
+    "step": 182,
+    "expected": "-- Now add some indexes.\nCREATE INDEX concur_reindex_partidx ON concur_reindex_part (id);\n",
+    "judged": true
+   },
+   {
+    "step": 183,
+    "expected": "REINDEX INDEX concur_reindex_partidx;\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_child_id_idx\n",
+    "judged": true
+   },
+   {
+    "step": 184,
+    "expected": "REINDEX INDEX CONCURRENTLY concur_reindex_partidx;\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_child_id_idx\n",
+    "judged": true
+   },
+   {
+    "step": 185,
+    "expected": "REINDEX TABLE concur_reindex_part;\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_child_id_idx\n",
+    "judged": true
+   },
+   {
+    "step": 186,
+    "expected": "REINDEX TABLE CONCURRENTLY concur_reindex_part;\nNOTICE:  REINDEX END: command_tag=REINDEX type=index identity=public.concur_reindex_child_id_idx\n",
+    "judged": true
+   },
+   {
+    "step": 187,
+    "expected": "DROP TABLE concur_reindex_part;\n",
+    "judged": true
+   },
+   {
+    "step": 188,
+    "expected": "-- Clean up\nDROP EVENT TRIGGER regress_reindex_start;\n",
+    "judged": false
+   },
+   {
+    "step": 189,
+    "expected": "DROP EVENT TRIGGER regress_reindex_end;\n",
+    "judged": false
+   },
+   {
+    "step": 190,
+    "expected": "DROP EVENT TRIGGER regress_reindex_end_snap;\n",
+    "judged": true
+   },
+   {
+    "step": 191,
+    "expected": "DROP FUNCTION reindex_end_command();\n",
+    "judged": false
+   },
+   {
+    "step": 192,
+    "expected": "DROP FUNCTION reindex_end_command_snap();\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "c426f7c2b36a5efd9bcef2a2dfcc559f7879cd84",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- should fail, return type mismatch\ncreate event trigger regress_event_trigger\n   on ddl_command_start\n   execute procedure pg_backend_pid();\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- OK\ncreate function test_event_trigger() returns event_trigger as $$\nBEGIN\n    RAISE NOTICE 'test_event_trigger: % %', tg_event, tg_tag;\nEND\n$$ language plpgsql;\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- should fail, can't call it as a plain function\nSELECT test_event_trigger();\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- should fail, event triggers cannot have declared arguments\ncreate function test_event_trigger_arg(name text)\nreturns event_trigger as $$ BEGIN RETURN 1; END $$ language plpgsql;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\n-- should fail, SQL functions cannot be event triggers\ncreate function test_event_trigger_sql() returns event_trigger as $$\nSELECT 1 $$ language sql;\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- should fail, no elephant_bootstrap entry point\ncreate event trigger regress_event_trigger on elephant_bootstrap\n   execute procedure test_event_trigger();\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- OK\ncreate event trigger regress_event_trigger on ddl_command_start\n   execute procedure test_event_trigger();\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\n-- OK\ncreate event trigger regress_event_trigger_end on ddl_command_end\n   execute function test_event_trigger();\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- should fail, food is not a valid filter variable\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when food in ('sandwich')\n   execute procedure test_event_trigger();\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\n-- should fail, sandwich is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('sandwich')\n   execute procedure test_event_trigger();\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- should fail, create skunkcabbage is not a valid command tag\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'create skunkcabbage')\n   execute procedure test_event_trigger();\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- should fail, can't have event triggers on event triggers\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('DROP EVENT TRIGGER')\n   execute procedure test_event_trigger();\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE ROLE')\n   execute procedure test_event_trigger();\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE DATABASE')\n   execute procedure test_event_trigger();\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- should fail, can't have event triggers on global objects\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('CREATE TABLESPACE')\n   execute procedure test_event_trigger();\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- should fail, can't have same filter variable twice\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table') and tag in ('CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\n-- should fail, can't have arguments\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   execute procedure test_event_trigger('argument not allowed');\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- OK\ncreate event trigger regress_event_trigger2 on ddl_command_start\n   when tag in ('create table', 'CREATE FUNCTION')\n   execute procedure test_event_trigger();\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- OK\ncomment on event trigger regress_event_trigger is 'test comment';\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- drop as non-superuser should fail\ncreate role regress_evt_user;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "set role regress_evt_user;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "create event trigger regress_event_trigger_noperms on ddl_command_start\n   execute procedure test_event_trigger();\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "reset role;\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\n-- test enabling and disabling\nalter event trigger regress_event_trigger disable;\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "-- fires _trigger2 and _trigger_end should fire, but not _trigger\ncreate table event_trigger_fire1 (a int);\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "alter event trigger regress_event_trigger enable;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "set session_replication_role = replica;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "-- fires nothing\ncreate table event_trigger_fire2 (a int);\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "alter event trigger regress_event_trigger enable replica;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "-- fires only _trigger\ncreate table event_trigger_fire3 (a int);\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "alter event trigger regress_event_trigger enable always;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "-- fires only _trigger\ncreate table event_trigger_fire4 (a int);\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "reset session_replication_role;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "-- fires all three\ncreate table event_trigger_fire5 (a int);\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "-- non-top-level command\ncreate function f1() returns int\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire6 (a int);\n  return 0;\nend $$;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "select f1();\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "-- non-top-level command\ncreate procedure p1()\nlanguage plpgsql\nas $$\nbegin\n  create table event_trigger_fire7 (a int);\nend $$;\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "call p1();\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- clean up\nalter event trigger regress_event_trigger disable;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "drop table event_trigger_fire2, event_trigger_fire3, event_trigger_fire4, event_trigger_fire5, event_trigger_fire6, event_trigger_fire7;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "drop routine f1(), p1();\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- regress_event_trigger_end should fire on these commands\ngrant all on table event_trigger_fire1 to public;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "comment on table event_trigger_fire1 is 'here is a comment';\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "revoke all on table event_trigger_fire1 from public;\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "drop table event_trigger_fire1;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "create foreign data wrapper useless;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "create server useless_server foreign data wrapper useless;\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "create user mapping for regress_evt_user server useless_server;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "alter default privileges for role regress_evt_user\n revoke delete on tables from regress_evt_user;\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\n-- alter owner to non-superuser should fail\nalter event trigger regress_event_trigger owner to regress_evt_user;\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- alter owner to superuser should work\nalter role regress_evt_user superuser;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "alter event trigger regress_event_trigger owner to regress_evt_user;\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- should fail, name collision\nalter event trigger regress_event_trigger rename to regress_event_trigger2;\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\n-- OK\nalter event trigger regress_event_trigger rename to regress_event_trigger3;\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- should fail, doesn't exist any more\ndrop event trigger regress_event_trigger;\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- should fail, regress_evt_user owns some objects\ndrop role regress_evt_user;\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- cleanup before next test\n-- these are all OK; the second one should emit a NOTICE\ndrop event trigger if exists regress_event_trigger2;\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "drop event trigger if exists regress_event_trigger2;\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "drop event trigger regress_event_trigger3;\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "drop event trigger regress_event_trigger_end;\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- test support for dropped objects\nCREATE SCHEMA schema_one authorization regress_evt_user;\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "CREATE SCHEMA schema_two authorization regress_evt_user;\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "CREATE SCHEMA audit_tbls authorization regress_evt_user;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "CREATE TEMP TABLE a_temp_tbl ();\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "SET SESSION AUTHORIZATION regress_evt_user;\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\nCREATE TABLE schema_one.table_one(a int);\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "CREATE TABLE schema_one.\"table two\"(a int);\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "CREATE TABLE schema_one.table_three(a int);\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "CREATE TABLE audit_tbls.schema_one_table_two(the_value text);\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nCREATE TABLE schema_two.table_two(a int);\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "CREATE TABLE schema_two.table_three(a int, b text);\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "CREATE TABLE audit_tbls.schema_two_table_three(the_value text);\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\nCREATE OR REPLACE FUNCTION schema_two.add(int, int) RETURNS int LANGUAGE plpgsql\n  CALLED ON NULL INPUT\n  AS $$ BEGIN RETURN coalesce($1,0) + coalesce($2,0); END; $$;\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "CREATE AGGREGATE schema_two.newton\n  (BASETYPE = int, SFUNC = schema_two.add, STYPE = int);\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\nRESET SESSION AUTHORIZATION;\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\nCREATE TABLE undroppable_objs (\n\tobject_type text,\n\tobject_identity text\n);\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "INSERT INTO undroppable_objs VALUES\n('table', 'schema_one.table_three'),\n('table', 'audit_tbls.schema_two_table_three');\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nCREATE TABLE dropped_objects (\n\ttype text,\n\tschema text,\n\tobject text\n);\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- This tests errors raised within event triggers; the one in audit_tbls\n-- uses 2nd-level recursive invocation via test_evtrig_dropped_objects().\nCREATE OR REPLACE FUNCTION undroppable() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n\tobj record;\nBEGIN\n\tPERFORM 1 FROM pg_tables WHERE tablename = 'undroppable_objs';\n\tIF NOT FOUND THEN\n\t\tRAISE NOTICE 'table undroppable_objs not found, skipping';\n\t\tRETURN;\n\tEND IF;\n\tFOR obj IN\n\t\tSELECT * FROM pg_event_trigger_dropped_objects() JOIN\n\t\t\tundroppable_objs USING (object_type, object_identity)\n\tLOOP\n\t\tRAISE EXCEPTION 'object % of type % cannot be dropped',\n\t\t\tobj.object_identity, obj.object_type;\n\tEND LOOP;\nEND;\n$$;\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nCREATE EVENT TRIGGER undroppable ON sql_drop\n\tEXECUTE PROCEDURE undroppable();\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\nCREATE OR REPLACE FUNCTION test_evtrig_dropped_objects() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nDECLARE\n    obj record;\nBEGIN\n    FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects()\n    LOOP\n        IF obj.object_type = 'table' THEN\n                EXECUTE format('DROP TABLE IF EXISTS audit_tbls.%I',\n\t\t\t\t\tformat('%s_%s', obj.schema_name, obj.object_name));\n        END IF;\n\n\tINSERT INTO dropped_objects\n\t\t(type, schema, object) VALUES\n\t\t(obj.object_type, obj.schema_name, obj.object_identity);\n    END LOOP;\nEND\n$$;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\nCREATE EVENT TRIGGER regress_event_trigger_drop_objects ON sql_drop\n\tWHEN TAG IN ('drop table', 'drop function', 'drop view',\n\t\t'drop owned', 'drop schema', 'alter table')\n\tEXECUTE PROCEDURE test_evtrig_dropped_objects();\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nALTER TABLE schema_one.table_one DROP COLUMN a;\n",
+   "offset": 258
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "DELETE FROM undroppable_objs WHERE object_identity = 'audit_tbls.schema_two_table_three';\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "offset": 262
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "DELETE FROM undroppable_objs WHERE object_identity = 'schema_one.table_three';\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "DROP SCHEMA schema_one, schema_two CASCADE;\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\nSELECT * FROM dropped_objects WHERE schema IS NULL OR schema <> 'pg_toast';\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\nDROP OWNED BY regress_evt_user;\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "SELECT * FROM dropped_objects WHERE type = 'schema';\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\nDROP ROLE regress_evt_user;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\nDROP EVENT TRIGGER regress_event_trigger_drop_objects;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "DROP EVENT TRIGGER undroppable;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\n-- Event triggers on relations.\nCREATE OR REPLACE FUNCTION event_trigger_report_dropped()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r record;\nBEGIN\n    FOR r IN SELECT * from pg_event_trigger_dropped_objects()\n    LOOP\n    IF NOT r.normal AND NOT r.original THEN\n        CONTINUE;\n    END IF;\n    RAISE NOTICE 'NORMAL: orig=% normal=% istemp=% type=% identity=% name=% args=%',\n        r.original, r.normal, r.is_temporary, r.object_type,\n        r.object_identity, r.address_names, r.address_args;\n    END LOOP;\nEND; $$;\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "CREATE EVENT TRIGGER regress_event_trigger_report_dropped ON sql_drop\n    EXECUTE PROCEDURE event_trigger_report_dropped();\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "CREATE OR REPLACE FUNCTION event_trigger_report_end()\n RETURNS event_trigger\n LANGUAGE plpgsql\nAS $$\nDECLARE r RECORD;\nBEGIN\n    FOR r IN SELECT * FROM pg_event_trigger_ddl_commands()\n    LOOP\n        RAISE NOTICE 'END: command_tag=% type=% identity=%',\n            r.command_tag, r.object_type, r.object_identity;\n    END LOOP;\nEND; $$;\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "CREATE EVENT TRIGGER regress_event_trigger_report_end ON ddl_command_end\n  EXECUTE PROCEDURE event_trigger_report_end();\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nCREATE SCHEMA evttrig\n\tCREATE TABLE one (col_a SERIAL PRIMARY KEY, col_b text DEFAULT 'forty two', col_c SERIAL)\n\tCREATE INDEX one_idx ON one (col_b)\n\tCREATE TABLE two (col_c INTEGER CHECK (col_c > 0) REFERENCES one DEFAULT 42)\n\tCREATE TABLE id (col_d int NOT NULL GENERATED ALWAYS AS IDENTITY);\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\n-- Partitioned tables with a partitioned index\nCREATE TABLE evttrig.parted (\n    id int PRIMARY KEY)\n    PARTITION BY RANGE (id);\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "CREATE TABLE evttrig.part_1_10 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (1) TO (10);\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "CREATE TABLE evttrig.part_10_20 PARTITION OF evttrig.parted (id)\n  FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);\n",
+   "offset": 322
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "CREATE TABLE evttrig.part_10_15 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (10) TO (15);\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "CREATE TABLE evttrig.part_15_20 PARTITION OF evttrig.part_10_20 (id)\n  FOR VALUES FROM (15) TO (20);\n",
+   "offset": 326
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\nALTER TABLE evttrig.two DROP COLUMN col_c;\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "ALTER TABLE evttrig.one ALTER COLUMN col_b DROP DEFAULT;\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "ALTER TABLE evttrig.one DROP CONSTRAINT one_pkey;\n",
+   "offset": 331
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "ALTER TABLE evttrig.one DROP COLUMN col_c;\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "ALTER TABLE evttrig.id ALTER COLUMN col_d SET DATA TYPE bigint;\n",
+   "offset": 333
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "ALTER TABLE evttrig.id ALTER COLUMN col_d DROP IDENTITY,\n  ALTER COLUMN col_d SET DATA TYPE int;\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "DROP INDEX evttrig.one_idx;\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "DROP SCHEMA evttrig CASCADE;\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "DROP TABLE a_temp_tbl;\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\n-- CREATE OPERATOR CLASS without FAMILY clause should report\n-- both CREATE OPERATOR FAMILY and CREATE OPERATOR CLASS\nCREATE OPERATOR CLASS evttrigopclass FOR TYPE int USING btree AS STORAGE int;\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "\nDROP EVENT TRIGGER regress_event_trigger_report_dropped;\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "DROP EVENT TRIGGER regress_event_trigger_report_end;\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\n-- only allowed from within an event trigger function, should fail\nselect pg_event_trigger_table_rewrite_oid();\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "\n-- test Table Rewrite Event Trigger\nCREATE OR REPLACE FUNCTION test_evtrig_no_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n  RAISE EXCEPTION 'rewrites not allowed';\nEND;\n$$;\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\ncreate event trigger no_rewrite_allowed on table_rewrite\n  execute procedure test_evtrig_no_rewrite();\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\ncreate table rewriteme (id serial primary key, foo float, bar timestamptz);\n",
+   "offset": 360
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "insert into rewriteme\n     select x * 1.001 from generate_series(1, 500) as t(x);\n",
+   "offset": 362
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "alter table rewriteme alter column foo type numeric;\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "alter table rewriteme add column baz int default 0;\n",
+   "offset": 365
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\n-- test with more than one reason to rewrite a single table\nCREATE OR REPLACE FUNCTION test_evtrig_no_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'Table ''%'' is being rewritten (reason = %)',\n               pg_event_trigger_table_rewrite_oid()::regclass,\n               pg_event_trigger_table_rewrite_reason();\nEND;\n$$;\n",
+   "offset": 366
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\nalter table rewriteme\n add column onemore int default 0,\n add column another int default -1,\n alter column foo type numeric(10,4);\n",
+   "offset": 376
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "\n-- matview rewrite when changing access method\nCREATE MATERIALIZED VIEW heapmv USING heap AS SELECT 1 AS a;\n",
+   "offset": 381
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "ALTER MATERIALIZED VIEW heapmv SET ACCESS METHOD heap2;\n",
+   "offset": 384
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "DROP MATERIALIZED VIEW heapmv;\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "\n-- shouldn't trigger a table_rewrite event\nalter table rewriteme alter column foo type numeric(12,4);\n",
+   "offset": 386
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "begin;\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "set timezone to 'UTC';\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "alter table rewriteme alter column bar type timestamp;\n",
+   "offset": 391
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "set timezone to '0';\n",
+   "offset": 392
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "alter table rewriteme alter column bar type timestamptz;\n",
+   "offset": 393
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "set timezone to 'Europe/London';\n",
+   "offset": 394
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "alter table rewriteme alter column bar type timestamp; -- does rewrite\n",
+   "offset": 395
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "rollback;\n",
+   "offset": 396
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "\n-- typed tables are rewritten when their type changes.  Don't emit table\n-- name, because firing order is not stable.\nCREATE OR REPLACE FUNCTION test_evtrig_no_rewrite() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n  RAISE NOTICE 'Table is being rewritten (reason = %)',\n               pg_event_trigger_table_rewrite_reason();\nEND;\n$$;\n",
+   "offset": 397
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "\ncreate type rewritetype as (a int);\n",
+   "offset": 407
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "create table rewritemetoo1 of rewritetype;\n",
+   "offset": 409
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "create table rewritemetoo2 of rewritetype;\n",
+   "offset": 410
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "alter type rewritetype alter attribute a type text cascade;\n",
+   "offset": 411
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\n-- but this doesn't work\ncreate table rewritemetoo3 (a rewritetype);\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "alter type rewritetype alter attribute a type varchar cascade;\n",
+   "offset": 415
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\ndrop table rewriteme;\n",
+   "offset": 416
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "drop event trigger no_rewrite_allowed;\n",
+   "offset": 418
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "drop function test_evtrig_no_rewrite();\n",
+   "offset": 419
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "\n-- Tests for REINDEX\nCREATE OR REPLACE FUNCTION reindex_start_command()\nRETURNS event_trigger AS $$\nBEGIN\n    RAISE NOTICE 'REINDEX START: % %', tg_event, tg_tag;\nEND;\n$$ LANGUAGE plpgsql;\n",
+   "offset": 420
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "CREATE EVENT TRIGGER regress_reindex_start ON ddl_command_start\n    WHEN TAG IN ('REINDEX')\n    EXECUTE PROCEDURE reindex_start_command();\n",
+   "offset": 428
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "CREATE FUNCTION reindex_end_command()\nRETURNS event_trigger AS $$\nDECLARE\n    obj record;\nBEGIN\n    FOR obj IN SELECT * FROM pg_event_trigger_ddl_commands()\n    LOOP\n        RAISE NOTICE 'REINDEX END: command_tag=% type=% identity=%',\n\t    obj.command_tag, obj.object_type, obj.object_identity;\n    END LOOP;\nEND;\n$$ LANGUAGE plpgsql;\n",
+   "offset": 431
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "CREATE EVENT TRIGGER regress_reindex_end ON ddl_command_end\n    WHEN TAG IN ('REINDEX')\n    EXECUTE PROCEDURE reindex_end_command();\n",
+   "offset": 443
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "-- Extra event to force the use of a snapshot.\nCREATE FUNCTION reindex_end_command_snap() RETURNS EVENT_TRIGGER\n    AS $$ BEGIN PERFORM 1; END $$ LANGUAGE plpgsql;\n",
+   "offset": 446
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "CREATE EVENT TRIGGER regress_reindex_end_snap ON ddl_command_end\n    EXECUTE FUNCTION reindex_end_command_snap();\n",
+   "offset": 449
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "\n-- With simple relation\nCREATE TABLE concur_reindex_tab (c1 int);\n",
+   "offset": 451
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "CREATE INDEX concur_reindex_ind ON concur_reindex_tab (c1);\n",
+   "offset": 454
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "-- Both start and end triggers enabled.\nREINDEX INDEX concur_reindex_ind;\n",
+   "offset": 455
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "REINDEX TABLE concur_reindex_tab;\n",
+   "offset": 457
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "REINDEX INDEX CONCURRENTLY concur_reindex_ind;\n",
+   "offset": 458
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "REINDEX TABLE CONCURRENTLY concur_reindex_tab;\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "-- with start trigger disabled.\nALTER EVENT TRIGGER regress_reindex_start DISABLE;\n",
+   "offset": 460
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "REINDEX INDEX concur_reindex_ind;\n",
+   "offset": 462
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "REINDEX INDEX CONCURRENTLY concur_reindex_ind;\n",
+   "offset": 463
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "-- without an index\nDROP INDEX concur_reindex_ind;\n",
+   "offset": 464
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "REINDEX TABLE concur_reindex_tab;\n",
+   "offset": 466
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "REINDEX TABLE CONCURRENTLY concur_reindex_tab;\n",
+   "offset": 467
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "\n-- With a Schema\nCREATE SCHEMA concur_reindex_schema;\n",
+   "offset": 468
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "-- No indexes\nREINDEX SCHEMA concur_reindex_schema;\n",
+   "offset": 471
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "REINDEX SCHEMA CONCURRENTLY concur_reindex_schema;\n",
+   "offset": 473
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "CREATE TABLE concur_reindex_schema.tab (a int);\n",
+   "offset": 474
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "CREATE INDEX ind ON concur_reindex_schema.tab (a);\n",
+   "offset": 475
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "-- One index reported\nREINDEX SCHEMA concur_reindex_schema;\n",
+   "offset": 476
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "REINDEX SCHEMA CONCURRENTLY concur_reindex_schema;\n",
+   "offset": 478
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "-- One table on schema but no indexes\nDROP INDEX concur_reindex_schema.ind;\n",
+   "offset": 479
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "REINDEX SCHEMA concur_reindex_schema;\n",
+   "offset": 481
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "REINDEX SCHEMA CONCURRENTLY concur_reindex_schema;\n",
+   "offset": 482
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "DROP SCHEMA concur_reindex_schema CASCADE;\n",
+   "offset": 483
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "\n-- With a partitioned table, and nothing else.\nCREATE TABLE concur_reindex_part (id int) PARTITION BY RANGE (id);\n",
+   "offset": 484
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "REINDEX TABLE concur_reindex_part;\n",
+   "offset": 487
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "REINDEX TABLE CONCURRENTLY concur_reindex_part;\n",
+   "offset": 488
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "-- Partition that would be reindexed, still nothing.\nCREATE TABLE concur_reindex_child PARTITION OF concur_reindex_part\n  FOR VALUES FROM (0) TO (10);\n",
+   "offset": 489
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "REINDEX TABLE concur_reindex_part;\n",
+   "offset": 492
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "REINDEX TABLE CONCURRENTLY concur_reindex_part;\n",
+   "offset": 493
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "-- Now add some indexes.\nCREATE INDEX concur_reindex_partidx ON concur_reindex_part (id);\n",
+   "offset": 494
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "REINDEX INDEX concur_reindex_partidx;\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "REINDEX INDEX CONCURRENTLY concur_reindex_partidx;\n",
+   "offset": 497
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "REINDEX TABLE concur_reindex_part;\n",
+   "offset": 498
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "REINDEX TABLE CONCURRENTLY concur_reindex_part;\n",
+   "offset": 499
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "DROP TABLE concur_reindex_part;\n",
+   "offset": 500
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "\n-- Clean up\nDROP EVENT TRIGGER regress_reindex_start;\n",
+   "offset": 501
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "DROP EVENT TRIGGER regress_reindex_end;\n",
+   "offset": 504
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "DROP EVENT TRIGGER regress_reindex_end_snap;\n",
+   "offset": 505
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "DROP FUNCTION reindex_end_command();\n",
+   "offset": 506
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "DROP FUNCTION reindex_end_command_snap();\n",
+   "offset": 507
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/event_trigger.out\", \"first_judged_line\": 446, \"judged_steps\": [151, 152, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 190, 192], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 507], \"test_file\": \"src/test/regress/sql/event_trigger.sql\", \"unechoed_steps\": []}"
+}

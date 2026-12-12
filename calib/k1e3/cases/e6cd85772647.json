@@ -1,0 +1,534 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-e6cd85772647",
+ "source": {
+  "kind": "git",
+  "commit": "e6cd85772647099563da5ada53bd6ab7d096ce00",
+  "date": "2024-06-06T18:56:28+03:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Make RelationFlushRelation() work without ResourceOwner during abort",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- predictability\nSET synchronous_commit = on;\n",
+   "\n-- fail because we're creating a slot while in an xact with xid\nBEGIN;\n",
+   "SELECT pg_current_xact_id() = '0';\n",
+   "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n",
+   "ROLLBACK;\n",
+   "\n-- fail because we're creating a slot while in a subxact whose topxact has an xid\nBEGIN;\n",
+   "SELECT pg_current_xact_id() = '0';\n",
+   "SAVEPOINT barf;\n",
+   "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n",
+   "ROLLBACK TO SAVEPOINT barf;\n",
+   "ROLLBACK;\n",
+   "\n-- succeed, outside tx.\nSELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n",
+   "SELECT 'stop' FROM pg_drop_replication_slot('regression_slot');\n",
+   "\n-- succeed, in tx without xid.\nBEGIN;\n",
+   "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n",
+   "COMMIT;\n",
+   "\nCREATE TABLE nobarf(id serial primary key, data text);\n",
+   "INSERT INTO nobarf(data) VALUES('1');\n",
+   "\n-- decoding works in transaction with xid\nBEGIN;\n",
+   "SELECT pg_current_xact_id() = '0';\n",
+   "-- don't show yet, haven't committed\nINSERT INTO nobarf(data) VALUES('2');\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "COMMIT;\n",
+   "\nINSERT INTO nobarf(data) VALUES('3');\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\n-- Decoding works in transaction that issues DDL\n--\n-- We had issues handling relcache invalidations with these, see\n-- https://www.postgresql.org/message-id/e56be7d9-14b1-664d-0bfc-00ce9772721c@gmail.com\nCREATE TABLE tbl_created_outside_xact(id SERIAL PRIMARY KEY);\n",
+   "BEGIN;\n",
+   "  -- TRUNCATE changes the relfilenode and sends relcache invalidation\n  TRUNCATE tbl_created_outside_xact;\n",
+   "  INSERT INTO tbl_created_outside_xact(id) VALUES('1');\n",
+   "\n  -- don't show yet, haven't committed\n  SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "COMMIT;\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "\nSET debug_logical_replication_streaming = immediate;\n",
+   "BEGIN;\n",
+   "  CREATE TABLE tbl_created_in_xact(id SERIAL PRIMARY KEY);\n",
+   "  INSERT INTO tbl_created_in_xact VALUES (1);\n",
+   "\n  CHECKPOINT; -- Force WAL flush, so that the above changes will be streamed\n",
+   "\n  SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1', 'stream-changes', '1');\n",
+   "COMMIT;\n",
+   "RESET debug_logical_replication_streaming;\n",
+   "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n"
+  ],
+  "extensions": [
+   "test_decoding"
+  ],
+  "settings": {
+   "wal_level": "logical",
+   "max_replication_slots": "4",
+   "logical_decoding_work_mem": "64kB",
+   "autovacuum_naptime": "1d"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- predictability\nSET synchronous_commit = on;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- fail because we're creating a slot while in an xact with xid\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SELECT pg_current_xact_id() = '0';\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\nERROR:  cannot create logical replication slot in transaction that has performed writes\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- fail because we're creating a slot while in a subxact whose topxact has an xid\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT pg_current_xact_id() = '0';\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SAVEPOINT barf;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\nERROR:  cannot create logical replication slot in transaction that has performed writes\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "ROLLBACK TO SAVEPOINT barf;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "-- succeed, outside tx.\nSELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n ?column? \n----------\n init\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT 'stop' FROM pg_drop_replication_slot('regression_slot');\n ?column? \n----------\n stop\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- succeed, in tx without xid.\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n ?column? \n----------\n init\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "CREATE TABLE nobarf(id serial primary key, data text);\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "INSERT INTO nobarf(data) VALUES('1');\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "-- decoding works in transaction with xid\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT pg_current_xact_id() = '0';\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "-- don't show yet, haven't committed\nINSERT INTO nobarf(data) VALUES('2');\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                           data                            \n-----------------------------------------------------------\n BEGIN\n table public.nobarf: INSERT: id[integer]:1 data[text]:'1'\n COMMIT\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "INSERT INTO nobarf(data) VALUES('3');\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                           data                            \n-----------------------------------------------------------\n BEGIN\n table public.nobarf: INSERT: id[integer]:2 data[text]:'2'\n COMMIT\n BEGIN\n table public.nobarf: INSERT: id[integer]:3 data[text]:'3'\n COMMIT\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "-- Decoding works in transaction that issues DDL\n--\n-- We had issues handling relcache invalidations with these, see\n-- https://www.postgresql.org/message-id/e56be7d9-14b1-664d-0bfc-00ce9772721c@gmail.com\nCREATE TABLE tbl_created_outside_xact(id SERIAL PRIMARY KEY);\n",
+    "judged": true
+   },
+   {
+    "step": 26,
+    "expected": "BEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 27,
+    "expected": "  -- TRUNCATE changes the relfilenode and sends relcache invalidation\n  TRUNCATE tbl_created_outside_xact;\n",
+    "judged": true
+   },
+   {
+    "step": 28,
+    "expected": "  INSERT INTO tbl_created_outside_xact(id) VALUES('1');\n",
+    "judged": true
+   },
+   {
+    "step": 29,
+    "expected": "  -- don't show yet, haven't committed\n  SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n data \n------\n(0 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 30,
+    "expected": "COMMIT;\n",
+    "judged": true
+   },
+   {
+    "step": 31,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                             data                             \n--------------------------------------------------------------\n BEGIN\n table public.tbl_created_outside_xact: TRUNCATE: (no-flags)\n table public.tbl_created_outside_xact: INSERT: id[integer]:1\n COMMIT\n(4 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 32,
+    "expected": "SET debug_logical_replication_streaming = immediate;\n",
+    "judged": true
+   },
+   {
+    "step": 33,
+    "expected": "BEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 34,
+    "expected": "  CREATE TABLE tbl_created_in_xact(id SERIAL PRIMARY KEY);\n",
+    "judged": true
+   },
+   {
+    "step": 35,
+    "expected": "  INSERT INTO tbl_created_in_xact VALUES (1);\n",
+    "judged": true
+   },
+   {
+    "step": 36,
+    "expected": "  CHECKPOINT; -- Force WAL flush, so that the above changes will be streamed\n",
+    "judged": true
+   },
+   {
+    "step": 37,
+    "expected": "  SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1', 'stream-changes', '1');\n                   data                   \n------------------------------------------\n opening a streamed block for transaction\n streaming change for transaction\n closing a streamed block for transaction\n(3 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 38,
+    "expected": "COMMIT;\n",
+    "judged": true
+   },
+   {
+    "step": 39,
+    "expected": "RESET debug_logical_replication_streaming;\n",
+    "judged": true
+   },
+   {
+    "step": 40,
+    "expected": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n                          data                           \n---------------------------------------------------------\n BEGIN\n table public.tbl_created_in_xact: INSERT: id[integer]:1\n COMMIT\n(3 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "e6cd85772647099563da5ada53bd6ab7d096ce00",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- predictability\nSET synchronous_commit = on;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- fail because we're creating a slot while in an xact with xid\nBEGIN;\n",
+   "offset": 3
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SELECT pg_current_xact_id() = '0';\n",
+   "offset": 6
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "ROLLBACK;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- fail because we're creating a slot while in a subxact whose topxact has an xid\nBEGIN;\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "SELECT pg_current_xact_id() = '0';\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SAVEPOINT barf;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "ROLLBACK TO SAVEPOINT barf;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "ROLLBACK;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\n-- succeed, outside tx.\nSELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "SELECT 'stop' FROM pg_drop_replication_slot('regression_slot');\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- succeed, in tx without xid.\nBEGIN;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "COMMIT;\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nCREATE TABLE nobarf(id serial primary key, data text);\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "INSERT INTO nobarf(data) VALUES('1');\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\n-- decoding works in transaction with xid\nBEGIN;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SELECT pg_current_xact_id() = '0';\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "-- don't show yet, haven't committed\nINSERT INTO nobarf(data) VALUES('2');\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "COMMIT;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nINSERT INTO nobarf(data) VALUES('3');\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\n-- Decoding works in transaction that issues DDL\n--\n-- We had issues handling relcache invalidations with these, see\n-- https://www.postgresql.org/message-id/e56be7d9-14b1-664d-0bfc-00ce9772721c@gmail.com\nCREATE TABLE tbl_created_outside_xact(id SERIAL PRIMARY KEY);\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "BEGIN;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "  -- TRUNCATE changes the relfilenode and sends relcache invalidation\n  TRUNCATE tbl_created_outside_xact;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "  INSERT INTO tbl_created_outside_xact(id) VALUES('1');\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n  -- don't show yet, haven't committed\n  SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "COMMIT;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nSET debug_logical_replication_streaming = immediate;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "BEGIN;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "  CREATE TABLE tbl_created_in_xact(id SERIAL PRIMARY KEY);\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "  INSERT INTO tbl_created_in_xact VALUES (1);\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n  CHECKPOINT; -- Force WAL flush, so that the above changes will be streamed\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n  SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1', 'stream-changes', '1');\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "COMMIT;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "RESET debug_logical_replication_streaming;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');\n",
+   "offset": 66
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"contrib_regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"contrib/test_decoding/expected/decoding_in_xact.out\", \"first_judged_line\": 40, \"judged_steps\": [25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 66], \"test_file\": \"contrib/test_decoding/sql/decoding_in_xact.sql\", \"unechoed_steps\": []}"
+}

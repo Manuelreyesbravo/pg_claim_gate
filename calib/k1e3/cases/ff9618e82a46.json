@@ -1,0 +1,1129 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-ff9618e82a46",
+ "source": {
+  "kind": "git",
+  "commit": "ff9618e82a466fc9c635f9f087776e57b21e4f14",
+  "date": "2023-01-14T00:16:23-08:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix MAINTAIN privileges for toast tables and partitions.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n--  CLUSTER\n--\n\nCREATE TABLE clstr_tst_s (rf_a SERIAL PRIMARY KEY,\n\tb INT);\n",
+   "\nCREATE TABLE clstr_tst (a SERIAL PRIMARY KEY,\n\tb INT,\n\tc TEXT,\n\td TEXT,\n\tCONSTRAINT clstr_tst_con FOREIGN KEY (b) REFERENCES clstr_tst_s);\n",
+   "\nCREATE INDEX clstr_tst_b ON clstr_tst (b);\n",
+   "CREATE INDEX clstr_tst_c ON clstr_tst (c);\n",
+   "CREATE INDEX clstr_tst_c_b ON clstr_tst (c,b);\n",
+   "CREATE INDEX clstr_tst_b_c ON clstr_tst (b,c);\n",
+   "\nINSERT INTO clstr_tst_s (b) VALUES (0);\n",
+   "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "\nCREATE TABLE clstr_tst_inh () INHERITS (clstr_tst);\n",
+   "\nINSERT INTO clstr_tst (b, c) VALUES (11, 'once');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (10, 'diez');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (31, 'treinta y uno');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (22, 'veintidos');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (3, 'tres');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (20, 'veinte');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (23, 'veintitres');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (21, 'veintiuno');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (4, 'cuatro');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (14, 'catorce');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (2, 'dos');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (18, 'dieciocho');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (27, 'veintisiete');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (25, 'veinticinco');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (13, 'trece');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (28, 'veintiocho');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (32, 'treinta y dos');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (5, 'cinco');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (29, 'veintinueve');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (1, 'uno');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (24, 'veinticuatro');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (30, 'treinta');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (12, 'doce');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (17, 'diecisiete');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (9, 'nueve');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (19, 'diecinueve');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (26, 'veintiseis');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (15, 'quince');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (7, 'siete');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (16, 'dieciseis');\n",
+   "INSERT INTO clstr_tst (b, c) VALUES (8, 'ocho');\n",
+   "-- This entry is needed to test that TOASTED values are copied correctly.\nINSERT INTO clstr_tst (b, c, d) VALUES (6, 'seis', repeat('xyzzy', 100000));\n",
+   "\nCLUSTER clstr_tst_c ON clstr_tst;\n",
+   "\nSELECT a,b,c,substring(d for 30), length(d) from clstr_tst;\n",
+   "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst ORDER BY a;\n",
+   "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst ORDER BY b;\n",
+   "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst ORDER BY c;\n",
+   "\n-- Verify that inheritance link still works\nINSERT INTO clstr_tst_inh VALUES (0, 100, 'in child table');\n",
+   "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst;\n",
+   "\n-- Verify that foreign key link still works\nINSERT INTO clstr_tst (b, c) VALUES (1111, 'this should fail');\n",
+   "\nSELECT conname FROM pg_constraint WHERE conrelid = 'clstr_tst'::regclass\nORDER BY 1;\n",
+   "\n\nSELECT relname, relkind,\n    EXISTS(SELECT 1 FROM pg_class WHERE oid = c.reltoastrelid) AS hastoast\nFROM pg_class c WHERE relname LIKE 'clstr_tst%' ORDER BY relname;\n",
+   "\n-- Verify that indisclustered is correctly set\nSELECT pg_class.relname FROM pg_index, pg_class, pg_class AS pg_class_2\nWHERE pg_class.oid=indexrelid\n\tAND indrelid=pg_class_2.oid\n\tAND pg_class_2.relname = 'clstr_tst'\n\tAND indisclustered;\n",
+   "\n-- Try changing indisclustered\nALTER TABLE clstr_tst CLUSTER ON clstr_tst_b_c;\n",
+   "SELECT pg_class.relname FROM pg_index, pg_class, pg_class AS pg_class_2\nWHERE pg_class.oid=indexrelid\n\tAND indrelid=pg_class_2.oid\n\tAND pg_class_2.relname = 'clstr_tst'\n\tAND indisclustered;\n",
+   "\n-- Try turning off all clustering\nALTER TABLE clstr_tst SET WITHOUT CLUSTER;\n",
+   "SELECT pg_class.relname FROM pg_index, pg_class, pg_class AS pg_class_2\nWHERE pg_class.oid=indexrelid\n\tAND indrelid=pg_class_2.oid\n\tAND pg_class_2.relname = 'clstr_tst'\n\tAND indisclustered;\n",
+   "\n-- Verify that toast tables are clusterable\nCLUSTER pg_toast.pg_toast_826 USING pg_toast_826_index;\n",
+   "\n-- Verify that clustering all tables does in fact cluster the right ones\nCREATE USER regress_clstr_user;\n",
+   "CREATE TABLE clstr_1 (a INT PRIMARY KEY);\n",
+   "CREATE TABLE clstr_2 (a INT PRIMARY KEY);\n",
+   "CREATE TABLE clstr_3 (a INT PRIMARY KEY);\n",
+   "ALTER TABLE clstr_1 OWNER TO regress_clstr_user;\n",
+   "ALTER TABLE clstr_3 OWNER TO regress_clstr_user;\n",
+   "GRANT SELECT ON clstr_2 TO regress_clstr_user;\n",
+   "INSERT INTO clstr_1 VALUES (2);\n",
+   "INSERT INTO clstr_1 VALUES (1);\n",
+   "INSERT INTO clstr_2 VALUES (2);\n",
+   "INSERT INTO clstr_2 VALUES (1);\n",
+   "INSERT INTO clstr_3 VALUES (2);\n",
+   "INSERT INTO clstr_3 VALUES (1);\n",
+   "\n-- \"CLUSTER <tablename>\" on a table that hasn't been clustered\nCLUSTER clstr_2;\n",
+   "\nCLUSTER clstr_1_pkey ON clstr_1;\n",
+   "CLUSTER clstr_2 USING clstr_2_pkey;\n",
+   "SELECT * FROM clstr_1 UNION ALL\n  SELECT * FROM clstr_2 UNION ALL\n  SELECT * FROM clstr_3;\n",
+   "\n-- revert to the original state\nDELETE FROM clstr_1;\n",
+   "DELETE FROM clstr_2;\n",
+   "DELETE FROM clstr_3;\n",
+   "INSERT INTO clstr_1 VALUES (2);\n",
+   "INSERT INTO clstr_1 VALUES (1);\n",
+   "INSERT INTO clstr_2 VALUES (2);\n",
+   "INSERT INTO clstr_2 VALUES (1);\n",
+   "INSERT INTO clstr_3 VALUES (2);\n",
+   "INSERT INTO clstr_3 VALUES (1);\n",
+   "\n-- this user can only cluster clstr_1 and clstr_3, but the latter\n-- has not been clustered\nSET SESSION AUTHORIZATION regress_clstr_user;\n",
+   "SET client_min_messages = ERROR;  -- order of \"skipping\" warnings may vary\n",
+   "CLUSTER;\n",
+   "RESET client_min_messages;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "cluster"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n--  CLUSTER\n--\nCREATE TABLE clstr_tst_s (rf_a SERIAL PRIMARY KEY,\n\tb INT);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE TABLE clstr_tst (a SERIAL PRIMARY KEY,\n\tb INT,\n\tc TEXT,\n\td TEXT,\n\tCONSTRAINT clstr_tst_con FOREIGN KEY (b) REFERENCES clstr_tst_s);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE INDEX clstr_tst_b ON clstr_tst (b);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE INDEX clstr_tst_c ON clstr_tst (c);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE INDEX clstr_tst_c_b ON clstr_tst (c,b);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE INDEX clstr_tst_b_c ON clstr_tst (b,c);\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "INSERT INTO clstr_tst_s (b) VALUES (0);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "CREATE TABLE clstr_tst_inh () INHERITS (clstr_tst);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (11, 'once');\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (10, 'diez');\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (31, 'treinta y uno');\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (22, 'veintidos');\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (3, 'tres');\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (20, 'veinte');\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (23, 'veintitres');\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (21, 'veintiuno');\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (4, 'cuatro');\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (14, 'catorce');\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (2, 'dos');\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (18, 'dieciocho');\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (27, 'veintisiete');\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (25, 'veinticinco');\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (13, 'trece');\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (28, 'veintiocho');\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (32, 'treinta y dos');\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (5, 'cinco');\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (29, 'veintinueve');\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (1, 'uno');\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (24, 'veinticuatro');\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (30, 'treinta');\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (12, 'doce');\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (17, 'diecisiete');\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (9, 'nueve');\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (19, 'diecinueve');\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (26, 'veintiseis');\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (15, 'quince');\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (7, 'siete');\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (16, 'dieciseis');\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "INSERT INTO clstr_tst (b, c) VALUES (8, 'ocho');\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- This entry is needed to test that TOASTED values are copied correctly.\nINSERT INTO clstr_tst (b, c, d) VALUES (6, 'seis', repeat('xyzzy', 100000));\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "CLUSTER clstr_tst_c ON clstr_tst;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst;\n a  | b  |       c       |           substring            | length \n----+----+---------------+--------------------------------+--------\n 10 | 14 | catorce       |                                |       \n 18 |  5 | cinco         |                                |       \n  9 |  4 | cuatro        |                                |       \n 26 | 19 | diecinueve    |                                |       \n 12 | 18 | dieciocho     |                                |       \n 30 | 16 | dieciseis     |                                |       \n 24 | 17 | diecisiete    |                                |       \n  2 | 10 | diez          |                                |       \n 23 | 12 | doce          |                                |       \n 11 |  2 | dos           |                                |       \n 25 |  9 | nueve         |                                |       \n 31 |  8 | ocho          |                                |       \n  1 | 11 | once          |                                |       \n 28 | 15 | quince        |                                |       \n 32 |  6 | seis          | xyzzyxyzzyxyzzyxyzzyxyzzyxyzzy | 500000\n 29 |  7 | siete         |                                |       \n 15 | 13 | trece         |                                |       \n 22 | 30 | treinta       |                                |       \n 17 | 32 | treinta y dos |                                |       \n  3 | 31 | treinta y uno |                                |       \n  5 |  3 | tres          |                                |       \n 20 |  1 | uno           |                                |       \n  6 | 20 | veinte        |                                |       \n 14 | 25 | veinticinco   |                                |       \n 21 | 24 | veinticuatro  |                                |       \n  4 | 22 | veintidos     |                                |       \n 19 | 29 | veintinueve   |                                |       \n 16 | 28 | veintiocho    |                                |       \n 27 | 26 | veintiseis    |                                |       \n 13 | 27 | veintisiete   |                                |       \n  7 | 23 | veintitres    |                                |       \n  8 | 21 | veintiuno     |                                |       \n(32 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst ORDER BY a;\n a  | b  |       c       |           substring            | length \n----+----+---------------+--------------------------------+--------\n  1 | 11 | once          |                                |       \n  2 | 10 | diez          |                                |       \n  3 | 31 | treinta y uno |                                |       \n  4 | 22 | veintidos     |                                |       \n  5 |  3 | tres          |                                |       \n  6 | 20 | veinte        |                                |       \n  7 | 23 | veintitres    |                                |       \n  8 | 21 | veintiuno     |                                |       \n  9 |  4 | cuatro        |                                |       \n 10 | 14 | catorce       |                                |       \n 11 |  2 | dos           |                                |       \n 12 | 18 | dieciocho     |                                |       \n 13 | 27 | veintisiete   |                                |       \n 14 | 25 | veinticinco   |                                |       \n 15 | 13 | trece         |                                |       \n 16 | 28 | veintiocho    |                                |       \n 17 | 32 | treinta y dos |                                |       \n 18 |  5 | cinco         |                                |       \n 19 | 29 | veintinueve   |                                |       \n 20 |  1 | uno           |                                |       \n 21 | 24 | veinticuatro  |                                |       \n 22 | 30 | treinta       |                                |       \n 23 | 12 | doce          |                                |       \n 24 | 17 | diecisiete    |                                |       \n 25 |  9 | nueve         |                                |       \n 26 | 19 | diecinueve    |                                |       \n 27 | 26 | veintiseis    |                                |       \n 28 | 15 | quince        |                                |       \n 29 |  7 | siete         |                                |       \n 30 | 16 | dieciseis     |                                |       \n 31 |  8 | ocho          |                                |       \n 32 |  6 | seis          | xyzzyxyzzyxyzzyxyzzyxyzzyxyzzy | 500000\n(32 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst ORDER BY b;\n a  | b  |       c       |           substring            | length \n----+----+---------------+--------------------------------+--------\n 20 |  1 | uno           |                                |       \n 11 |  2 | dos           |                                |       \n  5 |  3 | tres          |                                |       \n  9 |  4 | cuatro        |                                |       \n 18 |  5 | cinco         |                                |       \n 32 |  6 | seis          | xyzzyxyzzyxyzzyxyzzyxyzzyxyzzy | 500000\n 29 |  7 | siete         |                                |       \n 31 |  8 | ocho          |                                |       \n 25 |  9 | nueve         |                                |       \n  2 | 10 | diez          |                                |       \n  1 | 11 | once          |                                |       \n 23 | 12 | doce          |                                |       \n 15 | 13 | trece         |                                |       \n 10 | 14 | catorce       |                                |       \n 28 | 15 | quince        |                                |       \n 30 | 16 | dieciseis     |                                |       \n 24 | 17 | diecisiete    |                                |       \n 12 | 18 | dieciocho     |                                |       \n 26 | 19 | diecinueve    |                                |       \n  6 | 20 | veinte        |                                |       \n  8 | 21 | veintiuno     |                                |       \n  4 | 22 | veintidos     |                                |       \n  7 | 23 | veintitres    |                                |       \n 21 | 24 | veinticuatro  |                                |       \n 14 | 25 | veinticinco   |                                |       \n 27 | 26 | veintiseis    |                                |       \n 13 | 27 | veintisiete   |                                |       \n 16 | 28 | veintiocho    |                                |       \n 19 | 29 | veintinueve   |                                |       \n 22 | 30 | treinta       |                                |       \n  3 | 31 | treinta y uno |                                |       \n 17 | 32 | treinta y dos |                                |       \n(32 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst ORDER BY c;\n a  | b  |       c       |           substring            | length \n----+----+---------------+--------------------------------+--------\n 10 | 14 | catorce       |                                |       \n 18 |  5 | cinco         |                                |       \n  9 |  4 | cuatro        |                                |       \n 26 | 19 | diecinueve    |                                |       \n 12 | 18 | dieciocho     |                                |       \n 30 | 16 | dieciseis     |                                |       \n 24 | 17 | diecisiete    |                                |       \n  2 | 10 | diez          |                                |       \n 23 | 12 | doce          |                                |       \n 11 |  2 | dos           |                                |       \n 25 |  9 | nueve         |                                |       \n 31 |  8 | ocho          |                                |       \n  1 | 11 | once          |                                |       \n 28 | 15 | quince        |                                |       \n 32 |  6 | seis          | xyzzyxyzzyxyzzyxyzzyxyzzyxyzzy | 500000\n 29 |  7 | siete         |                                |       \n 15 | 13 | trece         |                                |       \n 22 | 30 | treinta       |                                |       \n 17 | 32 | treinta y dos |                                |       \n  3 | 31 | treinta y uno |                                |       \n  5 |  3 | tres          |                                |       \n 20 |  1 | uno           |                                |       \n  6 | 20 | veinte        |                                |       \n 14 | 25 | veinticinco   |                                |       \n 21 | 24 | veinticuatro  |                                |       \n  4 | 22 | veintidos     |                                |       \n 19 | 29 | veintinueve   |                                |       \n 16 | 28 | veintiocho    |                                |       \n 27 | 26 | veintiseis    |                                |       \n 13 | 27 | veintisiete   |                                |       \n  7 | 23 | veintitres    |                                |       \n  8 | 21 | veintiuno     |                                |       \n(32 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- Verify that inheritance link still works\nINSERT INTO clstr_tst_inh VALUES (0, 100, 'in child table');\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst;\n a  |  b  |       c        |           substring            | length \n----+-----+----------------+--------------------------------+--------\n 10 |  14 | catorce        |                                |       \n 18 |   5 | cinco          |                                |       \n  9 |   4 | cuatro         |                                |       \n 26 |  19 | diecinueve     |                                |       \n 12 |  18 | dieciocho      |                                |       \n 30 |  16 | dieciseis      |                                |       \n 24 |  17 | diecisiete     |                                |       \n  2 |  10 | diez           |                                |       \n 23 |  12 | doce           |                                |       \n 11 |   2 | dos            |                                |       \n 25 |   9 | nueve          |                                |       \n 31 |   8 | ocho           |                                |       \n  1 |  11 | once           |                                |       \n 28 |  15 | quince         |                                |       \n 32 |   6 | seis           | xyzzyxyzzyxyzzyxyzzyxyzzyxyzzy | 500000\n 29 |   7 | siete          |                                |       \n 15 |  13 | trece          |                                |       \n 22 |  30 | treinta        |                                |       \n 17 |  32 | treinta y dos  |                                |       \n  3 |  31 | treinta y uno  |                                |       \n  5 |   3 | tres           |                                |       \n 20 |   1 | uno            |                                |       \n  6 |  20 | veinte         |                                |       \n 14 |  25 | veinticinco    |                                |       \n 21 |  24 | veinticuatro   |                                |       \n  4 |  22 | veintidos      |                                |       \n 19 |  29 | veintinueve    |                                |       \n 16 |  28 | veintiocho     |                                |       \n 27 |  26 | veintiseis     |                                |       \n 13 |  27 | veintisiete    |                                |       \n  7 |  23 | veintitres     |                                |       \n  8 |  21 | veintiuno      |                                |       \n  0 | 100 | in child table |                                |       \n(33 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- Verify that foreign key link still works\nINSERT INTO clstr_tst (b, c) VALUES (1111, 'this should fail');\nERROR:  insert or update on table \"clstr_tst\" violates foreign key constraint \"clstr_tst_con\"\nDETAIL:  Key (b)=(1111) is not present in table \"clstr_tst_s\".\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT conname FROM pg_constraint WHERE conrelid = 'clstr_tst'::regclass\nORDER BY 1;\n    conname     \n----------------\n clstr_tst_con\n clstr_tst_pkey\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SELECT relname, relkind,\n    EXISTS(SELECT 1 FROM pg_class WHERE oid = c.reltoastrelid) AS hastoast\nFROM pg_class c WHERE relname LIKE 'clstr_tst%' ORDER BY relname;\n       relname        | relkind | hastoast \n----------------------+---------+----------\n clstr_tst            | r       | t\n clstr_tst_a_seq      | S       | f\n clstr_tst_b          | i       | f\n clstr_tst_b_c        | i       | f\n clstr_tst_c          | i       | f\n clstr_tst_c_b        | i       | f\n clstr_tst_inh        | r       | t\n clstr_tst_pkey       | i       | f\n clstr_tst_s          | r       | f\n clstr_tst_s_pkey     | i       | f\n clstr_tst_s_rf_a_seq | S       | f\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- Verify that indisclustered is correctly set\nSELECT pg_class.relname FROM pg_index, pg_class, pg_class AS pg_class_2\nWHERE pg_class.oid=indexrelid\n\tAND indrelid=pg_class_2.oid\n\tAND pg_class_2.relname = 'clstr_tst'\n\tAND indisclustered;\n   relname   \n-------------\n clstr_tst_c\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- Try changing indisclustered\nALTER TABLE clstr_tst CLUSTER ON clstr_tst_b_c;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "SELECT pg_class.relname FROM pg_index, pg_class, pg_class AS pg_class_2\nWHERE pg_class.oid=indexrelid\n\tAND indrelid=pg_class_2.oid\n\tAND pg_class_2.relname = 'clstr_tst'\n\tAND indisclustered;\n    relname    \n---------------\n clstr_tst_b_c\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "-- Try turning off all clustering\nALTER TABLE clstr_tst SET WITHOUT CLUSTER;\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "SELECT pg_class.relname FROM pg_index, pg_class, pg_class AS pg_class_2\nWHERE pg_class.oid=indexrelid\n\tAND indrelid=pg_class_2.oid\n\tAND pg_class_2.relname = 'clstr_tst'\n\tAND indisclustered;\n relname \n---------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- Verify that toast tables are clusterable\nCLUSTER pg_toast.pg_toast_826 USING pg_toast_826_index;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "-- Verify that clustering all tables does in fact cluster the right ones\nCREATE USER regress_clstr_user;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "CREATE TABLE clstr_1 (a INT PRIMARY KEY);\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "CREATE TABLE clstr_2 (a INT PRIMARY KEY);\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "CREATE TABLE clstr_3 (a INT PRIMARY KEY);\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "ALTER TABLE clstr_1 OWNER TO regress_clstr_user;\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "ALTER TABLE clstr_3 OWNER TO regress_clstr_user;\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "GRANT SELECT ON clstr_2 TO regress_clstr_user;\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "INSERT INTO clstr_1 VALUES (2);\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "INSERT INTO clstr_1 VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "INSERT INTO clstr_2 VALUES (2);\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "INSERT INTO clstr_2 VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "INSERT INTO clstr_3 VALUES (2);\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "INSERT INTO clstr_3 VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "-- \"CLUSTER <tablename>\" on a table that hasn't been clustered\nCLUSTER clstr_2;\nERROR:  there is no previously clustered index for table \"clstr_2\"\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "CLUSTER clstr_1_pkey ON clstr_1;\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "CLUSTER clstr_2 USING clstr_2_pkey;\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "SELECT * FROM clstr_1 UNION ALL\n  SELECT * FROM clstr_2 UNION ALL\n  SELECT * FROM clstr_3;\n a \n---\n 1\n 2\n 1\n 2\n 2\n 1\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "-- revert to the original state\nDELETE FROM clstr_1;\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "DELETE FROM clstr_2;\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "DELETE FROM clstr_3;\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "INSERT INTO clstr_1 VALUES (2);\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "INSERT INTO clstr_1 VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "INSERT INTO clstr_2 VALUES (2);\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "INSERT INTO clstr_2 VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "INSERT INTO clstr_3 VALUES (2);\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "INSERT INTO clstr_3 VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "-- this user can only cluster clstr_1 and clstr_3, but the latter\n-- has not been clustered\nSET SESSION AUTHORIZATION regress_clstr_user;\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "SET client_min_messages = ERROR;  -- order of \"skipping\" warnings may vary\n",
+    "judged": true
+   },
+   {
+    "step": 89,
+    "expected": "CLUSTER;\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "RESET client_min_messages;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "ff9618e82a466fc9c635f9f087776e57b21e4f14",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n--  CLUSTER\n--\n\nCREATE TABLE clstr_tst_s (rf_a SERIAL PRIMARY KEY,\n\tb INT);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nCREATE TABLE clstr_tst (a SERIAL PRIMARY KEY,\n\tb INT,\n\tc TEXT,\n\td TEXT,\n\tCONSTRAINT clstr_tst_con FOREIGN KEY (b) REFERENCES clstr_tst_s);\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nCREATE INDEX clstr_tst_b ON clstr_tst (b);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "CREATE INDEX clstr_tst_c ON clstr_tst (c);\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE INDEX clstr_tst_c_b ON clstr_tst (c,b);\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE INDEX clstr_tst_b_c ON clstr_tst (b,c);\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nINSERT INTO clstr_tst_s (b) VALUES (0);\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "INSERT INTO clstr_tst_s (b) SELECT b FROM clstr_tst_s;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nCREATE TABLE clstr_tst_inh () INHERITS (clstr_tst);\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nINSERT INTO clstr_tst (b, c) VALUES (11, 'once');\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (10, 'diez');\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (31, 'treinta y uno');\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (22, 'veintidos');\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (3, 'tres');\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (20, 'veinte');\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (23, 'veintitres');\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (21, 'veintiuno');\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (4, 'cuatro');\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (14, 'catorce');\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (2, 'dos');\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (18, 'dieciocho');\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (27, 'veintisiete');\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (25, 'veinticinco');\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (13, 'trece');\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (28, 'veintiocho');\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (32, 'treinta y dos');\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (5, 'cinco');\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (29, 'veintinueve');\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (1, 'uno');\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (24, 'veinticuatro');\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (30, 'treinta');\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (12, 'doce');\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (17, 'diecisiete');\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (9, 'nueve');\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (19, 'diecinueve');\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (26, 'veintiseis');\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (15, 'quince');\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (7, 'siete');\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (16, 'dieciseis');\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "INSERT INTO clstr_tst (b, c) VALUES (8, 'ocho');\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "-- This entry is needed to test that TOASTED values are copied correctly.\nINSERT INTO clstr_tst (b, c, d) VALUES (6, 'seis', repeat('xyzzy', 100000));\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\nCLUSTER clstr_tst_c ON clstr_tst;\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nSELECT a,b,c,substring(d for 30), length(d) from clstr_tst;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst ORDER BY a;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst ORDER BY b;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst ORDER BY c;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- Verify that inheritance link still works\nINSERT INTO clstr_tst_inh VALUES (0, 100, 'in child table');\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT a,b,c,substring(d for 30), length(d) from clstr_tst;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- Verify that foreign key link still works\nINSERT INTO clstr_tst (b, c) VALUES (1111, 'this should fail');\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nSELECT conname FROM pg_constraint WHERE conrelid = 'clstr_tst'::regclass\nORDER BY 1;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n\nSELECT relname, relkind,\n    EXISTS(SELECT 1 FROM pg_class WHERE oid = c.reltoastrelid) AS hastoast\nFROM pg_class c WHERE relname LIKE 'clstr_tst%' ORDER BY relname;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\n-- Verify that indisclustered is correctly set\nSELECT pg_class.relname FROM pg_index, pg_class, pg_class AS pg_class_2\nWHERE pg_class.oid=indexrelid\n\tAND indrelid=pg_class_2.oid\n\tAND pg_class_2.relname = 'clstr_tst'\n\tAND indisclustered;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- Try changing indisclustered\nALTER TABLE clstr_tst CLUSTER ON clstr_tst_b_c;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "SELECT pg_class.relname FROM pg_index, pg_class, pg_class AS pg_class_2\nWHERE pg_class.oid=indexrelid\n\tAND indrelid=pg_class_2.oid\n\tAND pg_class_2.relname = 'clstr_tst'\n\tAND indisclustered;\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\n-- Try turning off all clustering\nALTER TABLE clstr_tst SET WITHOUT CLUSTER;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "SELECT pg_class.relname FROM pg_index, pg_class, pg_class AS pg_class_2\nWHERE pg_class.oid=indexrelid\n\tAND indrelid=pg_class_2.oid\n\tAND pg_class_2.relname = 'clstr_tst'\n\tAND indisclustered;\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- Verify that toast tables are clusterable\nCLUSTER pg_toast.pg_toast_826 USING pg_toast_826_index;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\n-- Verify that clustering all tables does in fact cluster the right ones\nCREATE USER regress_clstr_user;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "CREATE TABLE clstr_1 (a INT PRIMARY KEY);\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "CREATE TABLE clstr_2 (a INT PRIMARY KEY);\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "CREATE TABLE clstr_3 (a INT PRIMARY KEY);\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "ALTER TABLE clstr_1 OWNER TO regress_clstr_user;\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "ALTER TABLE clstr_3 OWNER TO regress_clstr_user;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "GRANT SELECT ON clstr_2 TO regress_clstr_user;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "INSERT INTO clstr_1 VALUES (2);\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "INSERT INTO clstr_1 VALUES (1);\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "INSERT INTO clstr_2 VALUES (2);\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "INSERT INTO clstr_2 VALUES (1);\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "INSERT INTO clstr_3 VALUES (2);\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "INSERT INTO clstr_3 VALUES (1);\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\n-- \"CLUSTER <tablename>\" on a table that hasn't been clustered\nCLUSTER clstr_2;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\nCLUSTER clstr_1_pkey ON clstr_1;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "CLUSTER clstr_2 USING clstr_2_pkey;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT * FROM clstr_1 UNION ALL\n  SELECT * FROM clstr_2 UNION ALL\n  SELECT * FROM clstr_3;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\n-- revert to the original state\nDELETE FROM clstr_1;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "DELETE FROM clstr_2;\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "DELETE FROM clstr_3;\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "INSERT INTO clstr_1 VALUES (2);\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "INSERT INTO clstr_1 VALUES (1);\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "INSERT INTO clstr_2 VALUES (2);\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "INSERT INTO clstr_2 VALUES (1);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "INSERT INTO clstr_3 VALUES (2);\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "INSERT INTO clstr_3 VALUES (1);\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\n-- this user can only cluster clstr_1 and clstr_3, but the latter\n-- has not been clustered\nSET SESSION AUTHORIZATION regress_clstr_user;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "SET client_min_messages = ERROR;  -- order of \"skipping\" warnings may vary\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "CLUSTER;\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "RESET client_min_messages;\n",
+   "offset": 150
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/cluster.out\", \"first_judged_line\": 148, \"judged_steps\": [88, 90], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\"], \"setup_files\": [], \"steps_lines\": [1, 150], \"test_file\": \"src/test/regress/sql/cluster.sql\", \"unechoed_steps\": []}"
+}

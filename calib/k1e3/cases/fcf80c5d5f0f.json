@@ -1,0 +1,3433 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-fcf80c5d5f0f",
+ "source": {
+  "kind": "git",
+  "commit": "fcf80c5d5f0f3787e70fca8fd029d2e08a923f91",
+  "date": "2024-04-30T12:00:15+03:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Make new partitions with parent's persistence during MERGE/SPLIT",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- PARTITIONS_MERGE\n-- Tests for \"ALTER TABLE ... MERGE PARTITIONS ...\" command\n--\n\nCREATE SCHEMA partitions_merge_schema;\n",
+   "CREATE SCHEMA partitions_merge_schema2;\n",
+   "SET search_path = partitions_merge_schema, public;\n",
+   "\n--\n-- BY RANGE partitioning\n--\n\n--\n-- Test for error codes\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "CREATE TABLE sales_dec2021 PARTITION OF sales_range FOR VALUES FROM ('2021-12-01') TO ('2021-12-31');\n",
+   "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+   "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+   "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+   "\nCREATE TABLE sales_apr2022 (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "CREATE TABLE sales_apr_1 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-04-15');\n",
+   "CREATE TABLE sales_apr_2 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-15') TO ('2022-05-01');\n",
+   "ALTER TABLE sales_range ATTACH PARTITION sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+   "\nCREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+   "\n-- ERROR:  partition with name \"sales_feb2022\" is already used\nALTER TABLE sales_range MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_feb2022) INTO sales_feb_mar_apr2022;\n",
+   "-- ERROR:  \"sales_apr2022\" is not a table\nALTER TABLE sales_range MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_apr2022) INTO sales_feb_mar_apr2022;\n",
+   "-- ERROR:  lower bound of partition \"sales_mar2022\" conflicts with upper bound of previous partition \"sales_jan2022\"\n-- (space between sections sales_jan2022 and sales_mar2022)\nALTER TABLE sales_range MERGE PARTITIONS (sales_jan2022, sales_mar2022) INTO sales_jan_mar2022;\n",
+   "-- ERROR:  lower bound of partition \"sales_jan2022\" conflicts with upper bound of previous partition \"sales_dec2021\"\n-- (space between sections sales_dec2021 and sales_jan2022)\nALTER TABLE sales_range MERGE PARTITIONS (sales_dec2021, sales_jan2022, sales_feb2022) INTO sales_dec_jan_feb2022;\n",
+   "\n-- NO ERROR: test for custom partitions order, source partitions not in the search_path\nSET search_path = partitions_merge_schema2, public;\n",
+   "ALTER TABLE partitions_merge_schema.sales_range MERGE PARTITIONS (\n  partitions_merge_schema.sales_feb2022,\n  partitions_merge_schema.sales_mar2022,\n  partitions_merge_schema.sales_jan2022) INTO sales_jan_feb_mar2022;\n",
+   "SET search_path = partitions_merge_schema, public;\n",
+   "\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\nDROP TABLE sales_range;\n",
+   "\n--\n-- Add rows into partitioned table, then merge partitions\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+   "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+   "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+   "CREATE TABLE sales_apr2022 PARTITION OF sales_range FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+   "CREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+   "CREATE INDEX sales_range_sales_date_idx ON sales_range USING btree (sales_date);\n",
+   "\nINSERT INTO sales_range VALUES (1,  'May',      1000, '2022-01-31');\n",
+   "INSERT INTO sales_range VALUES (2,  'Smirnoff', 500,  '2022-02-10');\n",
+   "INSERT INTO sales_range VALUES (3,  'Ford',     2000, '2022-04-30');\n",
+   "INSERT INTO sales_range VALUES (4,  'Ivanov',   750,  '2022-04-13');\n",
+   "INSERT INTO sales_range VALUES (5,  'Deev',     250,  '2022-04-07');\n",
+   "INSERT INTO sales_range VALUES (6,  'Poirot',   150,  '2022-02-11');\n",
+   "INSERT INTO sales_range VALUES (7,  'Li',       175,  '2022-03-08');\n",
+   "INSERT INTO sales_range VALUES (8,  'Ericsson', 185,  '2022-02-23');\n",
+   "INSERT INTO sales_range VALUES (9,  'Muller',   250,  '2022-03-11');\n",
+   "INSERT INTO sales_range VALUES (10, 'Halder',   350,  '2022-01-28');\n",
+   "INSERT INTO sales_range VALUES (11, 'Trump',    380,  '2022-04-06');\n",
+   "INSERT INTO sales_range VALUES (12, 'Plato',    350,  '2022-03-19');\n",
+   "INSERT INTO sales_range VALUES (13, 'Gandi',    377,  '2022-01-09');\n",
+   "INSERT INTO sales_range VALUES (14, 'Smith',    510,  '2022-05-04');\n",
+   "\nSELECT pg_catalog.pg_get_partkeydef('sales_range'::regclass);\n",
+   "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\n-- check schema-qualified name of the new partition\nALTER TABLE sales_range MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_apr2022) INTO partitions_merge_schema2.sales_feb_mar_apr2022;\n",
+   "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\nSELECT * FROM pg_indexes WHERE tablename = 'sales_feb_mar_apr2022' and schemaname = 'partitions_merge_schema2';\n",
+   "\nSELECT * FROM sales_range;\n",
+   "SELECT * FROM sales_jan2022;\n",
+   "SELECT * FROM partitions_merge_schema2.sales_feb_mar_apr2022;\n",
+   "SELECT * FROM sales_others;\n",
+   "\n-- Use indexscan for testing indexes\nSET enable_seqscan = OFF;\n",
+   "\nSELECT * FROM partitions_merge_schema2.sales_feb_mar_apr2022 where sales_date > '2022-01-01';\n",
+   "\nRESET enable_seqscan;\n",
+   "\nDROP TABLE sales_range;\n",
+   "\n--\n-- Merge some partitions into DEFAULT partition\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+   "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+   "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+   "CREATE TABLE sales_apr2022 PARTITION OF sales_range FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+   "CREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+   "CREATE INDEX sales_range_sales_date_idx ON sales_range USING btree (sales_date);\n",
+   "\nINSERT INTO sales_range VALUES (1,  'May',      1000, '2022-01-31');\n",
+   "INSERT INTO sales_range VALUES (2,  'Smirnoff', 500,  '2022-02-10');\n",
+   "INSERT INTO sales_range VALUES (3,  'Ford',     2000, '2022-04-30');\n",
+   "INSERT INTO sales_range VALUES (4,  'Ivanov',   750,  '2022-04-13');\n",
+   "INSERT INTO sales_range VALUES (5,  'Deev',     250,  '2022-04-07');\n",
+   "INSERT INTO sales_range VALUES (6,  'Poirot',   150,  '2022-02-11');\n",
+   "INSERT INTO sales_range VALUES (7,  'Li',       175,  '2022-03-08');\n",
+   "INSERT INTO sales_range VALUES (8,  'Ericsson', 185,  '2022-02-23');\n",
+   "INSERT INTO sales_range VALUES (9,  'Muller',   250,  '2022-03-11');\n",
+   "INSERT INTO sales_range VALUES (10, 'Halder',   350,  '2022-01-28');\n",
+   "INSERT INTO sales_range VALUES (11, 'Trump',    380,  '2022-04-06');\n",
+   "INSERT INTO sales_range VALUES (12, 'Plato',    350,  '2022-03-19');\n",
+   "INSERT INTO sales_range VALUES (13, 'Gandi',    377,  '2022-01-09');\n",
+   "INSERT INTO sales_range VALUES (14, 'Smith',    510,  '2022-05-04');\n",
+   "\n-- Merge partitions (include DEFAULT partition) into partition with the same\n-- name\nALTER TABLE sales_range MERGE PARTITIONS (sales_jan2022, sales_mar2022, sales_others) INTO sales_others;\n",
+   "\nselect * from sales_others;\n",
+   "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\nDROP TABLE sales_range;\n",
+   "\n--\n-- Test for:\n--   * composite partition key;\n--   * GENERATED column;\n--   * column with DEFAULT value.\n--\nCREATE TABLE sales_date (salesman_name VARCHAR(30), sales_year INT, sales_month INT, sales_day INT,\n  sales_date VARCHAR(10) GENERATED ALWAYS AS\n    (LPAD(sales_year::text, 4, '0') || '.' || LPAD(sales_month::text, 2, '0') || '.' || LPAD(sales_day::text, 2, '0')) STORED,\n  sales_department VARCHAR(30) DEFAULT 'Sales department')\n  PARTITION BY RANGE (sales_year, sales_month, sales_day);\n",
+   "\nCREATE TABLE sales_dec2022 PARTITION OF sales_date FOR VALUES FROM (2021, 12, 1) TO (2022, 1, 1);\n",
+   "CREATE TABLE sales_jan2022 PARTITION OF sales_date FOR VALUES FROM (2022, 1, 1) TO (2022, 2, 1);\n",
+   "CREATE TABLE sales_feb2022 PARTITION OF sales_date FOR VALUES FROM (2022, 2, 1) TO (2022, 3, 1);\n",
+   "CREATE TABLE sales_other PARTITION OF sales_date FOR VALUES FROM (2022, 3, 1) TO (MAXVALUE, MAXVALUE, MAXVALUE);\n",
+   "\nINSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2021, 12, 7);\n",
+   "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2021, 12, 8);\n",
+   "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager3', 2022, 1, 1);\n",
+   "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2022, 2, 4);\n",
+   "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2022, 1, 2);\n",
+   "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager3', 2022, 2, 1);\n",
+   "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2022, 3, 3);\n",
+   "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2022, 3, 4);\n",
+   "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager3', 2022, 5, 1);\n",
+   "\nSELECT * FROM sales_date;\n",
+   "SELECT * FROM sales_dec2022;\n",
+   "SELECT * FROM sales_jan2022;\n",
+   "SELECT * FROM sales_feb2022;\n",
+   "SELECT * FROM sales_other;\n",
+   "\nALTER TABLE sales_date MERGE PARTITIONS (sales_jan2022, sales_feb2022) INTO sales_jan_feb2022;\n",
+   "\nINSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2022, 1, 10);\n",
+   "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2022, 2, 10);\n",
+   "\nSELECT * FROM sales_date;\n",
+   "SELECT * FROM sales_dec2022;\n",
+   "SELECT * FROM sales_jan_feb2022;\n",
+   "SELECT * FROM sales_other;\n",
+   "\nDROP TABLE sales_date;\n",
+   "\n--\n-- Test: merge partitions of partitioned table with triggers\n--\nCREATE TABLE salesmans(salesman_id INT PRIMARY KEY, salesman_name VARCHAR(30)) PARTITION BY RANGE (salesman_id);\n",
+   "\nCREATE TABLE salesmans01_10 PARTITION OF salesmans FOR VALUES FROM (1) TO (10);\n",
+   "CREATE TABLE salesmans10_20 PARTITION OF salesmans FOR VALUES FROM (10) TO (20);\n",
+   "CREATE TABLE salesmans20_30 PARTITION OF salesmans FOR VALUES FROM (20) TO (30);\n",
+   "CREATE TABLE salesmans30_40 PARTITION OF salesmans FOR VALUES FROM (30) TO (40);\n",
+   "\nINSERT INTO salesmans VALUES (1,  'Poirot');\n",
+   "\nCREATE OR REPLACE FUNCTION after_insert_row_trigger() RETURNS trigger LANGUAGE 'plpgsql' AS $BODY$\nBEGIN\n\tRAISE NOTICE 'trigger(%) called: action = %, when = %, level = %', TG_ARGV[0], TG_OP, TG_WHEN, TG_LEVEL;\n    RETURN NULL;\nEND;\n$BODY$;\n",
+   "\nCREATE TRIGGER salesmans_after_insert_statement_trigger\n    AFTER INSERT\n    ON salesmans\n    FOR EACH STATEMENT\n    EXECUTE PROCEDURE after_insert_row_trigger('salesmans');\n",
+   "\nCREATE TRIGGER salesmans_after_insert_row_trigger\n    AFTER INSERT\n    ON salesmans\n    FOR EACH ROW\n    EXECUTE PROCEDURE after_insert_row_trigger('salesmans');\n",
+   "\n-- 2 triggers should fire here (row + statement):\nINSERT INTO salesmans VALUES (10, 'May');\n",
+   "-- 1 trigger should fire here (row):\nINSERT INTO salesmans10_20 VALUES (19, 'Ivanov');\n",
+   "\nALTER TABLE salesmans MERGE PARTITIONS (salesmans10_20, salesmans20_30, salesmans30_40) INTO salesmans10_40;\n",
+   "\n-- 2 triggers should fire here (row + statement):\nINSERT INTO salesmans VALUES (20, 'Smirnoff');\n",
+   "-- 1 trigger should fire here (row):\nINSERT INTO salesmans10_40 VALUES (30, 'Ford');\n",
+   "\nSELECT * FROM salesmans01_10;\n",
+   "SELECT * FROM salesmans10_40;\n",
+   "\nDROP TABLE salesmans;\n",
+   "DROP FUNCTION after_insert_row_trigger();\n",
+   "\n--\n-- Test: merge partitions with deleted columns\n--\nCREATE TABLE salesmans(salesman_id INT PRIMARY KEY, salesman_name VARCHAR(30)) PARTITION BY RANGE (salesman_id);\n",
+   "\nCREATE TABLE salesmans01_10 PARTITION OF salesmans FOR VALUES FROM (1) TO (10);\n",
+   "-- Create partitions with some deleted columns:\nCREATE TABLE salesmans10_20(d1 VARCHAR(30), salesman_id INT PRIMARY KEY, salesman_name VARCHAR(30));\n",
+   "CREATE TABLE salesmans20_30(salesman_id INT PRIMARY KEY, d2 INT,  salesman_name VARCHAR(30));\n",
+   "CREATE TABLE salesmans30_40(salesman_id INT PRIMARY KEY, d3 DATE, salesman_name VARCHAR(30));\n",
+   "\nINSERT INTO salesmans10_20 VALUES ('dummy value 1', 19, 'Ivanov');\n",
+   "INSERT INTO salesmans20_30 VALUES (20, 101, 'Smirnoff');\n",
+   "INSERT INTO salesmans30_40 VALUES (31, now(), 'Popov');\n",
+   "\nALTER TABLE salesmans10_20 DROP COLUMN d1;\n",
+   "ALTER TABLE salesmans20_30 DROP COLUMN d2;\n",
+   "ALTER TABLE salesmans30_40 DROP COLUMN d3;\n",
+   "\nALTER TABLE salesmans ATTACH PARTITION salesmans10_20 FOR VALUES FROM (10) TO (20);\n",
+   "ALTER TABLE salesmans ATTACH PARTITION salesmans20_30 FOR VALUES FROM (20) TO (30);\n",
+   "ALTER TABLE salesmans ATTACH PARTITION salesmans30_40 FOR VALUES FROM (30) TO (40);\n",
+   "\nINSERT INTO salesmans VALUES (1, 'Poirot');\n",
+   "INSERT INTO salesmans VALUES (10, 'May');\n",
+   "INSERT INTO salesmans VALUES (30, 'Ford');\n",
+   "\nALTER TABLE salesmans MERGE PARTITIONS (salesmans10_20, salesmans20_30, salesmans30_40) INTO salesmans10_40;\n",
+   "\nselect * from salesmans;\n",
+   "select * from salesmans01_10;\n",
+   "select * from salesmans10_40;\n",
+   "\nDROP TABLE salesmans;\n",
+   "\n--\n-- Test: merge sub-partitions\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+   "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+   "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+   "\nCREATE TABLE sales_apr2022 (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "CREATE TABLE sales_apr2022_01_10 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-04-10');\n",
+   "CREATE TABLE sales_apr2022_10_20 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-10') TO ('2022-04-20');\n",
+   "CREATE TABLE sales_apr2022_20_30 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-20') TO ('2022-05-01');\n",
+   "ALTER TABLE sales_range ATTACH PARTITION sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+   "\nCREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+   "\nCREATE INDEX sales_range_sales_date_idx ON sales_range USING btree (sales_date);\n",
+   "\nINSERT INTO sales_range VALUES (1,  'May',      1000, '2022-01-31');\n",
+   "INSERT INTO sales_range VALUES (2,  'Smirnoff', 500,  '2022-02-10');\n",
+   "INSERT INTO sales_range VALUES (3,  'Ford',     2000, '2022-04-30');\n",
+   "INSERT INTO sales_range VALUES (4,  'Ivanov',   750,  '2022-04-13');\n",
+   "INSERT INTO sales_range VALUES (5,  'Deev',     250,  '2022-04-07');\n",
+   "INSERT INTO sales_range VALUES (6,  'Poirot',   150,  '2022-02-11');\n",
+   "INSERT INTO sales_range VALUES (7,  'Li',       175,  '2022-03-08');\n",
+   "INSERT INTO sales_range VALUES (8,  'Ericsson', 185,  '2022-02-23');\n",
+   "INSERT INTO sales_range VALUES (9,  'Muller',   250,  '2022-03-11');\n",
+   "INSERT INTO sales_range VALUES (10, 'Halder',   350,  '2022-01-28');\n",
+   "INSERT INTO sales_range VALUES (11, 'Trump',    380,  '2022-04-06');\n",
+   "INSERT INTO sales_range VALUES (12, 'Plato',    350,  '2022-03-19');\n",
+   "INSERT INTO sales_range VALUES (13, 'Gandi',    377,  '2022-01-09');\n",
+   "INSERT INTO sales_range VALUES (14, 'Smith',    510,  '2022-05-04');\n",
+   "\nSELECT * FROM sales_range;\n",
+   "SELECT * FROM sales_apr2022;\n",
+   "SELECT * FROM sales_apr2022_01_10;\n",
+   "SELECT * FROM sales_apr2022_10_20;\n",
+   "SELECT * FROM sales_apr2022_20_30;\n",
+   "\nALTER TABLE sales_apr2022 MERGE PARTITIONS (sales_apr2022_01_10, sales_apr2022_10_20, sales_apr2022_20_30) INTO sales_apr_all;\n",
+   "\nSELECT * FROM sales_range;\n",
+   "SELECT * FROM sales_apr2022;\n",
+   "SELECT * FROM sales_apr_all;\n",
+   "\nDROP TABLE sales_range;\n",
+   "\n--\n-- BY LIST partitioning\n--\n\n--\n-- Test: specific errors for BY LIST partitioning\n--\nCREATE TABLE sales_list\n(salesman_id INT GENERATED ALWAYS AS IDENTITY,\n salesman_name VARCHAR(30),\n sales_state VARCHAR(20),\n sales_amount INT,\n sales_date DATE)\nPARTITION BY LIST (sales_state);\n",
+   "CREATE TABLE sales_nord PARTITION OF sales_list FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki');\n",
+   "CREATE TABLE sales_west PARTITION OF sales_list FOR VALUES IN ('Lisbon', 'New York', 'Madrid');\n",
+   "CREATE TABLE sales_east PARTITION OF sales_list FOR VALUES IN ('Bejing', 'Delhi', 'Vladivostok');\n",
+   "CREATE TABLE sales_central PARTITION OF sales_list FOR VALUES IN ('Warsaw', 'Berlin', 'Kyiv');\n",
+   "CREATE TABLE sales_others PARTITION OF sales_list DEFAULT;\n",
+   "\n\nCREATE TABLE sales_list2 (LIKE sales_list) PARTITION BY LIST (sales_state);\n",
+   "CREATE TABLE sales_nord2 PARTITION OF sales_list2 FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki');\n",
+   "CREATE TABLE sales_others2 PARTITION OF sales_list2 DEFAULT;\n",
+   "\n\nCREATE TABLE sales_external (LIKE sales_list);\n",
+   "CREATE TABLE sales_external2 (vch VARCHAR(5));\n",
+   "\n-- ERROR:  \"sales_external\" is not a partition\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_east, sales_external) INTO sales_all;\n",
+   "-- ERROR:  \"sales_external2\" is not a partition\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_east, sales_external2) INTO sales_all;\n",
+   "-- ERROR:  relation \"sales_nord2\" is not a partition of relation \"sales_list\"\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_nord2, sales_east) INTO sales_all;\n",
+   "\nDROP TABLE sales_external2;\n",
+   "DROP TABLE sales_external;\n",
+   "DROP TABLE sales_list2;\n",
+   "DROP TABLE sales_list;\n",
+   "\n--\n-- Test: BY LIST partitioning, MERGE PARTITIONS with data\n--\nCREATE TABLE sales_list\n(salesman_id INT GENERATED ALWAYS AS IDENTITY,\n salesman_name VARCHAR(30),\n sales_state VARCHAR(20),\n sales_amount INT,\n sales_date DATE)\nPARTITION BY LIST (sales_state);\n",
+   "\nCREATE INDEX sales_list_salesman_name_idx ON sales_list USING btree (salesman_name);\n",
+   "CREATE INDEX sales_list_sales_state_idx ON sales_list USING btree (sales_state);\n",
+   "\nCREATE TABLE sales_nord PARTITION OF sales_list FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki');\n",
+   "CREATE TABLE sales_west PARTITION OF sales_list FOR VALUES IN ('Lisbon', 'New York', 'Madrid');\n",
+   "CREATE TABLE sales_east PARTITION OF sales_list FOR VALUES IN ('Bejing', 'Delhi', 'Vladivostok');\n",
+   "CREATE TABLE sales_central PARTITION OF sales_list FOR VALUES IN ('Warsaw', 'Berlin', 'Kyiv');\n",
+   "CREATE TABLE sales_others PARTITION OF sales_list DEFAULT;\n",
+   "\nINSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Trump',    'Bejing',         1000, '2022-03-01');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Smirnoff', 'New York',        500, '2022-03-03');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Ford',     'St. Petersburg', 2000, '2022-03-05');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Ivanov',   'Warsaw',          750, '2022-03-04');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Deev',     'Lisbon',          250, '2022-03-07');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Poirot',   'Berlin',         1000, '2022-03-01');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('May',      'Helsinki',       1200, '2022-03-06');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Li',       'Vladivostok',    1150, '2022-03-09');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('May',      'Helsinki',       1200, '2022-03-11');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Halder',   'Oslo',            800, '2022-03-02');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Muller',   'Madrid',          650, '2022-03-05');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Smith',    'Kyiv',            350, '2022-03-10');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Gandi',    'Warsaw',          150, '2022-03-08');\n",
+   "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Plato',    'Lisbon',          950, '2022-03-05');\n",
+   "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_list'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_east, sales_central) INTO sales_all;\n",
+   "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_list'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\nSELECT * FROM sales_list;\n",
+   "SELECT * FROM sales_nord;\n",
+   "SELECT * FROM sales_all;\n",
+   "\n-- Use indexscan for testing indexes after merging partitions\nSET enable_seqscan = OFF;\n",
+   "\nSELECT * FROM sales_all WHERE sales_state = 'Warsaw';\n",
+   "SELECT * FROM sales_list WHERE sales_state = 'Warsaw';\n",
+   "SELECT * FROM sales_list WHERE salesman_name = 'Ivanov';\n",
+   "\nRESET enable_seqscan;\n",
+   "\nDROP TABLE sales_list;\n",
+   "\n--\n-- Try to MERGE partitions of another table.\n--\nCREATE TABLE t1 (i int, a int, b int, c int) PARTITION BY RANGE (a, b);\n",
+   "CREATE TABLE t1p1 PARTITION OF t1 FOR VALUES FROM (1, 1) TO (1, 2);\n",
+   "CREATE TABLE t2 (i int, t text) PARTITION BY RANGE (t);\n",
+   "CREATE TABLE t2pa PARTITION OF t2 FOR VALUES FROM ('A') TO ('C');\n",
+   "CREATE TABLE t3 (i int, t text);\n",
+   "\n-- ERROR:  relation \"t1p1\" is not a partition of relation \"t2\"\nALTER TABLE t2 MERGE PARTITIONS (t1p1, t2pa) INTO t2p;\n",
+   "-- ERROR:  \"t3\" is not a partition\nALTER TABLE t2 MERGE PARTITIONS (t2pa, t3) INTO t2p;\n",
+   "\nDROP TABLE t3;\n",
+   "DROP TABLE t2;\n",
+   "DROP TABLE t1;\n",
+   "\n--\n-- Try to MERGE partitions of temporary table.\n--\nCREATE TEMP TABLE t (i int) PARTITION BY RANGE (i);\n",
+   "CREATE TEMP TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+   "CREATE TEMP TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+   "\nSELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO tp_0_2;\n",
+   "\n-- Partition should be temporary.\nSELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\nDROP TABLE t;\n",
+   "\n--\n-- Check the partition index name if the partition name is the same as one\n-- of the merged partitions.\n--\nCREATE TABLE t (i int, PRIMARY KEY(i)) PARTITION BY RANGE (i);\n",
+   "\nCREATE TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+   "CREATE TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+   "\nCREATE INDEX tidx ON t(i);\n",
+   "ALTER TABLE t MERGE PARTITIONS (tp_1_2, tp_0_1) INTO tp_1_2;\n",
+   "\n-- Indexname values should be 'tp_1_2_pkey' and 'tp_1_2_i_idx'.\n-- Not-null constraint name should be 'tp_1_2_i_not_null'.\n\\d+ tp_1_2\n",
+   "\nDROP TABLE t;\n",
+   "\n--\n-- Try mixing permanent and temporary partitions.\n--\nSET search_path = partitions_merge_schema, pg_temp, public;\n",
+   "CREATE TABLE t (i int) PARTITION BY RANGE (i);\n",
+   "CREATE TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+   "CREATE TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+   "\nSELECT c.oid::pg_catalog.regclass, c.relpersistence FROM pg_catalog.pg_class c WHERE c.oid = 't'::regclass;\n",
+   "SELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\nSET search_path = pg_temp, partitions_merge_schema, public;\n",
+   "\n-- Can't merge persistent partitions into a temporary partition\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO tp_0_2;\n",
+   "\nSET search_path = partitions_merge_schema, public;\n",
+   "\n-- Can't merge persistent partitions into a temporary partition\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO pg_temp.tp_0_2;\n",
+   "DROP TABLE t;\n",
+   "\nSET search_path = pg_temp, partitions_merge_schema, public;\n",
+   "\nBEGIN;\n",
+   "CREATE TABLE t (i int) PARTITION BY RANGE (i);\n",
+   "CREATE TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+   "CREATE TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+   "\nSELECT c.oid::pg_catalog.regclass, c.relpersistence FROM pg_catalog.pg_class c WHERE c.oid = 't'::regclass;\n",
+   "SELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "\nSET search_path = partitions_merge_schema, pg_temp, public;\n",
+   "\n-- Can't merge temporary partitions into a persistent partition\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO tp_0_2;\n",
+   "ROLLBACK;\n",
+   "\nRESET search_path;\n",
+   "\n--\nDROP SCHEMA partitions_merge_schema;\n",
+   "DROP SCHEMA partitions_merge_schema2;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "partition_merge"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- PARTITIONS_MERGE\n-- Tests for \"ALTER TABLE ... MERGE PARTITIONS ...\" command\n--\nCREATE SCHEMA partitions_merge_schema;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "CREATE SCHEMA partitions_merge_schema2;\n",
+    "judged": true
+   },
+   {
+    "step": 2,
+    "expected": "SET search_path = partitions_merge_schema, public;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "--\n-- BY RANGE partitioning\n--\n--\n-- Test for error codes\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE TABLE sales_dec2021 PARTITION OF sales_range FOR VALUES FROM ('2021-12-01') TO ('2021-12-31');\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE TABLE sales_apr2022 (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "CREATE TABLE sales_apr_1 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-04-15');\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE TABLE sales_apr_2 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-15') TO ('2022-05-01');\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "ALTER TABLE sales_range ATTACH PARTITION sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "CREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- ERROR:  partition with name \"sales_feb2022\" is already used\nALTER TABLE sales_range MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_feb2022) INTO sales_feb_mar_apr2022;\nERROR:  partition with name \"sales_feb2022\" is already used\nLINE 1: ...e MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_feb2...\n                                                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- ERROR:  \"sales_apr2022\" is not a table\nALTER TABLE sales_range MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_apr2022) INTO sales_feb_mar_apr2022;\nERROR:  \"sales_apr2022\" is not a table\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- ERROR:  lower bound of partition \"sales_mar2022\" conflicts with upper bound of previous partition \"sales_jan2022\"\n-- (space between sections sales_jan2022 and sales_mar2022)\nALTER TABLE sales_range MERGE PARTITIONS (sales_jan2022, sales_mar2022) INTO sales_jan_mar2022;\nERROR:  lower bound of partition \"sales_mar2022\" conflicts with upper bound of previous partition \"sales_jan2022\"\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "-- ERROR:  lower bound of partition \"sales_jan2022\" conflicts with upper bound of previous partition \"sales_dec2021\"\n-- (space between sections sales_dec2021 and sales_jan2022)\nALTER TABLE sales_range MERGE PARTITIONS (sales_dec2021, sales_jan2022, sales_feb2022) INTO sales_dec_jan_feb2022;\nERROR:  lower bound of partition \"sales_jan2022\" conflicts with upper bound of previous partition \"sales_dec2021\"\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- NO ERROR: test for custom partitions order, source partitions not in the search_path\nSET search_path = partitions_merge_schema2, public;\n",
+    "judged": true
+   },
+   {
+    "step": 18,
+    "expected": "ALTER TABLE partitions_merge_schema.sales_range MERGE PARTITIONS (\n  partitions_merge_schema.sales_feb2022,\n  partitions_merge_schema.sales_mar2022,\n  partitions_merge_schema.sales_jan2022) INTO sales_jan_feb_mar2022;\n",
+    "judged": true
+   },
+   {
+    "step": 19,
+    "expected": "SET search_path = partitions_merge_schema, public;\n",
+    "judged": true
+   },
+   {
+    "step": 20,
+    "expected": "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n                      oid                       | relkind | inhdetachpending |                   pg_get_expr                    \n------------------------------------------------+---------+------------------+--------------------------------------------------\n partitions_merge_schema2.sales_jan_feb_mar2022 | r       | f                | FOR VALUES FROM ('01-01-2022') TO ('04-01-2022')\n sales_apr2022                                  | p       | f                | FOR VALUES FROM ('04-01-2022') TO ('05-01-2022')\n sales_dec2021                                  | r       | f                | FOR VALUES FROM ('12-01-2021') TO ('12-31-2021')\n sales_others                                   | r       | f                | DEFAULT\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "DROP TABLE sales_range;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "--\n-- Add rows into partitioned table, then merge partitions\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "CREATE TABLE sales_apr2022 PARTITION OF sales_range FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "CREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "CREATE INDEX sales_range_sales_date_idx ON sales_range USING btree (sales_date);\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "INSERT INTO sales_range VALUES (1,  'May',      1000, '2022-01-31');\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "INSERT INTO sales_range VALUES (2,  'Smirnoff', 500,  '2022-02-10');\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "INSERT INTO sales_range VALUES (3,  'Ford',     2000, '2022-04-30');\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "INSERT INTO sales_range VALUES (4,  'Ivanov',   750,  '2022-04-13');\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO sales_range VALUES (5,  'Deev',     250,  '2022-04-07');\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "INSERT INTO sales_range VALUES (6,  'Poirot',   150,  '2022-02-11');\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "INSERT INTO sales_range VALUES (7,  'Li',       175,  '2022-03-08');\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "INSERT INTO sales_range VALUES (8,  'Ericsson', 185,  '2022-02-23');\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "INSERT INTO sales_range VALUES (9,  'Muller',   250,  '2022-03-11');\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "INSERT INTO sales_range VALUES (10, 'Halder',   350,  '2022-01-28');\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "INSERT INTO sales_range VALUES (11, 'Trump',    380,  '2022-04-06');\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "INSERT INTO sales_range VALUES (12, 'Plato',    350,  '2022-03-19');\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "INSERT INTO sales_range VALUES (13, 'Gandi',    377,  '2022-01-09');\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "INSERT INTO sales_range VALUES (14, 'Smith',    510,  '2022-05-04');\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "SELECT pg_catalog.pg_get_partkeydef('sales_range'::regclass);\n pg_get_partkeydef  \n--------------------\n RANGE (sales_date)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n      oid      | relkind | inhdetachpending |                   pg_get_expr                    \n---------------+---------+------------------+--------------------------------------------------\n sales_apr2022 | r       | f                | FOR VALUES FROM ('04-01-2022') TO ('05-01-2022')\n sales_feb2022 | r       | f                | FOR VALUES FROM ('02-01-2022') TO ('03-01-2022')\n sales_jan2022 | r       | f                | FOR VALUES FROM ('01-01-2022') TO ('02-01-2022')\n sales_mar2022 | r       | f                | FOR VALUES FROM ('03-01-2022') TO ('04-01-2022')\n sales_others  | r       | f                | DEFAULT\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- check schema-qualified name of the new partition\nALTER TABLE sales_range MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_apr2022) INTO partitions_merge_schema2.sales_feb_mar_apr2022;\n",
+    "judged": true
+   },
+   {
+    "step": 46,
+    "expected": "-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n                      oid                       | relkind | inhdetachpending |                   pg_get_expr                    \n------------------------------------------------+---------+------------------+--------------------------------------------------\n partitions_merge_schema2.sales_feb_mar_apr2022 | r       | f                | FOR VALUES FROM ('02-01-2022') TO ('05-01-2022')\n sales_jan2022                                  | r       | f                | FOR VALUES FROM ('01-01-2022') TO ('02-01-2022')\n sales_others                                   | r       | f                | DEFAULT\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "SELECT * FROM pg_indexes WHERE tablename = 'sales_feb_mar_apr2022' and schemaname = 'partitions_merge_schema2';\n        schemaname        |       tablename       |              indexname               | tablespace |                                                           indexdef                                                           \n--------------------------+-----------------------+--------------------------------------+------------+------------------------------------------------------------------------------------------------------------------------------\n partitions_merge_schema2 | sales_feb_mar_apr2022 | sales_feb_mar_apr2022_sales_date_idx |            | CREATE INDEX sales_feb_mar_apr2022_sales_date_idx ON partitions_merge_schema2.sales_feb_mar_apr2022 USING btree (sales_date)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 48,
+    "expected": "SELECT * FROM sales_range;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           1 | May           |         1000 | 01-31-2022\n          10 | Halder        |          350 | 01-28-2022\n          13 | Gandi         |          377 | 01-09-2022\n           2 | Smirnoff      |          500 | 02-10-2022\n           6 | Poirot        |          150 | 02-11-2022\n           8 | Ericsson      |          185 | 02-23-2022\n           7 | Li            |          175 | 03-08-2022\n           9 | Muller        |          250 | 03-11-2022\n          12 | Plato         |          350 | 03-19-2022\n           3 | Ford          |         2000 | 04-30-2022\n           4 | Ivanov        |          750 | 04-13-2022\n           5 | Deev          |          250 | 04-07-2022\n          11 | Trump         |          380 | 04-06-2022\n          14 | Smith         |          510 | 05-04-2022\n(14 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "SELECT * FROM sales_jan2022;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           1 | May           |         1000 | 01-31-2022\n          10 | Halder        |          350 | 01-28-2022\n          13 | Gandi         |          377 | 01-09-2022\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT * FROM partitions_merge_schema2.sales_feb_mar_apr2022;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           2 | Smirnoff      |          500 | 02-10-2022\n           6 | Poirot        |          150 | 02-11-2022\n           8 | Ericsson      |          185 | 02-23-2022\n           7 | Li            |          175 | 03-08-2022\n           9 | Muller        |          250 | 03-11-2022\n          12 | Plato         |          350 | 03-19-2022\n           3 | Ford          |         2000 | 04-30-2022\n           4 | Ivanov        |          750 | 04-13-2022\n           5 | Deev          |          250 | 04-07-2022\n          11 | Trump         |          380 | 04-06-2022\n(10 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 51,
+    "expected": "SELECT * FROM sales_others;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n          14 | Smith         |          510 | 05-04-2022\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "-- Use indexscan for testing indexes\nSET enable_seqscan = OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT * FROM partitions_merge_schema2.sales_feb_mar_apr2022 where sales_date > '2022-01-01';\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           2 | Smirnoff      |          500 | 02-10-2022\n           6 | Poirot        |          150 | 02-11-2022\n           8 | Ericsson      |          185 | 02-23-2022\n           7 | Li            |          175 | 03-08-2022\n           9 | Muller        |          250 | 03-11-2022\n          12 | Plato         |          350 | 03-19-2022\n          11 | Trump         |          380 | 04-06-2022\n           5 | Deev          |          250 | 04-07-2022\n           4 | Ivanov        |          750 | 04-13-2022\n           3 | Ford          |         2000 | 04-30-2022\n(10 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 54,
+    "expected": "RESET enable_seqscan;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "DROP TABLE sales_range;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "--\n-- Merge some partitions into DEFAULT partition\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "CREATE TABLE sales_apr2022 PARTITION OF sales_range FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "CREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "CREATE INDEX sales_range_sales_date_idx ON sales_range USING btree (sales_date);\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "INSERT INTO sales_range VALUES (1,  'May',      1000, '2022-01-31');\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "INSERT INTO sales_range VALUES (2,  'Smirnoff', 500,  '2022-02-10');\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "INSERT INTO sales_range VALUES (3,  'Ford',     2000, '2022-04-30');\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "INSERT INTO sales_range VALUES (4,  'Ivanov',   750,  '2022-04-13');\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "INSERT INTO sales_range VALUES (5,  'Deev',     250,  '2022-04-07');\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "INSERT INTO sales_range VALUES (6,  'Poirot',   150,  '2022-02-11');\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "INSERT INTO sales_range VALUES (7,  'Li',       175,  '2022-03-08');\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "INSERT INTO sales_range VALUES (8,  'Ericsson', 185,  '2022-02-23');\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "INSERT INTO sales_range VALUES (9,  'Muller',   250,  '2022-03-11');\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "INSERT INTO sales_range VALUES (10, 'Halder',   350,  '2022-01-28');\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "INSERT INTO sales_range VALUES (11, 'Trump',    380,  '2022-04-06');\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "INSERT INTO sales_range VALUES (12, 'Plato',    350,  '2022-03-19');\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "INSERT INTO sales_range VALUES (13, 'Gandi',    377,  '2022-01-09');\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "INSERT INTO sales_range VALUES (14, 'Smith',    510,  '2022-05-04');\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "-- Merge partitions (include DEFAULT partition) into partition with the same\n-- name\nALTER TABLE sales_range MERGE PARTITIONS (sales_jan2022, sales_mar2022, sales_others) INTO sales_others;\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "select * from sales_others;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           1 | May           |         1000 | 01-31-2022\n          10 | Halder        |          350 | 01-28-2022\n          13 | Gandi         |          377 | 01-09-2022\n           7 | Li            |          175 | 03-08-2022\n           9 | Muller        |          250 | 03-11-2022\n          12 | Plato         |          350 | 03-19-2022\n          14 | Smith         |          510 | 05-04-2022\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n      oid      | relkind | inhdetachpending |                   pg_get_expr                    \n---------------+---------+------------------+--------------------------------------------------\n sales_apr2022 | r       | f                | FOR VALUES FROM ('04-01-2022') TO ('05-01-2022')\n sales_feb2022 | r       | f                | FOR VALUES FROM ('02-01-2022') TO ('03-01-2022')\n sales_others  | r       | f                | DEFAULT\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "DROP TABLE sales_range;\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "--\n-- Test for:\n--   * composite partition key;\n--   * GENERATED column;\n--   * column with DEFAULT value.\n--\nCREATE TABLE sales_date (salesman_name VARCHAR(30), sales_year INT, sales_month INT, sales_day INT,\n  sales_date VARCHAR(10) GENERATED ALWAYS AS\n    (LPAD(sales_year::text, 4, '0') || '.' || LPAD(sales_month::text, 2, '0') || '.' || LPAD(sales_day::text, 2, '0')) STORED,\n  sales_department VARCHAR(30) DEFAULT 'Sales department')\n  PARTITION BY RANGE (sales_year, sales_month, sales_day);\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "CREATE TABLE sales_dec2022 PARTITION OF sales_date FOR VALUES FROM (2021, 12, 1) TO (2022, 1, 1);\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "CREATE TABLE sales_jan2022 PARTITION OF sales_date FOR VALUES FROM (2022, 1, 1) TO (2022, 2, 1);\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "CREATE TABLE sales_feb2022 PARTITION OF sales_date FOR VALUES FROM (2022, 2, 1) TO (2022, 3, 1);\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "CREATE TABLE sales_other PARTITION OF sales_date FOR VALUES FROM (2022, 3, 1) TO (MAXVALUE, MAXVALUE, MAXVALUE);\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2021, 12, 7);\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2021, 12, 8);\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager3', 2022, 1, 1);\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2022, 2, 4);\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2022, 1, 2);\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager3', 2022, 2, 1);\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2022, 3, 3);\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2022, 3, 4);\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager3', 2022, 5, 1);\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "SELECT * FROM sales_date;\n salesman_name | sales_year | sales_month | sales_day | sales_date | sales_department \n---------------+------------+-------------+-----------+------------+------------------\n Manager1      |       2021 |          12 |         7 | 2021.12.07 | Sales department\n Manager2      |       2021 |          12 |         8 | 2021.12.08 | Sales department\n Manager3      |       2022 |           1 |         1 | 2022.01.01 | Sales department\n Manager2      |       2022 |           1 |         2 | 2022.01.02 | Sales department\n Manager1      |       2022 |           2 |         4 | 2022.02.04 | Sales department\n Manager3      |       2022 |           2 |         1 | 2022.02.01 | Sales department\n Manager1      |       2022 |           3 |         3 | 2022.03.03 | Sales department\n Manager2      |       2022 |           3 |         4 | 2022.03.04 | Sales department\n Manager3      |       2022 |           5 |         1 | 2022.05.01 | Sales department\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "SELECT * FROM sales_dec2022;\n salesman_name | sales_year | sales_month | sales_day | sales_date | sales_department \n---------------+------------+-------------+-----------+------------+------------------\n Manager1      |       2021 |          12 |         7 | 2021.12.07 | Sales department\n Manager2      |       2021 |          12 |         8 | 2021.12.08 | Sales department\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "SELECT * FROM sales_jan2022;\n salesman_name | sales_year | sales_month | sales_day | sales_date | sales_department \n---------------+------------+-------------+-----------+------------+------------------\n Manager3      |       2022 |           1 |         1 | 2022.01.01 | Sales department\n Manager2      |       2022 |           1 |         2 | 2022.01.02 | Sales department\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "SELECT * FROM sales_feb2022;\n salesman_name | sales_year | sales_month | sales_day | sales_date | sales_department \n---------------+------------+-------------+-----------+------------+------------------\n Manager1      |       2022 |           2 |         4 | 2022.02.04 | Sales department\n Manager3      |       2022 |           2 |         1 | 2022.02.01 | Sales department\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "SELECT * FROM sales_other;\n salesman_name | sales_year | sales_month | sales_day | sales_date | sales_department \n---------------+------------+-------------+-----------+------------+------------------\n Manager1      |       2022 |           3 |         3 | 2022.03.03 | Sales department\n Manager2      |       2022 |           3 |         4 | 2022.03.04 | Sales department\n Manager3      |       2022 |           5 |         1 | 2022.05.01 | Sales department\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "ALTER TABLE sales_date MERGE PARTITIONS (sales_jan2022, sales_feb2022) INTO sales_jan_feb2022;\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2022, 1, 10);\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2022, 2, 10);\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "SELECT * FROM sales_date;\n salesman_name | sales_year | sales_month | sales_day | sales_date | sales_department \n---------------+------------+-------------+-----------+------------+------------------\n Manager1      |       2021 |          12 |         7 | 2021.12.07 | Sales department\n Manager2      |       2021 |          12 |         8 | 2021.12.08 | Sales department\n Manager3      |       2022 |           1 |         1 | 2022.01.01 | Sales department\n Manager2      |       2022 |           1 |         2 | 2022.01.02 | Sales department\n Manager1      |       2022 |           2 |         4 | 2022.02.04 | Sales department\n Manager3      |       2022 |           2 |         1 | 2022.02.01 | Sales department\n Manager1      |       2022 |           1 |        10 | 2022.01.10 | Sales department\n Manager2      |       2022 |           2 |        10 | 2022.02.10 | Sales department\n Manager1      |       2022 |           3 |         3 | 2022.03.03 | Sales department\n Manager2      |       2022 |           3 |         4 | 2022.03.04 | Sales department\n Manager3      |       2022 |           5 |         1 | 2022.05.01 | Sales department\n(11 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "SELECT * FROM sales_dec2022;\n salesman_name | sales_year | sales_month | sales_day | sales_date | sales_department \n---------------+------------+-------------+-----------+------------+------------------\n Manager1      |       2021 |          12 |         7 | 2021.12.07 | Sales department\n Manager2      |       2021 |          12 |         8 | 2021.12.08 | Sales department\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "SELECT * FROM sales_jan_feb2022;\n salesman_name | sales_year | sales_month | sales_day | sales_date | sales_department \n---------------+------------+-------------+-----------+------------+------------------\n Manager3      |       2022 |           1 |         1 | 2022.01.01 | Sales department\n Manager2      |       2022 |           1 |         2 | 2022.01.02 | Sales department\n Manager1      |       2022 |           2 |         4 | 2022.02.04 | Sales department\n Manager3      |       2022 |           2 |         1 | 2022.02.01 | Sales department\n Manager1      |       2022 |           1 |        10 | 2022.01.10 | Sales department\n Manager2      |       2022 |           2 |        10 | 2022.02.10 | Sales department\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "SELECT * FROM sales_other;\n salesman_name | sales_year | sales_month | sales_day | sales_date | sales_department \n---------------+------------+-------------+-----------+------------+------------------\n Manager1      |       2022 |           3 |         3 | 2022.03.03 | Sales department\n Manager2      |       2022 |           3 |         4 | 2022.03.04 | Sales department\n Manager3      |       2022 |           5 |         1 | 2022.05.01 | Sales department\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "DROP TABLE sales_date;\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "--\n-- Test: merge partitions of partitioned table with triggers\n--\nCREATE TABLE salesmans(salesman_id INT PRIMARY KEY, salesman_name VARCHAR(30)) PARTITION BY RANGE (salesman_id);\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "CREATE TABLE salesmans01_10 PARTITION OF salesmans FOR VALUES FROM (1) TO (10);\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "CREATE TABLE salesmans10_20 PARTITION OF salesmans FOR VALUES FROM (10) TO (20);\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "CREATE TABLE salesmans20_30 PARTITION OF salesmans FOR VALUES FROM (20) TO (30);\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "CREATE TABLE salesmans30_40 PARTITION OF salesmans FOR VALUES FROM (30) TO (40);\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "INSERT INTO salesmans VALUES (1,  'Poirot');\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "CREATE OR REPLACE FUNCTION after_insert_row_trigger() RETURNS trigger LANGUAGE 'plpgsql' AS $BODY$\nBEGIN\n\tRAISE NOTICE 'trigger(%) called: action = %, when = %, level = %', TG_ARGV[0], TG_OP, TG_WHEN, TG_LEVEL;\n    RETURN NULL;\nEND;\n$BODY$;\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "CREATE TRIGGER salesmans_after_insert_statement_trigger\n    AFTER INSERT\n    ON salesmans\n    FOR EACH STATEMENT\n    EXECUTE PROCEDURE after_insert_row_trigger('salesmans');\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "CREATE TRIGGER salesmans_after_insert_row_trigger\n    AFTER INSERT\n    ON salesmans\n    FOR EACH ROW\n    EXECUTE PROCEDURE after_insert_row_trigger('salesmans');\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "-- 2 triggers should fire here (row + statement):\nINSERT INTO salesmans VALUES (10, 'May');\nNOTICE:  trigger(salesmans) called: action = INSERT, when = AFTER, level = ROW\nNOTICE:  trigger(salesmans) called: action = INSERT, when = AFTER, level = STATEMENT\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "-- 1 trigger should fire here (row):\nINSERT INTO salesmans10_20 VALUES (19, 'Ivanov');\nNOTICE:  trigger(salesmans) called: action = INSERT, when = AFTER, level = ROW\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "ALTER TABLE salesmans MERGE PARTITIONS (salesmans10_20, salesmans20_30, salesmans30_40) INTO salesmans10_40;\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "-- 2 triggers should fire here (row + statement):\nINSERT INTO salesmans VALUES (20, 'Smirnoff');\nNOTICE:  trigger(salesmans) called: action = INSERT, when = AFTER, level = ROW\nNOTICE:  trigger(salesmans) called: action = INSERT, when = AFTER, level = STATEMENT\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "-- 1 trigger should fire here (row):\nINSERT INTO salesmans10_40 VALUES (30, 'Ford');\nNOTICE:  trigger(salesmans) called: action = INSERT, when = AFTER, level = ROW\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "SELECT * FROM salesmans01_10;\n salesman_id | salesman_name \n-------------+---------------\n           1 | Poirot\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "SELECT * FROM salesmans10_40;\n salesman_id | salesman_name \n-------------+---------------\n          10 | May\n          19 | Ivanov\n          20 | Smirnoff\n          30 | Ford\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "DROP TABLE salesmans;\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "DROP FUNCTION after_insert_row_trigger();\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "--\n-- Test: merge partitions with deleted columns\n--\nCREATE TABLE salesmans(salesman_id INT PRIMARY KEY, salesman_name VARCHAR(30)) PARTITION BY RANGE (salesman_id);\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "CREATE TABLE salesmans01_10 PARTITION OF salesmans FOR VALUES FROM (1) TO (10);\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "-- Create partitions with some deleted columns:\nCREATE TABLE salesmans10_20(d1 VARCHAR(30), salesman_id INT PRIMARY KEY, salesman_name VARCHAR(30));\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "CREATE TABLE salesmans20_30(salesman_id INT PRIMARY KEY, d2 INT,  salesman_name VARCHAR(30));\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "CREATE TABLE salesmans30_40(salesman_id INT PRIMARY KEY, d3 DATE, salesman_name VARCHAR(30));\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "INSERT INTO salesmans10_20 VALUES ('dummy value 1', 19, 'Ivanov');\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "INSERT INTO salesmans20_30 VALUES (20, 101, 'Smirnoff');\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "INSERT INTO salesmans30_40 VALUES (31, now(), 'Popov');\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "ALTER TABLE salesmans10_20 DROP COLUMN d1;\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "ALTER TABLE salesmans20_30 DROP COLUMN d2;\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "ALTER TABLE salesmans30_40 DROP COLUMN d3;\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "ALTER TABLE salesmans ATTACH PARTITION salesmans10_20 FOR VALUES FROM (10) TO (20);\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "ALTER TABLE salesmans ATTACH PARTITION salesmans20_30 FOR VALUES FROM (20) TO (30);\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "ALTER TABLE salesmans ATTACH PARTITION salesmans30_40 FOR VALUES FROM (30) TO (40);\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "INSERT INTO salesmans VALUES (1, 'Poirot');\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "INSERT INTO salesmans VALUES (10, 'May');\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "INSERT INTO salesmans VALUES (30, 'Ford');\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "ALTER TABLE salesmans MERGE PARTITIONS (salesmans10_20, salesmans20_30, salesmans30_40) INTO salesmans10_40;\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "select * from salesmans;\n salesman_id | salesman_name \n-------------+---------------\n           1 | Poirot\n          19 | Ivanov\n          10 | May\n          20 | Smirnoff\n          31 | Popov\n          30 | Ford\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "select * from salesmans01_10;\n salesman_id | salesman_name \n-------------+---------------\n           1 | Poirot\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "select * from salesmans10_40;\n salesman_id | salesman_name \n-------------+---------------\n          19 | Ivanov\n          10 | May\n          20 | Smirnoff\n          31 | Popov\n          30 | Ford\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "DROP TABLE salesmans;\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "--\n-- Test: merge sub-partitions\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+    "judged": false
+   },
+   {
+    "step": 152,
+    "expected": "CREATE TABLE sales_apr2022 (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+    "judged": false
+   },
+   {
+    "step": 153,
+    "expected": "CREATE TABLE sales_apr2022_01_10 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-04-10');\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "CREATE TABLE sales_apr2022_10_20 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-10') TO ('2022-04-20');\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "CREATE TABLE sales_apr2022_20_30 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-20') TO ('2022-05-01');\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "ALTER TABLE sales_range ATTACH PARTITION sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+    "judged": false
+   },
+   {
+    "step": 157,
+    "expected": "CREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 158,
+    "expected": "CREATE INDEX sales_range_sales_date_idx ON sales_range USING btree (sales_date);\n",
+    "judged": false
+   },
+   {
+    "step": 159,
+    "expected": "INSERT INTO sales_range VALUES (1,  'May',      1000, '2022-01-31');\n",
+    "judged": false
+   },
+   {
+    "step": 160,
+    "expected": "INSERT INTO sales_range VALUES (2,  'Smirnoff', 500,  '2022-02-10');\n",
+    "judged": false
+   },
+   {
+    "step": 161,
+    "expected": "INSERT INTO sales_range VALUES (3,  'Ford',     2000, '2022-04-30');\n",
+    "judged": false
+   },
+   {
+    "step": 162,
+    "expected": "INSERT INTO sales_range VALUES (4,  'Ivanov',   750,  '2022-04-13');\n",
+    "judged": false
+   },
+   {
+    "step": 163,
+    "expected": "INSERT INTO sales_range VALUES (5,  'Deev',     250,  '2022-04-07');\n",
+    "judged": false
+   },
+   {
+    "step": 164,
+    "expected": "INSERT INTO sales_range VALUES (6,  'Poirot',   150,  '2022-02-11');\n",
+    "judged": false
+   },
+   {
+    "step": 165,
+    "expected": "INSERT INTO sales_range VALUES (7,  'Li',       175,  '2022-03-08');\n",
+    "judged": false
+   },
+   {
+    "step": 166,
+    "expected": "INSERT INTO sales_range VALUES (8,  'Ericsson', 185,  '2022-02-23');\n",
+    "judged": false
+   },
+   {
+    "step": 167,
+    "expected": "INSERT INTO sales_range VALUES (9,  'Muller',   250,  '2022-03-11');\n",
+    "judged": false
+   },
+   {
+    "step": 168,
+    "expected": "INSERT INTO sales_range VALUES (10, 'Halder',   350,  '2022-01-28');\n",
+    "judged": false
+   },
+   {
+    "step": 169,
+    "expected": "INSERT INTO sales_range VALUES (11, 'Trump',    380,  '2022-04-06');\n",
+    "judged": false
+   },
+   {
+    "step": 170,
+    "expected": "INSERT INTO sales_range VALUES (12, 'Plato',    350,  '2022-03-19');\n",
+    "judged": false
+   },
+   {
+    "step": 171,
+    "expected": "INSERT INTO sales_range VALUES (13, 'Gandi',    377,  '2022-01-09');\n",
+    "judged": false
+   },
+   {
+    "step": 172,
+    "expected": "INSERT INTO sales_range VALUES (14, 'Smith',    510,  '2022-05-04');\n",
+    "judged": false
+   },
+   {
+    "step": 173,
+    "expected": "SELECT * FROM sales_range;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           1 | May           |         1000 | 01-31-2022\n          10 | Halder        |          350 | 01-28-2022\n          13 | Gandi         |          377 | 01-09-2022\n           2 | Smirnoff      |          500 | 02-10-2022\n           6 | Poirot        |          150 | 02-11-2022\n           8 | Ericsson      |          185 | 02-23-2022\n           7 | Li            |          175 | 03-08-2022\n           9 | Muller        |          250 | 03-11-2022\n          12 | Plato         |          350 | 03-19-2022\n           5 | Deev          |          250 | 04-07-2022\n          11 | Trump         |          380 | 04-06-2022\n           4 | Ivanov        |          750 | 04-13-2022\n           3 | Ford          |         2000 | 04-30-2022\n          14 | Smith         |          510 | 05-04-2022\n(14 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 174,
+    "expected": "SELECT * FROM sales_apr2022;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           5 | Deev          |          250 | 04-07-2022\n          11 | Trump         |          380 | 04-06-2022\n           4 | Ivanov        |          750 | 04-13-2022\n           3 | Ford          |         2000 | 04-30-2022\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 175,
+    "expected": "SELECT * FROM sales_apr2022_01_10;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           5 | Deev          |          250 | 04-07-2022\n          11 | Trump         |          380 | 04-06-2022\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 176,
+    "expected": "SELECT * FROM sales_apr2022_10_20;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           4 | Ivanov        |          750 | 04-13-2022\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 177,
+    "expected": "SELECT * FROM sales_apr2022_20_30;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           3 | Ford          |         2000 | 04-30-2022\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 178,
+    "expected": "ALTER TABLE sales_apr2022 MERGE PARTITIONS (sales_apr2022_01_10, sales_apr2022_10_20, sales_apr2022_20_30) INTO sales_apr_all;\n",
+    "judged": false
+   },
+   {
+    "step": 179,
+    "expected": "SELECT * FROM sales_range;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           1 | May           |         1000 | 01-31-2022\n          10 | Halder        |          350 | 01-28-2022\n          13 | Gandi         |          377 | 01-09-2022\n           2 | Smirnoff      |          500 | 02-10-2022\n           6 | Poirot        |          150 | 02-11-2022\n           8 | Ericsson      |          185 | 02-23-2022\n           7 | Li            |          175 | 03-08-2022\n           9 | Muller        |          250 | 03-11-2022\n          12 | Plato         |          350 | 03-19-2022\n           5 | Deev          |          250 | 04-07-2022\n          11 | Trump         |          380 | 04-06-2022\n           4 | Ivanov        |          750 | 04-13-2022\n           3 | Ford          |         2000 | 04-30-2022\n          14 | Smith         |          510 | 05-04-2022\n(14 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 180,
+    "expected": "SELECT * FROM sales_apr2022;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           5 | Deev          |          250 | 04-07-2022\n          11 | Trump         |          380 | 04-06-2022\n           4 | Ivanov        |          750 | 04-13-2022\n           3 | Ford          |         2000 | 04-30-2022\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 181,
+    "expected": "SELECT * FROM sales_apr_all;\n salesman_id | salesman_name | sales_amount | sales_date \n-------------+---------------+--------------+------------\n           5 | Deev          |          250 | 04-07-2022\n          11 | Trump         |          380 | 04-06-2022\n           4 | Ivanov        |          750 | 04-13-2022\n           3 | Ford          |         2000 | 04-30-2022\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 182,
+    "expected": "DROP TABLE sales_range;\n",
+    "judged": false
+   },
+   {
+    "step": 183,
+    "expected": "--\n-- BY LIST partitioning\n--\n--\n-- Test: specific errors for BY LIST partitioning\n--\nCREATE TABLE sales_list\n(salesman_id INT GENERATED ALWAYS AS IDENTITY,\n salesman_name VARCHAR(30),\n sales_state VARCHAR(20),\n sales_amount INT,\n sales_date DATE)\nPARTITION BY LIST (sales_state);\n",
+    "judged": false
+   },
+   {
+    "step": 184,
+    "expected": "CREATE TABLE sales_nord PARTITION OF sales_list FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki');\n",
+    "judged": false
+   },
+   {
+    "step": 185,
+    "expected": "CREATE TABLE sales_west PARTITION OF sales_list FOR VALUES IN ('Lisbon', 'New York', 'Madrid');\n",
+    "judged": false
+   },
+   {
+    "step": 186,
+    "expected": "CREATE TABLE sales_east PARTITION OF sales_list FOR VALUES IN ('Bejing', 'Delhi', 'Vladivostok');\n",
+    "judged": false
+   },
+   {
+    "step": 187,
+    "expected": "CREATE TABLE sales_central PARTITION OF sales_list FOR VALUES IN ('Warsaw', 'Berlin', 'Kyiv');\n",
+    "judged": false
+   },
+   {
+    "step": 188,
+    "expected": "CREATE TABLE sales_others PARTITION OF sales_list DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 189,
+    "expected": "CREATE TABLE sales_list2 (LIKE sales_list) PARTITION BY LIST (sales_state);\n",
+    "judged": false
+   },
+   {
+    "step": 190,
+    "expected": "CREATE TABLE sales_nord2 PARTITION OF sales_list2 FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki');\n",
+    "judged": false
+   },
+   {
+    "step": 191,
+    "expected": "CREATE TABLE sales_others2 PARTITION OF sales_list2 DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 192,
+    "expected": "CREATE TABLE sales_external (LIKE sales_list);\n",
+    "judged": false
+   },
+   {
+    "step": 193,
+    "expected": "CREATE TABLE sales_external2 (vch VARCHAR(5));\n",
+    "judged": false
+   },
+   {
+    "step": 194,
+    "expected": "-- ERROR:  \"sales_external\" is not a partition\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_east, sales_external) INTO sales_all;\nERROR:  \"sales_external\" is not a partition\n",
+    "judged": false
+   },
+   {
+    "step": 195,
+    "expected": "-- ERROR:  \"sales_external2\" is not a partition\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_east, sales_external2) INTO sales_all;\nERROR:  \"sales_external2\" is not a partition\n",
+    "judged": false
+   },
+   {
+    "step": 196,
+    "expected": "-- ERROR:  relation \"sales_nord2\" is not a partition of relation \"sales_list\"\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_nord2, sales_east) INTO sales_all;\nERROR:  relation \"sales_nord2\" is not a partition of relation \"sales_list\"\n",
+    "judged": false
+   },
+   {
+    "step": 197,
+    "expected": "DROP TABLE sales_external2;\n",
+    "judged": false
+   },
+   {
+    "step": 198,
+    "expected": "DROP TABLE sales_external;\n",
+    "judged": false
+   },
+   {
+    "step": 199,
+    "expected": "DROP TABLE sales_list2;\n",
+    "judged": false
+   },
+   {
+    "step": 200,
+    "expected": "DROP TABLE sales_list;\n",
+    "judged": false
+   },
+   {
+    "step": 201,
+    "expected": "--\n-- Test: BY LIST partitioning, MERGE PARTITIONS with data\n--\nCREATE TABLE sales_list\n(salesman_id INT GENERATED ALWAYS AS IDENTITY,\n salesman_name VARCHAR(30),\n sales_state VARCHAR(20),\n sales_amount INT,\n sales_date DATE)\nPARTITION BY LIST (sales_state);\n",
+    "judged": false
+   },
+   {
+    "step": 202,
+    "expected": "CREATE INDEX sales_list_salesman_name_idx ON sales_list USING btree (salesman_name);\n",
+    "judged": false
+   },
+   {
+    "step": 203,
+    "expected": "CREATE INDEX sales_list_sales_state_idx ON sales_list USING btree (sales_state);\n",
+    "judged": false
+   },
+   {
+    "step": 204,
+    "expected": "CREATE TABLE sales_nord PARTITION OF sales_list FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki');\n",
+    "judged": false
+   },
+   {
+    "step": 205,
+    "expected": "CREATE TABLE sales_west PARTITION OF sales_list FOR VALUES IN ('Lisbon', 'New York', 'Madrid');\n",
+    "judged": false
+   },
+   {
+    "step": 206,
+    "expected": "CREATE TABLE sales_east PARTITION OF sales_list FOR VALUES IN ('Bejing', 'Delhi', 'Vladivostok');\n",
+    "judged": false
+   },
+   {
+    "step": 207,
+    "expected": "CREATE TABLE sales_central PARTITION OF sales_list FOR VALUES IN ('Warsaw', 'Berlin', 'Kyiv');\n",
+    "judged": false
+   },
+   {
+    "step": 208,
+    "expected": "CREATE TABLE sales_others PARTITION OF sales_list DEFAULT;\n",
+    "judged": false
+   },
+   {
+    "step": 209,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Trump',    'Bejing',         1000, '2022-03-01');\n",
+    "judged": false
+   },
+   {
+    "step": 210,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Smirnoff', 'New York',        500, '2022-03-03');\n",
+    "judged": false
+   },
+   {
+    "step": 211,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Ford',     'St. Petersburg', 2000, '2022-03-05');\n",
+    "judged": false
+   },
+   {
+    "step": 212,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Ivanov',   'Warsaw',          750, '2022-03-04');\n",
+    "judged": false
+   },
+   {
+    "step": 213,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Deev',     'Lisbon',          250, '2022-03-07');\n",
+    "judged": false
+   },
+   {
+    "step": 214,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Poirot',   'Berlin',         1000, '2022-03-01');\n",
+    "judged": false
+   },
+   {
+    "step": 215,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('May',      'Helsinki',       1200, '2022-03-06');\n",
+    "judged": false
+   },
+   {
+    "step": 216,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Li',       'Vladivostok',    1150, '2022-03-09');\n",
+    "judged": false
+   },
+   {
+    "step": 217,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('May',      'Helsinki',       1200, '2022-03-11');\n",
+    "judged": false
+   },
+   {
+    "step": 218,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Halder',   'Oslo',            800, '2022-03-02');\n",
+    "judged": false
+   },
+   {
+    "step": 219,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Muller',   'Madrid',          650, '2022-03-05');\n",
+    "judged": false
+   },
+   {
+    "step": 220,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Smith',    'Kyiv',            350, '2022-03-10');\n",
+    "judged": false
+   },
+   {
+    "step": 221,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Gandi',    'Warsaw',          150, '2022-03-08');\n",
+    "judged": false
+   },
+   {
+    "step": 222,
+    "expected": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Plato',    'Lisbon',          950, '2022-03-05');\n",
+    "judged": false
+   },
+   {
+    "step": 223,
+    "expected": "-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_list'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n      oid      | relkind | inhdetachpending |                     pg_get_expr                      \n---------------+---------+------------------+------------------------------------------------------\n sales_central | r       | f                | FOR VALUES IN ('Warsaw', 'Berlin', 'Kyiv')\n sales_east    | r       | f                | FOR VALUES IN ('Bejing', 'Delhi', 'Vladivostok')\n sales_nord    | r       | f                | FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki')\n sales_west    | r       | f                | FOR VALUES IN ('Lisbon', 'New York', 'Madrid')\n sales_others  | r       | f                | DEFAULT\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 224,
+    "expected": "ALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_east, sales_central) INTO sales_all;\n",
+    "judged": false
+   },
+   {
+    "step": 225,
+    "expected": "-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_list'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n     oid      | relkind | inhdetachpending |                                                 pg_get_expr                                                  \n--------------+---------+------------------+--------------------------------------------------------------------------------------------------------------\n sales_all    | r       | f                | FOR VALUES IN ('Lisbon', 'New York', 'Madrid', 'Bejing', 'Delhi', 'Vladivostok', 'Warsaw', 'Berlin', 'Kyiv')\n sales_nord   | r       | f                | FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki')\n sales_others | r       | f                | DEFAULT\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 226,
+    "expected": "SELECT * FROM sales_list;\n salesman_id | salesman_name |  sales_state   | sales_amount | sales_date \n-------------+---------------+----------------+--------------+------------\n           2 | Smirnoff      | New York       |          500 | 03-03-2022\n           5 | Deev          | Lisbon         |          250 | 03-07-2022\n          11 | Muller        | Madrid         |          650 | 03-05-2022\n          14 | Plato         | Lisbon         |          950 | 03-05-2022\n           1 | Trump         | Bejing         |         1000 | 03-01-2022\n           8 | Li            | Vladivostok    |         1150 | 03-09-2022\n           4 | Ivanov        | Warsaw         |          750 | 03-04-2022\n           6 | Poirot        | Berlin         |         1000 | 03-01-2022\n          12 | Smith         | Kyiv           |          350 | 03-10-2022\n          13 | Gandi         | Warsaw         |          150 | 03-08-2022\n           3 | Ford          | St. Petersburg |         2000 | 03-05-2022\n           7 | May           | Helsinki       |         1200 | 03-06-2022\n           9 | May           | Helsinki       |         1200 | 03-11-2022\n          10 | Halder        | Oslo           |          800 | 03-02-2022\n(14 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 227,
+    "expected": "SELECT * FROM sales_nord;\n salesman_id | salesman_name |  sales_state   | sales_amount | sales_date \n-------------+---------------+----------------+--------------+------------\n           3 | Ford          | St. Petersburg |         2000 | 03-05-2022\n           7 | May           | Helsinki       |         1200 | 03-06-2022\n           9 | May           | Helsinki       |         1200 | 03-11-2022\n          10 | Halder        | Oslo           |          800 | 03-02-2022\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 228,
+    "expected": "SELECT * FROM sales_all;\n salesman_id | salesman_name | sales_state | sales_amount | sales_date \n-------------+---------------+-------------+--------------+------------\n           2 | Smirnoff      | New York    |          500 | 03-03-2022\n           5 | Deev          | Lisbon      |          250 | 03-07-2022\n          11 | Muller        | Madrid      |          650 | 03-05-2022\n          14 | Plato         | Lisbon      |          950 | 03-05-2022\n           1 | Trump         | Bejing      |         1000 | 03-01-2022\n           8 | Li            | Vladivostok |         1150 | 03-09-2022\n           4 | Ivanov        | Warsaw      |          750 | 03-04-2022\n           6 | Poirot        | Berlin      |         1000 | 03-01-2022\n          12 | Smith         | Kyiv        |          350 | 03-10-2022\n          13 | Gandi         | Warsaw      |          150 | 03-08-2022\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 229,
+    "expected": "-- Use indexscan for testing indexes after merging partitions\nSET enable_seqscan = OFF;\n",
+    "judged": false
+   },
+   {
+    "step": 230,
+    "expected": "SELECT * FROM sales_all WHERE sales_state = 'Warsaw';\n salesman_id | salesman_name | sales_state | sales_amount | sales_date \n-------------+---------------+-------------+--------------+------------\n           4 | Ivanov        | Warsaw      |          750 | 03-04-2022\n          13 | Gandi         | Warsaw      |          150 | 03-08-2022\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 231,
+    "expected": "SELECT * FROM sales_list WHERE sales_state = 'Warsaw';\n salesman_id | salesman_name | sales_state | sales_amount | sales_date \n-------------+---------------+-------------+--------------+------------\n           4 | Ivanov        | Warsaw      |          750 | 03-04-2022\n          13 | Gandi         | Warsaw      |          150 | 03-08-2022\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 232,
+    "expected": "SELECT * FROM sales_list WHERE salesman_name = 'Ivanov';\n salesman_id | salesman_name | sales_state | sales_amount | sales_date \n-------------+---------------+-------------+--------------+------------\n           4 | Ivanov        | Warsaw      |          750 | 03-04-2022\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 233,
+    "expected": "RESET enable_seqscan;\n",
+    "judged": false
+   },
+   {
+    "step": 234,
+    "expected": "DROP TABLE sales_list;\n",
+    "judged": false
+   },
+   {
+    "step": 235,
+    "expected": "--\n-- Try to MERGE partitions of another table.\n--\nCREATE TABLE t1 (i int, a int, b int, c int) PARTITION BY RANGE (a, b);\n",
+    "judged": false
+   },
+   {
+    "step": 236,
+    "expected": "CREATE TABLE t1p1 PARTITION OF t1 FOR VALUES FROM (1, 1) TO (1, 2);\n",
+    "judged": false
+   },
+   {
+    "step": 237,
+    "expected": "CREATE TABLE t2 (i int, t text) PARTITION BY RANGE (t);\n",
+    "judged": false
+   },
+   {
+    "step": 238,
+    "expected": "CREATE TABLE t2pa PARTITION OF t2 FOR VALUES FROM ('A') TO ('C');\n",
+    "judged": false
+   },
+   {
+    "step": 239,
+    "expected": "CREATE TABLE t3 (i int, t text);\n",
+    "judged": false
+   },
+   {
+    "step": 240,
+    "expected": "-- ERROR:  relation \"t1p1\" is not a partition of relation \"t2\"\nALTER TABLE t2 MERGE PARTITIONS (t1p1, t2pa) INTO t2p;\nERROR:  relation \"t1p1\" is not a partition of relation \"t2\"\n",
+    "judged": false
+   },
+   {
+    "step": 241,
+    "expected": "-- ERROR:  \"t3\" is not a partition\nALTER TABLE t2 MERGE PARTITIONS (t2pa, t3) INTO t2p;\nERROR:  \"t3\" is not a partition\n",
+    "judged": false
+   },
+   {
+    "step": 242,
+    "expected": "DROP TABLE t3;\n",
+    "judged": false
+   },
+   {
+    "step": 243,
+    "expected": "DROP TABLE t2;\n",
+    "judged": false
+   },
+   {
+    "step": 244,
+    "expected": "DROP TABLE t1;\n",
+    "judged": false
+   },
+   {
+    "step": 245,
+    "expected": "--\n-- Try to MERGE partitions of temporary table.\n--\nCREATE TEMP TABLE t (i int) PARTITION BY RANGE (i);\n",
+    "judged": true
+   },
+   {
+    "step": 246,
+    "expected": "CREATE TEMP TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+    "judged": true
+   },
+   {
+    "step": 247,
+    "expected": "CREATE TEMP TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+    "judged": true
+   },
+   {
+    "step": 248,
+    "expected": "SELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n  oid   |        pg_get_expr         | relpersistence \n--------+----------------------------+----------------\n tp_0_1 | FOR VALUES FROM (0) TO (1) | t\n tp_1_2 | FOR VALUES FROM (1) TO (2) | t\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 249,
+    "expected": "ALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO tp_0_2;\n",
+    "judged": true
+   },
+   {
+    "step": 250,
+    "expected": "-- Partition should be temporary.\nSELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n  oid   |        pg_get_expr         | relpersistence \n--------+----------------------------+----------------\n tp_0_2 | FOR VALUES FROM (0) TO (2) | t\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 251,
+    "expected": "DROP TABLE t;\n",
+    "judged": true
+   },
+   {
+    "step": 252,
+    "expected": "--\n-- Check the partition index name if the partition name is the same as one\n-- of the merged partitions.\n--\nCREATE TABLE t (i int, PRIMARY KEY(i)) PARTITION BY RANGE (i);\n",
+    "judged": false
+   },
+   {
+    "step": 253,
+    "expected": "CREATE TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+    "judged": false
+   },
+   {
+    "step": 254,
+    "expected": "CREATE TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+    "judged": false
+   },
+   {
+    "step": 255,
+    "expected": "CREATE INDEX tidx ON t(i);\n",
+    "judged": false
+   },
+   {
+    "step": 256,
+    "expected": "ALTER TABLE t MERGE PARTITIONS (tp_1_2, tp_0_1) INTO tp_1_2;\n",
+    "judged": false
+   },
+   {
+    "step": 257,
+    "expected": "-- Indexname values should be 'tp_1_2_pkey' and 'tp_1_2_i_idx'.\n-- Not-null constraint name should be 'tp_1_2_i_not_null'.\n\\d+ tp_1_2\n                          Table \"partitions_merge_schema.tp_1_2\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n i      | integer |           | not null |         | plain   |              | \nPartition of: t FOR VALUES FROM (0) TO (2)\nPartition constraint: ((i IS NOT NULL) AND (i >= 0) AND (i < 2))\nIndexes:\n    \"tp_1_2_pkey\" PRIMARY KEY, btree (i)\n    \"tp_1_2_i_idx\" btree (i)\nNot-null constraints:\n    \"tp_1_2_i_not_null\" NOT NULL \"i\"\n\n",
+    "judged": false
+   },
+   {
+    "step": 258,
+    "expected": "DROP TABLE t;\n",
+    "judged": false
+   },
+   {
+    "step": 259,
+    "expected": "--\n-- Try mixing permanent and temporary partitions.\n--\nSET search_path = partitions_merge_schema, pg_temp, public;\n",
+    "judged": true
+   },
+   {
+    "step": 260,
+    "expected": "CREATE TABLE t (i int) PARTITION BY RANGE (i);\n",
+    "judged": true
+   },
+   {
+    "step": 261,
+    "expected": "CREATE TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+    "judged": true
+   },
+   {
+    "step": 262,
+    "expected": "CREATE TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+    "judged": true
+   },
+   {
+    "step": 263,
+    "expected": "SELECT c.oid::pg_catalog.regclass, c.relpersistence FROM pg_catalog.pg_class c WHERE c.oid = 't'::regclass;\n oid | relpersistence \n-----+----------------\n t   | p\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 264,
+    "expected": "SELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n  oid   |        pg_get_expr         | relpersistence \n--------+----------------------------+----------------\n tp_0_1 | FOR VALUES FROM (0) TO (1) | p\n tp_1_2 | FOR VALUES FROM (1) TO (2) | p\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 265,
+    "expected": "SET search_path = pg_temp, partitions_merge_schema, public;\n",
+    "judged": true
+   },
+   {
+    "step": 266,
+    "expected": "-- Can't merge persistent partitions into a temporary partition\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO tp_0_2;\nERROR:  cannot create a temporary relation as partition of permanent relation \"t\"\n",
+    "judged": true
+   },
+   {
+    "step": 267,
+    "expected": "SET search_path = partitions_merge_schema, public;\n",
+    "judged": true
+   },
+   {
+    "step": 268,
+    "expected": "-- Can't merge persistent partitions into a temporary partition\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO pg_temp.tp_0_2;\nERROR:  cannot create a temporary relation as partition of permanent relation \"t\"\n",
+    "judged": true
+   },
+   {
+    "step": 269,
+    "expected": "DROP TABLE t;\n",
+    "judged": true
+   },
+   {
+    "step": 270,
+    "expected": "SET search_path = pg_temp, partitions_merge_schema, public;\n",
+    "judged": true
+   },
+   {
+    "step": 271,
+    "expected": "BEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 272,
+    "expected": "CREATE TABLE t (i int) PARTITION BY RANGE (i);\n",
+    "judged": true
+   },
+   {
+    "step": 273,
+    "expected": "CREATE TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+    "judged": true
+   },
+   {
+    "step": 274,
+    "expected": "CREATE TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+    "judged": true
+   },
+   {
+    "step": 275,
+    "expected": "SELECT c.oid::pg_catalog.regclass, c.relpersistence FROM pg_catalog.pg_class c WHERE c.oid = 't'::regclass;\n oid | relpersistence \n-----+----------------\n t   | t\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 276,
+    "expected": "SELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n  oid   |        pg_get_expr         | relpersistence \n--------+----------------------------+----------------\n tp_0_1 | FOR VALUES FROM (0) TO (1) | t\n tp_1_2 | FOR VALUES FROM (1) TO (2) | t\n(2 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 277,
+    "expected": "SET search_path = partitions_merge_schema, pg_temp, public;\n",
+    "judged": true
+   },
+   {
+    "step": 278,
+    "expected": "-- Can't merge temporary partitions into a persistent partition\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO tp_0_2;\n",
+    "judged": true
+   },
+   {
+    "step": 279,
+    "expected": "ROLLBACK;\n",
+    "judged": true
+   },
+   {
+    "step": 280,
+    "expected": "RESET search_path;\n",
+    "judged": true
+   },
+   {
+    "step": 281,
+    "expected": "--\nDROP SCHEMA partitions_merge_schema;\n",
+    "judged": false
+   },
+   {
+    "step": 282,
+    "expected": "DROP SCHEMA partitions_merge_schema2;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "fcf80c5d5f0f3787e70fca8fd029d2e08a923f91",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- PARTITIONS_MERGE\n-- Tests for \"ALTER TABLE ... MERGE PARTITIONS ...\" command\n--\n\nCREATE SCHEMA partitions_merge_schema;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "CREATE SCHEMA partitions_merge_schema2;\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SET search_path = partitions_merge_schema, public;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n--\n-- BY RANGE partitioning\n--\n\n--\n-- Test for error codes\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "offset": 9
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE TABLE sales_dec2021 PARTITION OF sales_range FOR VALUES FROM ('2021-12-01') TO ('2021-12-31');\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nCREATE TABLE sales_apr2022 (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "CREATE TABLE sales_apr_1 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-04-15');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "CREATE TABLE sales_apr_2 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-15') TO ('2022-05-01');\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "ALTER TABLE sales_range ATTACH PARTITION sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nCREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+   "offset": 27
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\n-- ERROR:  partition with name \"sales_feb2022\" is already used\nALTER TABLE sales_range MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_feb2022) INTO sales_feb_mar_apr2022;\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "-- ERROR:  \"sales_apr2022\" is not a table\nALTER TABLE sales_range MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_apr2022) INTO sales_feb_mar_apr2022;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "-- ERROR:  lower bound of partition \"sales_mar2022\" conflicts with upper bound of previous partition \"sales_jan2022\"\n-- (space between sections sales_jan2022 and sales_mar2022)\nALTER TABLE sales_range MERGE PARTITIONS (sales_jan2022, sales_mar2022) INTO sales_jan_mar2022;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "-- ERROR:  lower bound of partition \"sales_jan2022\" conflicts with upper bound of previous partition \"sales_dec2021\"\n-- (space between sections sales_dec2021 and sales_jan2022)\nALTER TABLE sales_range MERGE PARTITIONS (sales_dec2021, sales_jan2022, sales_feb2022) INTO sales_dec_jan_feb2022;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- NO ERROR: test for custom partitions order, source partitions not in the search_path\nSET search_path = partitions_merge_schema2, public;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "ALTER TABLE partitions_merge_schema.sales_range MERGE PARTITIONS (\n  partitions_merge_schema.sales_feb2022,\n  partitions_merge_schema.sales_mar2022,\n  partitions_merge_schema.sales_jan2022) INTO sales_jan_feb_mar2022;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "SET search_path = partitions_merge_schema, public;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\nDROP TABLE sales_range;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n--\n-- Add rows into partitioned table, then merge partitions\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "CREATE TABLE sales_apr2022 PARTITION OF sales_range FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "CREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "CREATE INDEX sales_range_sales_date_idx ON sales_range USING btree (sales_date);\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nINSERT INTO sales_range VALUES (1,  'May',      1000, '2022-01-31');\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "INSERT INTO sales_range VALUES (2,  'Smirnoff', 500,  '2022-02-10');\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "INSERT INTO sales_range VALUES (3,  'Ford',     2000, '2022-04-30');\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "INSERT INTO sales_range VALUES (4,  'Ivanov',   750,  '2022-04-13');\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "INSERT INTO sales_range VALUES (5,  'Deev',     250,  '2022-04-07');\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "INSERT INTO sales_range VALUES (6,  'Poirot',   150,  '2022-02-11');\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "INSERT INTO sales_range VALUES (7,  'Li',       175,  '2022-03-08');\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "INSERT INTO sales_range VALUES (8,  'Ericsson', 185,  '2022-02-23');\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "INSERT INTO sales_range VALUES (9,  'Muller',   250,  '2022-03-11');\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "INSERT INTO sales_range VALUES (10, 'Halder',   350,  '2022-01-28');\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "INSERT INTO sales_range VALUES (11, 'Trump',    380,  '2022-04-06');\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "INSERT INTO sales_range VALUES (12, 'Plato',    350,  '2022-03-19');\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "INSERT INTO sales_range VALUES (13, 'Gandi',    377,  '2022-01-09');\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "INSERT INTO sales_range VALUES (14, 'Smith',    510,  '2022-05-04');\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\nSELECT pg_catalog.pg_get_partkeydef('sales_range'::regclass);\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- check schema-qualified name of the new partition\nALTER TABLE sales_range MERGE PARTITIONS (sales_feb2022, sales_mar2022, sales_apr2022) INTO partitions_merge_schema2.sales_feb_mar_apr2022;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nSELECT * FROM pg_indexes WHERE tablename = 'sales_feb_mar_apr2022' and schemaname = 'partitions_merge_schema2';\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nSELECT * FROM sales_range;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "SELECT * FROM sales_jan2022;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "SELECT * FROM partitions_merge_schema2.sales_feb_mar_apr2022;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "SELECT * FROM sales_others;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\n-- Use indexscan for testing indexes\nSET enable_seqscan = OFF;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nSELECT * FROM partitions_merge_schema2.sales_feb_mar_apr2022 where sales_date > '2022-01-01';\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nRESET enable_seqscan;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nDROP TABLE sales_range;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n--\n-- Merge some partitions into DEFAULT partition\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "CREATE TABLE sales_apr2022 PARTITION OF sales_range FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "CREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "CREATE INDEX sales_range_sales_date_idx ON sales_range USING btree (sales_date);\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nINSERT INTO sales_range VALUES (1,  'May',      1000, '2022-01-31');\n",
+   "offset": 125
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "INSERT INTO sales_range VALUES (2,  'Smirnoff', 500,  '2022-02-10');\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "INSERT INTO sales_range VALUES (3,  'Ford',     2000, '2022-04-30');\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "INSERT INTO sales_range VALUES (4,  'Ivanov',   750,  '2022-04-13');\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "INSERT INTO sales_range VALUES (5,  'Deev',     250,  '2022-04-07');\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "INSERT INTO sales_range VALUES (6,  'Poirot',   150,  '2022-02-11');\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "INSERT INTO sales_range VALUES (7,  'Li',       175,  '2022-03-08');\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "INSERT INTO sales_range VALUES (8,  'Ericsson', 185,  '2022-02-23');\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "INSERT INTO sales_range VALUES (9,  'Muller',   250,  '2022-03-11');\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "INSERT INTO sales_range VALUES (10, 'Halder',   350,  '2022-01-28');\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "INSERT INTO sales_range VALUES (11, 'Trump',    380,  '2022-04-06');\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "INSERT INTO sales_range VALUES (12, 'Plato',    350,  '2022-03-19');\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "INSERT INTO sales_range VALUES (13, 'Gandi',    377,  '2022-01-09');\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "INSERT INTO sales_range VALUES (14, 'Smith',    510,  '2022-05-04');\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n-- Merge partitions (include DEFAULT partition) into partition with the same\n-- name\nALTER TABLE sales_range MERGE PARTITIONS (sales_jan2022, sales_mar2022, sales_others) INTO sales_others;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\nselect * from sales_others;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_range'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\nDROP TABLE sales_range;\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\n--\n-- Test for:\n--   * composite partition key;\n--   * GENERATED column;\n--   * column with DEFAULT value.\n--\nCREATE TABLE sales_date (salesman_name VARCHAR(30), sales_year INT, sales_month INT, sales_day INT,\n  sales_date VARCHAR(10) GENERATED ALWAYS AS\n    (LPAD(sales_year::text, 4, '0') || '.' || LPAD(sales_month::text, 2, '0') || '.' || LPAD(sales_day::text, 2, '0')) STORED,\n  sales_department VARCHAR(30) DEFAULT 'Sales department')\n  PARTITION BY RANGE (sales_year, sales_month, sales_day);\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "\nCREATE TABLE sales_dec2022 PARTITION OF sales_date FOR VALUES FROM (2021, 12, 1) TO (2022, 1, 1);\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "CREATE TABLE sales_jan2022 PARTITION OF sales_date FOR VALUES FROM (2022, 1, 1) TO (2022, 2, 1);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "CREATE TABLE sales_feb2022 PARTITION OF sales_date FOR VALUES FROM (2022, 2, 1) TO (2022, 3, 1);\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "CREATE TABLE sales_other PARTITION OF sales_date FOR VALUES FROM (2022, 3, 1) TO (MAXVALUE, MAXVALUE, MAXVALUE);\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\nINSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2021, 12, 7);\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2021, 12, 8);\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager3', 2022, 1, 1);\n",
+   "offset": 174
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2022, 2, 4);\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2022, 1, 2);\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager3', 2022, 2, 1);\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2022, 3, 3);\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2022, 3, 4);\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager3', 2022, 5, 1);\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "\nSELECT * FROM sales_date;\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "SELECT * FROM sales_dec2022;\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "SELECT * FROM sales_jan2022;\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "SELECT * FROM sales_feb2022;\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "SELECT * FROM sales_other;\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nALTER TABLE sales_date MERGE PARTITIONS (sales_jan2022, sales_feb2022) INTO sales_jan_feb2022;\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\nINSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager1', 2022, 1, 10);\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "INSERT INTO sales_date(salesman_name, sales_year, sales_month, sales_day) VALUES ('Manager2', 2022, 2, 10);\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "\nSELECT * FROM sales_date;\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "SELECT * FROM sales_dec2022;\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "SELECT * FROM sales_jan_feb2022;\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "SELECT * FROM sales_other;\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "\nDROP TABLE sales_date;\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "\n--\n-- Test: merge partitions of partitioned table with triggers\n--\nCREATE TABLE salesmans(salesman_id INT PRIMARY KEY, salesman_name VARCHAR(30)) PARTITION BY RANGE (salesman_id);\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\nCREATE TABLE salesmans01_10 PARTITION OF salesmans FOR VALUES FROM (1) TO (10);\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "CREATE TABLE salesmans10_20 PARTITION OF salesmans FOR VALUES FROM (10) TO (20);\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "CREATE TABLE salesmans20_30 PARTITION OF salesmans FOR VALUES FROM (20) TO (30);\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "CREATE TABLE salesmans30_40 PARTITION OF salesmans FOR VALUES FROM (30) TO (40);\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "\nINSERT INTO salesmans VALUES (1,  'Poirot');\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "\nCREATE OR REPLACE FUNCTION after_insert_row_trigger() RETURNS trigger LANGUAGE 'plpgsql' AS $BODY$\nBEGIN\n\tRAISE NOTICE 'trigger(%) called: action = %, when = %, level = %', TG_ARGV[0], TG_OP, TG_WHEN, TG_LEVEL;\n    RETURN NULL;\nEND;\n$BODY$;\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "\nCREATE TRIGGER salesmans_after_insert_statement_trigger\n    AFTER INSERT\n    ON salesmans\n    FOR EACH STATEMENT\n    EXECUTE PROCEDURE after_insert_row_trigger('salesmans');\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\nCREATE TRIGGER salesmans_after_insert_row_trigger\n    AFTER INSERT\n    ON salesmans\n    FOR EACH ROW\n    EXECUTE PROCEDURE after_insert_row_trigger('salesmans');\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "\n-- 2 triggers should fire here (row + statement):\nINSERT INTO salesmans VALUES (10, 'May');\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "-- 1 trigger should fire here (row):\nINSERT INTO salesmans10_20 VALUES (19, 'Ivanov');\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\nALTER TABLE salesmans MERGE PARTITIONS (salesmans10_20, salesmans20_30, salesmans30_40) INTO salesmans10_40;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "\n-- 2 triggers should fire here (row + statement):\nINSERT INTO salesmans VALUES (20, 'Smirnoff');\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "-- 1 trigger should fire here (row):\nINSERT INTO salesmans10_40 VALUES (30, 'Ford');\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "\nSELECT * FROM salesmans01_10;\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "SELECT * FROM salesmans10_40;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\nDROP TABLE salesmans;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "DROP FUNCTION after_insert_row_trigger();\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\n--\n-- Test: merge partitions with deleted columns\n--\nCREATE TABLE salesmans(salesman_id INT PRIMARY KEY, salesman_name VARCHAR(30)) PARTITION BY RANGE (salesman_id);\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "\nCREATE TABLE salesmans01_10 PARTITION OF salesmans FOR VALUES FROM (1) TO (10);\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "-- Create partitions with some deleted columns:\nCREATE TABLE salesmans10_20(d1 VARCHAR(30), salesman_id INT PRIMARY KEY, salesman_name VARCHAR(30));\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "CREATE TABLE salesmans20_30(salesman_id INT PRIMARY KEY, d2 INT,  salesman_name VARCHAR(30));\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "CREATE TABLE salesmans30_40(salesman_id INT PRIMARY KEY, d3 DATE, salesman_name VARCHAR(30));\n",
+   "offset": 258
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "\nINSERT INTO salesmans10_20 VALUES ('dummy value 1', 19, 'Ivanov');\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "INSERT INTO salesmans20_30 VALUES (20, 101, 'Smirnoff');\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "INSERT INTO salesmans30_40 VALUES (31, now(), 'Popov');\n",
+   "offset": 262
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\nALTER TABLE salesmans10_20 DROP COLUMN d1;\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "ALTER TABLE salesmans20_30 DROP COLUMN d2;\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "ALTER TABLE salesmans30_40 DROP COLUMN d3;\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "\nALTER TABLE salesmans ATTACH PARTITION salesmans10_20 FOR VALUES FROM (10) TO (20);\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "ALTER TABLE salesmans ATTACH PARTITION salesmans20_30 FOR VALUES FROM (20) TO (30);\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "ALTER TABLE salesmans ATTACH PARTITION salesmans30_40 FOR VALUES FROM (30) TO (40);\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "\nINSERT INTO salesmans VALUES (1, 'Poirot');\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "INSERT INTO salesmans VALUES (10, 'May');\n",
+   "offset": 273
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "INSERT INTO salesmans VALUES (30, 'Ford');\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "\nALTER TABLE salesmans MERGE PARTITIONS (salesmans10_20, salesmans20_30, salesmans30_40) INTO salesmans10_40;\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\nselect * from salesmans;\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "select * from salesmans01_10;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "select * from salesmans10_40;\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "\nDROP TABLE salesmans;\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "\n--\n-- Test: merge sub-partitions\n--\nCREATE TABLE sales_range (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "CREATE TABLE sales_jan2022 PARTITION OF sales_range FOR VALUES FROM ('2022-01-01') TO ('2022-02-01');\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "CREATE TABLE sales_feb2022 PARTITION OF sales_range FOR VALUES FROM ('2022-02-01') TO ('2022-03-01');\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "CREATE TABLE sales_mar2022 PARTITION OF sales_range FOR VALUES FROM ('2022-03-01') TO ('2022-04-01');\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "\nCREATE TABLE sales_apr2022 (salesman_id INT, salesman_name VARCHAR(30), sales_amount INT, sales_date DATE) PARTITION BY RANGE (sales_date);\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "CREATE TABLE sales_apr2022_01_10 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-04-10');\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "CREATE TABLE sales_apr2022_10_20 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-10') TO ('2022-04-20');\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "CREATE TABLE sales_apr2022_20_30 PARTITION OF sales_apr2022 FOR VALUES FROM ('2022-04-20') TO ('2022-05-01');\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "ALTER TABLE sales_range ATTACH PARTITION sales_apr2022 FOR VALUES FROM ('2022-04-01') TO ('2022-05-01');\n",
+   "offset": 296
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "\nCREATE TABLE sales_others PARTITION OF sales_range DEFAULT;\n",
+   "offset": 297
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "\nCREATE INDEX sales_range_sales_date_idx ON sales_range USING btree (sales_date);\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "\nINSERT INTO sales_range VALUES (1,  'May',      1000, '2022-01-31');\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "INSERT INTO sales_range VALUES (2,  'Smirnoff', 500,  '2022-02-10');\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "INSERT INTO sales_range VALUES (3,  'Ford',     2000, '2022-04-30');\n",
+   "offset": 304
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "INSERT INTO sales_range VALUES (4,  'Ivanov',   750,  '2022-04-13');\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "INSERT INTO sales_range VALUES (5,  'Deev',     250,  '2022-04-07');\n",
+   "offset": 306
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "INSERT INTO sales_range VALUES (6,  'Poirot',   150,  '2022-02-11');\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "INSERT INTO sales_range VALUES (7,  'Li',       175,  '2022-03-08');\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "INSERT INTO sales_range VALUES (8,  'Ericsson', 185,  '2022-02-23');\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "INSERT INTO sales_range VALUES (9,  'Muller',   250,  '2022-03-11');\n",
+   "offset": 310
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "INSERT INTO sales_range VALUES (10, 'Halder',   350,  '2022-01-28');\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "INSERT INTO sales_range VALUES (11, 'Trump',    380,  '2022-04-06');\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "INSERT INTO sales_range VALUES (12, 'Plato',    350,  '2022-03-19');\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "INSERT INTO sales_range VALUES (13, 'Gandi',    377,  '2022-01-09');\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "INSERT INTO sales_range VALUES (14, 'Smith',    510,  '2022-05-04');\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "\nSELECT * FROM sales_range;\n",
+   "offset": 316
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "SELECT * FROM sales_apr2022;\n",
+   "offset": 318
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "SELECT * FROM sales_apr2022_01_10;\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "SELECT * FROM sales_apr2022_10_20;\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "SELECT * FROM sales_apr2022_20_30;\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "\nALTER TABLE sales_apr2022 MERGE PARTITIONS (sales_apr2022_01_10, sales_apr2022_10_20, sales_apr2022_20_30) INTO sales_apr_all;\n",
+   "offset": 322
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "\nSELECT * FROM sales_range;\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "SELECT * FROM sales_apr2022;\n",
+   "offset": 326
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "SELECT * FROM sales_apr_all;\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "\nDROP TABLE sales_range;\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "\n--\n-- BY LIST partitioning\n--\n\n--\n-- Test: specific errors for BY LIST partitioning\n--\nCREATE TABLE sales_list\n(salesman_id INT GENERATED ALWAYS AS IDENTITY,\n salesman_name VARCHAR(30),\n sales_state VARCHAR(20),\n sales_amount INT,\n sales_date DATE)\nPARTITION BY LIST (sales_state);\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "CREATE TABLE sales_nord PARTITION OF sales_list FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki');\n",
+   "offset": 345
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "CREATE TABLE sales_west PARTITION OF sales_list FOR VALUES IN ('Lisbon', 'New York', 'Madrid');\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "CREATE TABLE sales_east PARTITION OF sales_list FOR VALUES IN ('Bejing', 'Delhi', 'Vladivostok');\n",
+   "offset": 347
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "CREATE TABLE sales_central PARTITION OF sales_list FOR VALUES IN ('Warsaw', 'Berlin', 'Kyiv');\n",
+   "offset": 348
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "CREATE TABLE sales_others PARTITION OF sales_list DEFAULT;\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "\n\nCREATE TABLE sales_list2 (LIKE sales_list) PARTITION BY LIST (sales_state);\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "CREATE TABLE sales_nord2 PARTITION OF sales_list2 FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki');\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "CREATE TABLE sales_others2 PARTITION OF sales_list2 DEFAULT;\n",
+   "offset": 354
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "\n\nCREATE TABLE sales_external (LIKE sales_list);\n",
+   "offset": 355
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "CREATE TABLE sales_external2 (vch VARCHAR(5));\n",
+   "offset": 358
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "\n-- ERROR:  \"sales_external\" is not a partition\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_east, sales_external) INTO sales_all;\n",
+   "offset": 359
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "-- ERROR:  \"sales_external2\" is not a partition\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_east, sales_external2) INTO sales_all;\n",
+   "offset": 362
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "-- ERROR:  relation \"sales_nord2\" is not a partition of relation \"sales_list\"\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_nord2, sales_east) INTO sales_all;\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "\nDROP TABLE sales_external2;\n",
+   "offset": 366
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "DROP TABLE sales_external;\n",
+   "offset": 368
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "DROP TABLE sales_list2;\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "DROP TABLE sales_list;\n",
+   "offset": 370
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "\n--\n-- Test: BY LIST partitioning, MERGE PARTITIONS with data\n--\nCREATE TABLE sales_list\n(salesman_id INT GENERATED ALWAYS AS IDENTITY,\n salesman_name VARCHAR(30),\n sales_state VARCHAR(20),\n sales_amount INT,\n sales_date DATE)\nPARTITION BY LIST (sales_state);\n",
+   "offset": 371
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "\nCREATE INDEX sales_list_salesman_name_idx ON sales_list USING btree (salesman_name);\n",
+   "offset": 382
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "CREATE INDEX sales_list_sales_state_idx ON sales_list USING btree (sales_state);\n",
+   "offset": 384
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "\nCREATE TABLE sales_nord PARTITION OF sales_list FOR VALUES IN ('Oslo', 'St. Petersburg', 'Helsinki');\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "CREATE TABLE sales_west PARTITION OF sales_list FOR VALUES IN ('Lisbon', 'New York', 'Madrid');\n",
+   "offset": 387
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "CREATE TABLE sales_east PARTITION OF sales_list FOR VALUES IN ('Bejing', 'Delhi', 'Vladivostok');\n",
+   "offset": 388
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "CREATE TABLE sales_central PARTITION OF sales_list FOR VALUES IN ('Warsaw', 'Berlin', 'Kyiv');\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "CREATE TABLE sales_others PARTITION OF sales_list DEFAULT;\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "\nINSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Trump',    'Bejing',         1000, '2022-03-01');\n",
+   "offset": 391
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Smirnoff', 'New York',        500, '2022-03-03');\n",
+   "offset": 393
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Ford',     'St. Petersburg', 2000, '2022-03-05');\n",
+   "offset": 394
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Ivanov',   'Warsaw',          750, '2022-03-04');\n",
+   "offset": 395
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Deev',     'Lisbon',          250, '2022-03-07');\n",
+   "offset": 396
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Poirot',   'Berlin',         1000, '2022-03-01');\n",
+   "offset": 397
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('May',      'Helsinki',       1200, '2022-03-06');\n",
+   "offset": 398
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Li',       'Vladivostok',    1150, '2022-03-09');\n",
+   "offset": 399
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('May',      'Helsinki',       1200, '2022-03-11');\n",
+   "offset": 400
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Halder',   'Oslo',            800, '2022-03-02');\n",
+   "offset": 401
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Muller',   'Madrid',          650, '2022-03-05');\n",
+   "offset": 402
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Smith',    'Kyiv',            350, '2022-03-10');\n",
+   "offset": 403
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Gandi',    'Warsaw',          150, '2022-03-08');\n",
+   "offset": 404
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "INSERT INTO sales_list (salesman_name, sales_state, sales_amount, sales_date) VALUES ('Plato',    'Lisbon',          950, '2022-03-05');\n",
+   "offset": 405
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_list'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 406
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "\nALTER TABLE sales_list MERGE PARTITIONS (sales_west, sales_east, sales_central) INTO sales_all;\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "\n-- show partitions with conditions:\nSELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 'sales_list'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 414
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "\nSELECT * FROM sales_list;\n",
+   "offset": 420
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "SELECT * FROM sales_nord;\n",
+   "offset": 422
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "SELECT * FROM sales_all;\n",
+   "offset": 423
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "\n-- Use indexscan for testing indexes after merging partitions\nSET enable_seqscan = OFF;\n",
+   "offset": 424
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "\nSELECT * FROM sales_all WHERE sales_state = 'Warsaw';\n",
+   "offset": 427
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "SELECT * FROM sales_list WHERE sales_state = 'Warsaw';\n",
+   "offset": 429
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "SELECT * FROM sales_list WHERE salesman_name = 'Ivanov';\n",
+   "offset": 430
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "\nRESET enable_seqscan;\n",
+   "offset": 431
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "\nDROP TABLE sales_list;\n",
+   "offset": 433
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "\n--\n-- Try to MERGE partitions of another table.\n--\nCREATE TABLE t1 (i int, a int, b int, c int) PARTITION BY RANGE (a, b);\n",
+   "offset": 435
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "CREATE TABLE t1p1 PARTITION OF t1 FOR VALUES FROM (1, 1) TO (1, 2);\n",
+   "offset": 440
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "CREATE TABLE t2 (i int, t text) PARTITION BY RANGE (t);\n",
+   "offset": 441
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "CREATE TABLE t2pa PARTITION OF t2 FOR VALUES FROM ('A') TO ('C');\n",
+   "offset": 442
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "CREATE TABLE t3 (i int, t text);\n",
+   "offset": 443
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "\n-- ERROR:  relation \"t1p1\" is not a partition of relation \"t2\"\nALTER TABLE t2 MERGE PARTITIONS (t1p1, t2pa) INTO t2p;\n",
+   "offset": 444
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "-- ERROR:  \"t3\" is not a partition\nALTER TABLE t2 MERGE PARTITIONS (t2pa, t3) INTO t2p;\n",
+   "offset": 447
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "\nDROP TABLE t3;\n",
+   "offset": 449
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "DROP TABLE t2;\n",
+   "offset": 451
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "DROP TABLE t1;\n",
+   "offset": 452
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "\n--\n-- Try to MERGE partitions of temporary table.\n--\nCREATE TEMP TABLE t (i int) PARTITION BY RANGE (i);\n",
+   "offset": 453
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "CREATE TEMP TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+   "offset": 458
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "CREATE TEMP TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "\nSELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 460
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO tp_0_2;\n",
+   "offset": 465
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "\n-- Partition should be temporary.\nSELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 467
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "\nDROP TABLE t;\n",
+   "offset": 473
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "\n--\n-- Check the partition index name if the partition name is the same as one\n-- of the merged partitions.\n--\nCREATE TABLE t (i int, PRIMARY KEY(i)) PARTITION BY RANGE (i);\n",
+   "offset": 475
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "\nCREATE TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+   "offset": 481
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "CREATE TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+   "offset": 483
+  },
+  {
+   "part": "steps",
+   "index": 255,
+   "span": "\nCREATE INDEX tidx ON t(i);\n",
+   "offset": 484
+  },
+  {
+   "part": "steps",
+   "index": 256,
+   "span": "ALTER TABLE t MERGE PARTITIONS (tp_1_2, tp_0_1) INTO tp_1_2;\n",
+   "offset": 486
+  },
+  {
+   "part": "steps",
+   "index": 257,
+   "span": "\n-- Indexname values should be 'tp_1_2_pkey' and 'tp_1_2_i_idx'.\n-- Not-null constraint name should be 'tp_1_2_i_not_null'.\n\\d+ tp_1_2\n",
+   "offset": 487
+  },
+  {
+   "part": "steps",
+   "index": 258,
+   "span": "\nDROP TABLE t;\n",
+   "offset": 491
+  },
+  {
+   "part": "steps",
+   "index": 259,
+   "span": "\n--\n-- Try mixing permanent and temporary partitions.\n--\nSET search_path = partitions_merge_schema, pg_temp, public;\n",
+   "offset": 493
+  },
+  {
+   "part": "steps",
+   "index": 260,
+   "span": "CREATE TABLE t (i int) PARTITION BY RANGE (i);\n",
+   "offset": 498
+  },
+  {
+   "part": "steps",
+   "index": 261,
+   "span": "CREATE TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+   "offset": 499
+  },
+  {
+   "part": "steps",
+   "index": 262,
+   "span": "CREATE TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+   "offset": 500
+  },
+  {
+   "part": "steps",
+   "index": 263,
+   "span": "\nSELECT c.oid::pg_catalog.regclass, c.relpersistence FROM pg_catalog.pg_class c WHERE c.oid = 't'::regclass;\n",
+   "offset": 501
+  },
+  {
+   "part": "steps",
+   "index": 264,
+   "span": "SELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 503
+  },
+  {
+   "part": "steps",
+   "index": 265,
+   "span": "\nSET search_path = pg_temp, partitions_merge_schema, public;\n",
+   "offset": 507
+  },
+  {
+   "part": "steps",
+   "index": 266,
+   "span": "\n-- Can't merge persistent partitions into a temporary partition\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO tp_0_2;\n",
+   "offset": 509
+  },
+  {
+   "part": "steps",
+   "index": 267,
+   "span": "\nSET search_path = partitions_merge_schema, public;\n",
+   "offset": 512
+  },
+  {
+   "part": "steps",
+   "index": 268,
+   "span": "\n-- Can't merge persistent partitions into a temporary partition\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO pg_temp.tp_0_2;\n",
+   "offset": 514
+  },
+  {
+   "part": "steps",
+   "index": 269,
+   "span": "DROP TABLE t;\n",
+   "offset": 517
+  },
+  {
+   "part": "steps",
+   "index": 270,
+   "span": "\nSET search_path = pg_temp, partitions_merge_schema, public;\n",
+   "offset": 518
+  },
+  {
+   "part": "steps",
+   "index": 271,
+   "span": "\nBEGIN;\n",
+   "offset": 520
+  },
+  {
+   "part": "steps",
+   "index": 272,
+   "span": "CREATE TABLE t (i int) PARTITION BY RANGE (i);\n",
+   "offset": 522
+  },
+  {
+   "part": "steps",
+   "index": 273,
+   "span": "CREATE TABLE tp_0_1 PARTITION OF t FOR VALUES FROM (0) TO (1);\n",
+   "offset": 523
+  },
+  {
+   "part": "steps",
+   "index": 274,
+   "span": "CREATE TABLE tp_1_2 PARTITION OF t FOR VALUES FROM (1) TO (2);\n",
+   "offset": 524
+  },
+  {
+   "part": "steps",
+   "index": 275,
+   "span": "\nSELECT c.oid::pg_catalog.regclass, c.relpersistence FROM pg_catalog.pg_class c WHERE c.oid = 't'::regclass;\n",
+   "offset": 525
+  },
+  {
+   "part": "steps",
+   "index": 276,
+   "span": "SELECT c.oid::pg_catalog.regclass, pg_catalog.pg_get_expr(c.relpartbound, c.oid), c.relpersistence\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = 't'::regclass\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;\n",
+   "offset": 527
+  },
+  {
+   "part": "steps",
+   "index": 277,
+   "span": "\nSET search_path = partitions_merge_schema, pg_temp, public;\n",
+   "offset": 531
+  },
+  {
+   "part": "steps",
+   "index": 278,
+   "span": "\n-- Can't merge temporary partitions into a persistent partition\nALTER TABLE t MERGE PARTITIONS (tp_0_1, tp_1_2) INTO tp_0_2;\n",
+   "offset": 533
+  },
+  {
+   "part": "steps",
+   "index": 279,
+   "span": "ROLLBACK;\n",
+   "offset": 536
+  },
+  {
+   "part": "steps",
+   "index": 280,
+   "span": "\nRESET search_path;\n",
+   "offset": 537
+  },
+  {
+   "part": "steps",
+   "index": 281,
+   "span": "\n--\nDROP SCHEMA partitions_merge_schema;\n",
+   "offset": 539
+  },
+  {
+   "part": "steps",
+   "index": 282,
+   "span": "DROP SCHEMA partitions_merge_schema2;\n",
+   "offset": 542
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/partition_merge.out\", \"first_judged_line\": 7, \"judged_steps\": [1, 17, 18, 19, 45, 47, 50, 53, 245, 246, 247, 248, 249, 250, 251, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 282], \"other_test_files\": [\"src/test/regress/sql/partition_split.sql\"], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [], \"setup_files\": [], \"steps_lines\": [1, 542], \"test_file\": \"src/test/regress/sql/partition_merge.sql\", \"unechoed_steps\": []}"
+}

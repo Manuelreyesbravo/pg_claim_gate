@@ -1,0 +1,2293 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-fc4089f3c65a",
+ "source": {
+  "kind": "git",
+  "commit": "fc4089f3c65a5f1b413a3299ba02b66a8e5e37d0",
+  "date": "2023-10-10T16:50:03+13:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix possible crash in add_paths_to_append_rel()",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- UNION (also INTERSECT, EXCEPT)\n--\n\n-- Simple UNION constructs\n\nSELECT 1 AS two UNION SELECT 2 ORDER BY 1;\n",
+   "\nSELECT 1 AS one UNION SELECT 1 ORDER BY 1;\n",
+   "\nSELECT 1 AS two UNION ALL SELECT 2;\n",
+   "\nSELECT 1 AS two UNION ALL SELECT 1;\n",
+   "\nSELECT 1 AS three UNION SELECT 2 UNION SELECT 3 ORDER BY 1;\n",
+   "\nSELECT 1 AS two UNION SELECT 2 UNION SELECT 2 ORDER BY 1;\n",
+   "\nSELECT 1 AS three UNION SELECT 2 UNION ALL SELECT 2 ORDER BY 1;\n",
+   "\nSELECT 1.1 AS two UNION SELECT 2.2 ORDER BY 1;\n",
+   "\n-- Mixed types\n\nSELECT 1.1 AS two UNION SELECT 2 ORDER BY 1;\n",
+   "\nSELECT 1 AS two UNION SELECT 2.2 ORDER BY 1;\n",
+   "\nSELECT 1 AS one UNION SELECT 1.0::float8 ORDER BY 1;\n",
+   "\nSELECT 1.1 AS two UNION ALL SELECT 2 ORDER BY 1;\n",
+   "\nSELECT 1.0::float8 AS two UNION ALL SELECT 1 ORDER BY 1;\n",
+   "\nSELECT 1.1 AS three UNION SELECT 2 UNION SELECT 3 ORDER BY 1;\n",
+   "\nSELECT 1.1::float8 AS two UNION SELECT 2 UNION SELECT 2.0::float8 ORDER BY 1;\n",
+   "\nSELECT 1.1 AS three UNION SELECT 2 UNION ALL SELECT 2 ORDER BY 1;\n",
+   "\nSELECT 1.1 AS two UNION (SELECT 2 UNION ALL SELECT 2) ORDER BY 1;\n",
+   "\n--\n-- Try testing from tables...\n--\n\nSELECT f1 AS five FROM FLOAT8_TBL\nUNION\nSELECT f1 FROM FLOAT8_TBL\nORDER BY 1;\n",
+   "\nSELECT f1 AS ten FROM FLOAT8_TBL\nUNION ALL\nSELECT f1 FROM FLOAT8_TBL;\n",
+   "\nSELECT f1 AS nine FROM FLOAT8_TBL\nUNION\nSELECT f1 FROM INT4_TBL\nORDER BY 1;\n",
+   "\nSELECT f1 AS ten FROM FLOAT8_TBL\nUNION ALL\nSELECT f1 FROM INT4_TBL;\n",
+   "\nSELECT f1 AS five FROM FLOAT8_TBL\n  WHERE f1 BETWEEN -1e6 AND 1e6\nUNION\nSELECT f1 FROM INT4_TBL\n  WHERE f1 BETWEEN 0 AND 1000000\nORDER BY 1;\n",
+   "\nSELECT CAST(f1 AS char(4)) AS three FROM VARCHAR_TBL\nUNION\nSELECT f1 FROM CHAR_TBL\nORDER BY 1;\n",
+   "\nSELECT f1 AS three FROM VARCHAR_TBL\nUNION\nSELECT CAST(f1 AS varchar) FROM CHAR_TBL\nORDER BY 1;\n",
+   "\nSELECT f1 AS eight FROM VARCHAR_TBL\nUNION ALL\nSELECT f1 FROM CHAR_TBL;\n",
+   "\nSELECT f1 AS five FROM TEXT_TBL\nUNION\nSELECT f1 FROM VARCHAR_TBL\nUNION\nSELECT TRIM(TRAILING FROM f1) FROM CHAR_TBL\nORDER BY 1;\n",
+   "\n--\n-- INTERSECT and EXCEPT\n--\n\nSELECT q2 FROM int8_tbl INTERSECT SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "\nSELECT q2 FROM int8_tbl INTERSECT ALL SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "\nSELECT q2 FROM int8_tbl EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "\nSELECT q2 FROM int8_tbl EXCEPT ALL SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "\nSELECT q2 FROM int8_tbl EXCEPT ALL SELECT DISTINCT q1 FROM int8_tbl ORDER BY 1;\n",
+   "\nSELECT q1 FROM int8_tbl EXCEPT SELECT q2 FROM int8_tbl ORDER BY 1;\n",
+   "\nSELECT q1 FROM int8_tbl EXCEPT ALL SELECT q2 FROM int8_tbl ORDER BY 1;\n",
+   "\nSELECT q1 FROM int8_tbl EXCEPT ALL SELECT DISTINCT q2 FROM int8_tbl ORDER BY 1;\n",
+   "\nSELECT q1 FROM int8_tbl EXCEPT ALL SELECT q1 FROM int8_tbl FOR NO KEY UPDATE;\n",
+   "\n-- nested cases\n(SELECT 1,2,3 UNION SELECT 4,5,6) INTERSECT SELECT 4,5,6;\n",
+   "(SELECT 1,2,3 UNION SELECT 4,5,6 ORDER BY 1,2) INTERSECT SELECT 4,5,6;\n",
+   "(SELECT 1,2,3 UNION SELECT 4,5,6) EXCEPT SELECT 4,5,6;\n",
+   "(SELECT 1,2,3 UNION SELECT 4,5,6 ORDER BY 1,2) EXCEPT SELECT 4,5,6;\n",
+   "\n-- exercise both hashed and sorted implementations of UNION/INTERSECT/EXCEPT\n\nset enable_hashagg to on;\n",
+   "\nexplain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n",
+   "select count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n",
+   "\nexplain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n",
+   "select count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n",
+   "\nexplain (costs off)\nselect unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n",
+   "select unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n",
+   "\nset enable_hashagg to off;\n",
+   "\nexplain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n",
+   "select count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n",
+   "\nexplain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n",
+   "select count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n",
+   "\nexplain (costs off)\nselect unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n",
+   "select unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n",
+   "\nreset enable_hashagg;\n",
+   "\n-- non-hashable type\nset enable_hashagg to on;\n",
+   "\nexplain (costs off)\nselect x from (values (100::money), (200::money)) _(x) union select x from (values (100::money), (300::money)) _(x);\n",
+   "\nset enable_hashagg to off;\n",
+   "\nexplain (costs off)\nselect x from (values (100::money), (200::money)) _(x) union select x from (values (100::money), (300::money)) _(x);\n",
+   "\nreset enable_hashagg;\n",
+   "\n-- arrays\nset enable_hashagg to on;\n",
+   "\nexplain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "select x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "select x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "select x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "\n-- non-hashable type\nexplain (costs off)\nselect x from (values (array[100::money]), (array[200::money])) _(x) union select x from (values (array[100::money]), (array[300::money])) _(x);\n",
+   "select x from (values (array[100::money]), (array[200::money])) _(x) union select x from (values (array[100::money]), (array[300::money])) _(x);\n",
+   "\nset enable_hashagg to off;\n",
+   "\nexplain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "select x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "select x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "select x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "\nreset enable_hashagg;\n",
+   "\n-- records\nset enable_hashagg to on;\n",
+   "\nexplain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "select x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "select x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "select x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "\n-- non-hashable type\n\n-- With an anonymous row type, the typcache does not report that the\n-- type is hashable.  (Otherwise, this would fail at execution time.)\nexplain (costs off)\nselect x from (values (row(100::money)), (row(200::money))) _(x) union select x from (values (row(100::money)), (row(300::money))) _(x);\n",
+   "select x from (values (row(100::money)), (row(200::money))) _(x) union select x from (values (row(100::money)), (row(300::money))) _(x);\n",
+   "\n-- With a defined row type, the typcache can inspect the type's fields\n-- for hashability.\ncreate type ct1 as (f1 money);\n",
+   "explain (costs off)\nselect x from (values (row(100::money)::ct1), (row(200::money)::ct1)) _(x) union select x from (values (row(100::money)::ct1), (row(300::money)::ct1)) _(x);\n",
+   "select x from (values (row(100::money)::ct1), (row(200::money)::ct1)) _(x) union select x from (values (row(100::money)::ct1), (row(300::money)::ct1)) _(x);\n",
+   "drop type ct1;\n",
+   "\nset enable_hashagg to off;\n",
+   "\nexplain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "select x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "select x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "select x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "\nreset enable_hashagg;\n",
+   "\n--\n-- Mixed types\n--\n\nSELECT f1 FROM float8_tbl INTERSECT SELECT f1 FROM int4_tbl ORDER BY 1;\n",
+   "\nSELECT f1 FROM float8_tbl EXCEPT SELECT f1 FROM int4_tbl ORDER BY 1;\n",
+   "\n--\n-- Operator precedence and (((((extra))))) parentheses\n--\n\nSELECT q1 FROM int8_tbl INTERSECT SELECT q2 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl  ORDER BY 1;\n",
+   "\nSELECT q1 FROM int8_tbl INTERSECT (((SELECT q2 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl))) ORDER BY 1;\n",
+   "\n(((SELECT q1 FROM int8_tbl INTERSECT SELECT q2 FROM int8_tbl ORDER BY 1))) UNION ALL SELECT q2 FROM int8_tbl;\n",
+   "\nSELECT q1 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "\nSELECT q1 FROM int8_tbl UNION ALL (((SELECT q2 FROM int8_tbl EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1)));\n",
+   "\n(((SELECT q1 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl))) EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "\n--\n-- Subqueries with ORDER BY & LIMIT clauses\n--\n\n-- In this syntax, ORDER BY/LIMIT apply to the result of the EXCEPT\nSELECT q1,q2 FROM int8_tbl EXCEPT SELECT q2,q1 FROM int8_tbl\nORDER BY q2,q1;\n",
+   "\n-- This should fail, because q2 isn't a name of an EXCEPT output column\nSELECT q1 FROM int8_tbl EXCEPT SELECT q2 FROM int8_tbl ORDER BY q2 LIMIT 1;\n",
+   "\n-- But this should work:\nSELECT q1 FROM int8_tbl EXCEPT (((SELECT q2 FROM int8_tbl ORDER BY q2 LIMIT 1))) ORDER BY 1;\n",
+   "\n--\n-- New syntaxes (7.1) permit new tests\n--\n\n(((((select * from int8_tbl)))));\n",
+   "\n--\n-- Check behavior with empty select list (allowed since 9.4)\n--\n\nselect union select;\n",
+   "select intersect select;\n",
+   "select except select;\n",
+   "\n-- check hashed implementation\nset enable_hashagg = true;\n",
+   "set enable_sort = false;\n",
+   "\nexplain (costs off)\nselect from generate_series(1,5) union select from generate_series(1,3);\n",
+   "explain (costs off)\nselect from generate_series(1,5) intersect select from generate_series(1,3);\n",
+   "\nselect from generate_series(1,5) union select from generate_series(1,3);\n",
+   "select from generate_series(1,5) union all select from generate_series(1,3);\n",
+   "select from generate_series(1,5) intersect select from generate_series(1,3);\n",
+   "select from generate_series(1,5) intersect all select from generate_series(1,3);\n",
+   "select from generate_series(1,5) except select from generate_series(1,3);\n",
+   "select from generate_series(1,5) except all select from generate_series(1,3);\n",
+   "\n-- check sorted implementation\nset enable_hashagg = false;\n",
+   "set enable_sort = true;\n",
+   "\nexplain (costs off)\nselect from generate_series(1,5) union select from generate_series(1,3);\n",
+   "explain (costs off)\nselect from generate_series(1,5) intersect select from generate_series(1,3);\n",
+   "\nselect from generate_series(1,5) union select from generate_series(1,3);\n",
+   "select from generate_series(1,5) union all select from generate_series(1,3);\n",
+   "select from generate_series(1,5) intersect select from generate_series(1,3);\n",
+   "select from generate_series(1,5) intersect all select from generate_series(1,3);\n",
+   "select from generate_series(1,5) except select from generate_series(1,3);\n",
+   "select from generate_series(1,5) except all select from generate_series(1,3);\n",
+   "\nreset enable_hashagg;\n",
+   "reset enable_sort;\n",
+   "\n--\n-- Check handling of a case with unknown constants.  We don't guarantee\n-- an undecorated constant will work in all cases, but historically this\n-- usage has worked, so test we don't break it.\n--\n\nSELECT a.f1 FROM (SELECT 'test' AS f1 FROM varchar_tbl) a\nUNION\nSELECT b.f1 FROM (SELECT f1 FROM varchar_tbl) b\nORDER BY 1;\n",
+   "\n-- This should fail, but it should produce an error cursor\nSELECT '3.4'::numeric UNION SELECT 'foo';\n",
+   "\n--\n-- Test that expression-index constraints can be pushed down through\n-- UNION or UNION ALL\n--\n\nCREATE TEMP TABLE t1 (a text, b text);\n",
+   "CREATE INDEX t1_ab_idx on t1 ((a || b));\n",
+   "CREATE TEMP TABLE t2 (ab text primary key);\n",
+   "INSERT INTO t1 VALUES ('a', 'b'), ('x', 'y');\n",
+   "INSERT INTO t2 VALUES ('ab'), ('xy');\n",
+   "\nset enable_seqscan = off;\n",
+   "set enable_indexscan = on;\n",
+   "set enable_bitmapscan = off;\n",
+   "\nexplain (costs off)\n SELECT * FROM\n (SELECT a || b AS ab FROM t1\n  UNION ALL\n  SELECT * FROM t2) t\n WHERE ab = 'ab';\n",
+   "\nexplain (costs off)\n SELECT * FROM\n (SELECT a || b AS ab FROM t1\n  UNION\n  SELECT * FROM t2) t\n WHERE ab = 'ab';\n",
+   "\n--\n-- Test that ORDER BY for UNION ALL can be pushed down to inheritance\n-- children.\n--\n\nCREATE TEMP TABLE t1c (b text, a text);\n",
+   "ALTER TABLE t1c INHERIT t1;\n",
+   "CREATE TEMP TABLE t2c (primary key (ab)) INHERITS (t2);\n",
+   "INSERT INTO t1c VALUES ('v', 'w'), ('c', 'd'), ('m', 'n'), ('e', 'f');\n",
+   "INSERT INTO t2c VALUES ('vw'), ('cd'), ('mn'), ('ef');\n",
+   "CREATE INDEX t1c_ab_idx on t1c ((a || b));\n",
+   "\nset enable_seqscan = on;\n",
+   "set enable_indexonlyscan = off;\n",
+   "\nexplain (costs off)\n  SELECT * FROM\n  (SELECT a || b AS ab FROM t1\n   UNION ALL\n   SELECT ab FROM t2) t\n  ORDER BY 1 LIMIT 8;\n",
+   "\n  SELECT * FROM\n  (SELECT a || b AS ab FROM t1\n   UNION ALL\n   SELECT ab FROM t2) t\n  ORDER BY 1 LIMIT 8;\n",
+   "\nreset enable_seqscan;\n",
+   "reset enable_indexscan;\n",
+   "reset enable_bitmapscan;\n",
+   "\n-- This simpler variant of the above test has been observed to fail differently\n\ncreate table events (event_id int primary key);\n",
+   "create table other_events (event_id int primary key);\n",
+   "create table events_child () inherits (events);\n",
+   "\nexplain (costs off)\nselect event_id\n from (select event_id from events\n       union all\n       select event_id from other_events) ss\n order by event_id;\n",
+   "\ndrop table events_child, events, other_events;\n",
+   "\nreset enable_indexonlyscan;\n",
+   "\n-- Test constraint exclusion of UNION ALL subqueries\nexplain (costs off)\n SELECT * FROM\n  (SELECT 1 AS t, * FROM tenk1 a\n   UNION ALL\n   SELECT 2 AS t, * FROM tenk1 b) c\n WHERE t = 2;\n",
+   "\n-- Test that we push quals into UNION sub-selects only when it's safe\nexplain (costs off)\nSELECT * FROM\n  (SELECT 1 AS t, 2 AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n",
+   "\nSELECT * FROM\n  (SELECT 1 AS t, 2 AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n",
+   "\nexplain (costs off)\nSELECT * FROM\n  (SELECT 1 AS t, generate_series(1,10) AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n",
+   "\nSELECT * FROM\n  (SELECT 1 AS t, generate_series(1,10) AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n",
+   "\nexplain (costs off)\nSELECT * FROM\n  (SELECT 1 AS t, (random()*3)::int AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x > 3\nORDER BY x;\n",
+   "\nSELECT * FROM\n  (SELECT 1 AS t, (random()*3)::int AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x > 3\nORDER BY x;\n",
+   "\n-- Test cases where the native ordering of a sub-select has more pathkeys\n-- than the outer query cares about\nexplain (costs off)\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere q2 = q2;\n",
+   "\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere q2 = q2;\n",
+   "\nexplain (costs off)\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere -q1 = q2;\n",
+   "\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere -q1 = q2;\n",
+   "\n-- Test proper handling of parameterized appendrel paths when the\n-- potential join qual is expensive\ncreate function expensivefunc(int) returns int\nlanguage plpgsql immutable strict cost 10000\nas $$begin return $1; end$$;\n",
+   "\ncreate temp table t3 as select generate_series(-1000,1000) as x;\n",
+   "create index t3i on t3 (expensivefunc(x));\n",
+   "analyze t3;\n",
+   "\nexplain (costs off)\nselect * from\n  (select * from t3 a union all select * from t3 b) ss\n  join int4_tbl on f1 = expensivefunc(x);\n",
+   "select * from\n  (select * from t3 a union all select * from t3 b) ss\n  join int4_tbl on f1 = expensivefunc(x);\n",
+   "\ndrop table t3;\n",
+   "drop function expensivefunc(int);\n",
+   "\n-- Test handling of appendrel quals that const-simplify into an AND\nexplain (costs off)\nselect * from\n  (select *, 0 as x from int8_tbl a\n   union all\n   select *, 1 as x from int8_tbl b) ss\nwhere (x = 0) or (q1 >= q2 and q1 <= q2);\n",
+   "select * from\n  (select *, 0 as x from int8_tbl a\n   union all\n   select *, 1 as x from int8_tbl b) ss\nwhere (x = 0) or (q1 >= q2 and q1 <= q2);\n",
+   "\n--\n-- Test the planner's ability to produce cheap startup plans with Append nodes\n--\n\n-- Ensure we get a Nested Loop join between tenk1 and tenk2\nexplain (costs off)\nselect t1.unique1 from tenk1 t1\ninner join tenk2 t2 on t1.tenthous = t2.tenthous\n   union all\n(values(1)) limit 1;\n",
+   "\n-- Ensure there is no problem if cheapest_startup_path is NULL\nexplain (costs off)\nselect * from tenk1 t1\nleft join lateral\n  (select t1.tenthous from tenk2 t2 union all (values(1)))\non true limit 1;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "union"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- UNION (also INTERSECT, EXCEPT)\n--\n-- Simple UNION constructs\nSELECT 1 AS two UNION SELECT 2 ORDER BY 1;\n two \n-----\n   1\n   2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "SELECT 1 AS one UNION SELECT 1 ORDER BY 1;\n one \n-----\n   1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SELECT 1 AS two UNION ALL SELECT 2;\n two \n-----\n   1\n   2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "SELECT 1 AS two UNION ALL SELECT 1;\n two \n-----\n   1\n   1\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "SELECT 1 AS three UNION SELECT 2 UNION SELECT 3 ORDER BY 1;\n three \n-------\n     1\n     2\n     3\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "SELECT 1 AS two UNION SELECT 2 UNION SELECT 2 ORDER BY 1;\n two \n-----\n   1\n   2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "SELECT 1 AS three UNION SELECT 2 UNION ALL SELECT 2 ORDER BY 1;\n three \n-------\n     1\n     2\n     2\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT 1.1 AS two UNION SELECT 2.2 ORDER BY 1;\n two \n-----\n 1.1\n 2.2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "-- Mixed types\nSELECT 1.1 AS two UNION SELECT 2 ORDER BY 1;\n two \n-----\n 1.1\n   2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "SELECT 1 AS two UNION SELECT 2.2 ORDER BY 1;\n two \n-----\n   1\n 2.2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "SELECT 1 AS one UNION SELECT 1.0::float8 ORDER BY 1;\n one \n-----\n   1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "SELECT 1.1 AS two UNION ALL SELECT 2 ORDER BY 1;\n two \n-----\n 1.1\n   2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "SELECT 1.0::float8 AS two UNION ALL SELECT 1 ORDER BY 1;\n two \n-----\n   1\n   1\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "SELECT 1.1 AS three UNION SELECT 2 UNION SELECT 3 ORDER BY 1;\n three \n-------\n   1.1\n     2\n     3\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT 1.1::float8 AS two UNION SELECT 2 UNION SELECT 2.0::float8 ORDER BY 1;\n two \n-----\n 1.1\n   2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT 1.1 AS three UNION SELECT 2 UNION ALL SELECT 2 ORDER BY 1;\n three \n-------\n   1.1\n     2\n     2\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT 1.1 AS two UNION (SELECT 2 UNION ALL SELECT 2) ORDER BY 1;\n two \n-----\n 1.1\n   2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "--\n-- Try testing from tables...\n--\nSELECT f1 AS five FROM FLOAT8_TBL\nUNION\nSELECT f1 FROM FLOAT8_TBL\nORDER BY 1;\n         five          \n-----------------------\n -1.2345678901234e+200\n               -1004.3\n                -34.84\n -1.2345678901234e-200\n                     0\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT f1 AS ten FROM FLOAT8_TBL\nUNION ALL\nSELECT f1 FROM FLOAT8_TBL;\n          ten          \n-----------------------\n                     0\n                -34.84\n               -1004.3\n -1.2345678901234e+200\n -1.2345678901234e-200\n                     0\n                -34.84\n               -1004.3\n -1.2345678901234e+200\n -1.2345678901234e-200\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "SELECT f1 AS nine FROM FLOAT8_TBL\nUNION\nSELECT f1 FROM INT4_TBL\nORDER BY 1;\n         nine          \n-----------------------\n -1.2345678901234e+200\n           -2147483647\n               -123456\n               -1004.3\n                -34.84\n -1.2345678901234e-200\n                     0\n                123456\n            2147483647\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "SELECT f1 AS ten FROM FLOAT8_TBL\nUNION ALL\nSELECT f1 FROM INT4_TBL;\n          ten          \n-----------------------\n                     0\n                -34.84\n               -1004.3\n -1.2345678901234e+200\n -1.2345678901234e-200\n                     0\n                123456\n               -123456\n            2147483647\n           -2147483647\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "SELECT f1 AS five FROM FLOAT8_TBL\n  WHERE f1 BETWEEN -1e6 AND 1e6\nUNION\nSELECT f1 FROM INT4_TBL\n  WHERE f1 BETWEEN 0 AND 1000000\nORDER BY 1;\n         five          \n-----------------------\n               -1004.3\n                -34.84\n -1.2345678901234e-200\n                     0\n                123456\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "SELECT CAST(f1 AS char(4)) AS three FROM VARCHAR_TBL\nUNION\nSELECT f1 FROM CHAR_TBL\nORDER BY 1;\n three \n-------\n a   \n ab  \n abcd\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "SELECT f1 AS three FROM VARCHAR_TBL\nUNION\nSELECT CAST(f1 AS varchar) FROM CHAR_TBL\nORDER BY 1;\n three \n-------\n a\n ab\n abcd\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "SELECT f1 AS eight FROM VARCHAR_TBL\nUNION ALL\nSELECT f1 FROM CHAR_TBL;\n eight \n-------\n a\n ab\n abcd\n abcd\n a\n ab\n abcd\n abcd\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "SELECT f1 AS five FROM TEXT_TBL\nUNION\nSELECT f1 FROM VARCHAR_TBL\nUNION\nSELECT TRIM(TRAILING FROM f1) FROM CHAR_TBL\nORDER BY 1;\n       five        \n-------------------\n a\n ab\n abcd\n doh!\n hi de ho neighbor\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "--\n-- INTERSECT and EXCEPT\n--\nSELECT q2 FROM int8_tbl INTERSECT SELECT q1 FROM int8_tbl ORDER BY 1;\n        q2        \n------------------\n              123\n 4567890123456789\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "SELECT q2 FROM int8_tbl INTERSECT ALL SELECT q1 FROM int8_tbl ORDER BY 1;\n        q2        \n------------------\n              123\n 4567890123456789\n 4567890123456789\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT q2 FROM int8_tbl EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1;\n        q2         \n-------------------\n -4567890123456789\n               456\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "SELECT q2 FROM int8_tbl EXCEPT ALL SELECT q1 FROM int8_tbl ORDER BY 1;\n        q2         \n-------------------\n -4567890123456789\n               456\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "SELECT q2 FROM int8_tbl EXCEPT ALL SELECT DISTINCT q1 FROM int8_tbl ORDER BY 1;\n        q2         \n-------------------\n -4567890123456789\n               456\n  4567890123456789\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "SELECT q1 FROM int8_tbl EXCEPT SELECT q2 FROM int8_tbl ORDER BY 1;\n q1 \n----\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SELECT q1 FROM int8_tbl EXCEPT ALL SELECT q2 FROM int8_tbl ORDER BY 1;\n        q1        \n------------------\n              123\n 4567890123456789\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "SELECT q1 FROM int8_tbl EXCEPT ALL SELECT DISTINCT q2 FROM int8_tbl ORDER BY 1;\n        q1        \n------------------\n              123\n 4567890123456789\n 4567890123456789\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "SELECT q1 FROM int8_tbl EXCEPT ALL SELECT q1 FROM int8_tbl FOR NO KEY UPDATE;\nERROR:  FOR NO KEY UPDATE is not allowed with UNION/INTERSECT/EXCEPT\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "-- nested cases\n(SELECT 1,2,3 UNION SELECT 4,5,6) INTERSECT SELECT 4,5,6;\n ?column? | ?column? | ?column? \n----------+----------+----------\n        4 |        5 |        6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "(SELECT 1,2,3 UNION SELECT 4,5,6 ORDER BY 1,2) INTERSECT SELECT 4,5,6;\n ?column? | ?column? | ?column? \n----------+----------+----------\n        4 |        5 |        6\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "(SELECT 1,2,3 UNION SELECT 4,5,6) EXCEPT SELECT 4,5,6;\n ?column? | ?column? | ?column? \n----------+----------+----------\n        1 |        2 |        3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "(SELECT 1,2,3 UNION SELECT 4,5,6 ORDER BY 1,2) EXCEPT SELECT 4,5,6;\n ?column? | ?column? | ?column? \n----------+----------+----------\n        1 |        2 |        3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "-- exercise both hashed and sorted implementations of UNION/INTERSECT/EXCEPT\nset enable_hashagg to on;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "explain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n                           QUERY PLAN                           \n----------------------------------------------------------------\n Aggregate\n   ->  HashAggregate\n         Group Key: tenk1.unique1\n         ->  Append\n               ->  Index Only Scan using tenk1_unique1 on tenk1\n               ->  Seq Scan on tenk1 tenk1_1\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "select count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n count \n-------\n 10000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "explain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n                                     QUERY PLAN                                     \n------------------------------------------------------------------------------------\n Aggregate\n   ->  Subquery Scan on ss\n         ->  HashSetOp Intersect\n               ->  Append\n                     ->  Subquery Scan on \"*SELECT* 2\"\n                           ->  Seq Scan on tenk1\n                     ->  Subquery Scan on \"*SELECT* 1\"\n                           ->  Index Only Scan using tenk1_unique1 on tenk1 tenk1_1\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "select count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n count \n-------\n  5000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "explain (costs off)\nselect unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n                               QUERY PLAN                               \n------------------------------------------------------------------------\n HashSetOp Except\n   ->  Append\n         ->  Subquery Scan on \"*SELECT* 1\"\n               ->  Index Only Scan using tenk1_unique1 on tenk1\n         ->  Subquery Scan on \"*SELECT* 2\"\n               ->  Index Only Scan using tenk1_unique2 on tenk1 tenk1_1\n                     Filter: (unique2 <> 10)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "select unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n unique1 \n---------\n      10\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "set enable_hashagg to off;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "explain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n                              QUERY PLAN                              \n----------------------------------------------------------------------\n Aggregate\n   ->  Unique\n         ->  Sort\n               Sort Key: tenk1.unique1\n               ->  Append\n                     ->  Index Only Scan using tenk1_unique1 on tenk1\n                     ->  Seq Scan on tenk1 tenk1_1\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "select count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n count \n-------\n 10000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "explain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n                                        QUERY PLAN                                        \n------------------------------------------------------------------------------------------\n Aggregate\n   ->  Subquery Scan on ss\n         ->  SetOp Intersect\n               ->  Sort\n                     Sort Key: \"*SELECT* 2\".fivethous\n                     ->  Append\n                           ->  Subquery Scan on \"*SELECT* 2\"\n                                 ->  Seq Scan on tenk1\n                           ->  Subquery Scan on \"*SELECT* 1\"\n                                 ->  Index Only Scan using tenk1_unique1 on tenk1 tenk1_1\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "select count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n count \n-------\n  5000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "explain (costs off)\nselect unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n                                  QUERY PLAN                                  \n------------------------------------------------------------------------------\n SetOp Except\n   ->  Sort\n         Sort Key: \"*SELECT* 1\".unique1\n         ->  Append\n               ->  Subquery Scan on \"*SELECT* 1\"\n                     ->  Index Only Scan using tenk1_unique1 on tenk1\n               ->  Subquery Scan on \"*SELECT* 2\"\n                     ->  Index Only Scan using tenk1_unique2 on tenk1 tenk1_1\n                           Filter: (unique2 <> 10)\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "select unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n unique1 \n---------\n      10\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "reset enable_hashagg;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- non-hashable type\nset enable_hashagg to on;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "explain (costs off)\nselect x from (values (100::money), (200::money)) _(x) union select x from (values (100::money), (300::money)) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n Unique\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1\n         ->  Append\n               ->  Values Scan on \"*VALUES*\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "set enable_hashagg to off;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "explain (costs off)\nselect x from (values (100::money), (200::money)) _(x) union select x from (values (100::money), (300::money)) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n Unique\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1\n         ->  Append\n               ->  Values Scan on \"*VALUES*\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "reset enable_hashagg;\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "-- arrays\nset enable_hashagg to on;\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n               QUERY PLAN                \n-----------------------------------------\n HashAggregate\n   Group Key: \"*VALUES*\".column1\n   ->  Append\n         ->  Values Scan on \"*VALUES*\"\n         ->  Values Scan on \"*VALUES*_1\"\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "select x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n   x   \n-------\n {1,4}\n {1,2}\n {1,3}\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n HashSetOp Intersect\n   ->  Append\n         ->  Subquery Scan on \"*SELECT* 1\"\n               ->  Values Scan on \"*VALUES*\"\n         ->  Subquery Scan on \"*SELECT* 2\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "select x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n   x   \n-------\n {1,2}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n HashSetOp Except\n   ->  Append\n         ->  Subquery Scan on \"*SELECT* 1\"\n               ->  Values Scan on \"*VALUES*\"\n         ->  Subquery Scan on \"*SELECT* 2\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "select x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n   x   \n-------\n {1,3}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "-- non-hashable type\nexplain (costs off)\nselect x from (values (array[100::money]), (array[200::money])) _(x) union select x from (values (array[100::money]), (array[300::money])) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n Unique\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1\n         ->  Append\n               ->  Values Scan on \"*VALUES*\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "select x from (values (array[100::money]), (array[200::money])) _(x) union select x from (values (array[100::money]), (array[300::money])) _(x);\n     x     \n-----------\n {$100.00}\n {$200.00}\n {$300.00}\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "set enable_hashagg to off;\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n Unique\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1\n         ->  Append\n               ->  Values Scan on \"*VALUES*\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "select x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n   x   \n-------\n {1,2}\n {1,3}\n {1,4}\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n                     QUERY PLAN                      \n-----------------------------------------------------\n SetOp Intersect\n   ->  Sort\n         Sort Key: \"*SELECT* 1\".x\n         ->  Append\n               ->  Subquery Scan on \"*SELECT* 1\"\n                     ->  Values Scan on \"*VALUES*\"\n               ->  Subquery Scan on \"*SELECT* 2\"\n                     ->  Values Scan on \"*VALUES*_1\"\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "select x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n   x   \n-------\n {1,2}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n                     QUERY PLAN                      \n-----------------------------------------------------\n SetOp Except\n   ->  Sort\n         Sort Key: \"*SELECT* 1\".x\n         ->  Append\n               ->  Subquery Scan on \"*SELECT* 1\"\n                     ->  Values Scan on \"*VALUES*\"\n               ->  Subquery Scan on \"*SELECT* 2\"\n                     ->  Values Scan on \"*VALUES*_1\"\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "select x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n   x   \n-------\n {1,3}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "reset enable_hashagg;\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "-- records\nset enable_hashagg to on;\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n Unique\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1\n         ->  Append\n               ->  Values Scan on \"*VALUES*\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "select x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n   x   \n-------\n (1,2)\n (1,3)\n (1,4)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n                     QUERY PLAN                      \n-----------------------------------------------------\n SetOp Intersect\n   ->  Sort\n         Sort Key: \"*SELECT* 1\".x\n         ->  Append\n               ->  Subquery Scan on \"*SELECT* 1\"\n                     ->  Values Scan on \"*VALUES*\"\n               ->  Subquery Scan on \"*SELECT* 2\"\n                     ->  Values Scan on \"*VALUES*_1\"\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "select x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n   x   \n-------\n (1,2)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n                     QUERY PLAN                      \n-----------------------------------------------------\n SetOp Except\n   ->  Sort\n         Sort Key: \"*SELECT* 1\".x\n         ->  Append\n               ->  Subquery Scan on \"*SELECT* 1\"\n                     ->  Values Scan on \"*VALUES*\"\n               ->  Subquery Scan on \"*SELECT* 2\"\n                     ->  Values Scan on \"*VALUES*_1\"\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "select x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n   x   \n-------\n (1,3)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "-- non-hashable type\n-- With an anonymous row type, the typcache does not report that the\n-- type is hashable.  (Otherwise, this would fail at execution time.)\nexplain (costs off)\nselect x from (values (row(100::money)), (row(200::money))) _(x) union select x from (values (row(100::money)), (row(300::money))) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n Unique\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1\n         ->  Append\n               ->  Values Scan on \"*VALUES*\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "select x from (values (row(100::money)), (row(200::money))) _(x) union select x from (values (row(100::money)), (row(300::money))) _(x);\n     x     \n-----------\n ($100.00)\n ($200.00)\n ($300.00)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "-- With a defined row type, the typcache can inspect the type's fields\n-- for hashability.\ncreate type ct1 as (f1 money);\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "explain (costs off)\nselect x from (values (row(100::money)::ct1), (row(200::money)::ct1)) _(x) union select x from (values (row(100::money)::ct1), (row(300::money)::ct1)) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n Unique\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1\n         ->  Append\n               ->  Values Scan on \"*VALUES*\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "select x from (values (row(100::money)::ct1), (row(200::money)::ct1)) _(x) union select x from (values (row(100::money)::ct1), (row(300::money)::ct1)) _(x);\n     x     \n-----------\n ($100.00)\n ($200.00)\n ($300.00)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "drop type ct1;\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "set enable_hashagg to off;\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n                  QUERY PLAN                   \n-----------------------------------------------\n Unique\n   ->  Sort\n         Sort Key: \"*VALUES*\".column1\n         ->  Append\n               ->  Values Scan on \"*VALUES*\"\n               ->  Values Scan on \"*VALUES*_1\"\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "select x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n   x   \n-------\n (1,2)\n (1,3)\n (1,4)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n                     QUERY PLAN                      \n-----------------------------------------------------\n SetOp Intersect\n   ->  Sort\n         Sort Key: \"*SELECT* 1\".x\n         ->  Append\n               ->  Subquery Scan on \"*SELECT* 1\"\n                     ->  Values Scan on \"*VALUES*\"\n               ->  Subquery Scan on \"*SELECT* 2\"\n                     ->  Values Scan on \"*VALUES*_1\"\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "select x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n   x   \n-------\n (1,2)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n                     QUERY PLAN                      \n-----------------------------------------------------\n SetOp Except\n   ->  Sort\n         Sort Key: \"*SELECT* 1\".x\n         ->  Append\n               ->  Subquery Scan on \"*SELECT* 1\"\n                     ->  Values Scan on \"*VALUES*\"\n               ->  Subquery Scan on \"*SELECT* 2\"\n                     ->  Values Scan on \"*VALUES*_1\"\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "select x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n   x   \n-------\n (1,3)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "reset enable_hashagg;\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "--\n-- Mixed types\n--\nSELECT f1 FROM float8_tbl INTERSECT SELECT f1 FROM int4_tbl ORDER BY 1;\n f1 \n----\n  0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "SELECT f1 FROM float8_tbl EXCEPT SELECT f1 FROM int4_tbl ORDER BY 1;\n          f1           \n-----------------------\n -1.2345678901234e+200\n               -1004.3\n                -34.84\n -1.2345678901234e-200\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "--\n-- Operator precedence and (((((extra))))) parentheses\n--\nSELECT q1 FROM int8_tbl INTERSECT SELECT q2 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl  ORDER BY 1;\n        q1         \n-------------------\n -4567890123456789\n               123\n               123\n               456\n  4567890123456789\n  4567890123456789\n  4567890123456789\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "SELECT q1 FROM int8_tbl INTERSECT (((SELECT q2 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl))) ORDER BY 1;\n        q1        \n------------------\n              123\n 4567890123456789\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "(((SELECT q1 FROM int8_tbl INTERSECT SELECT q2 FROM int8_tbl ORDER BY 1))) UNION ALL SELECT q2 FROM int8_tbl;\n        q1         \n-------------------\n               123\n  4567890123456789\n               456\n  4567890123456789\n               123\n  4567890123456789\n -4567890123456789\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "SELECT q1 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1;\n        q1         \n-------------------\n -4567890123456789\n               456\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "SELECT q1 FROM int8_tbl UNION ALL (((SELECT q2 FROM int8_tbl EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1)));\n        q1         \n-------------------\n               123\n               123\n  4567890123456789\n  4567890123456789\n  4567890123456789\n -4567890123456789\n               456\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "(((SELECT q1 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl))) EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1;\n        q1         \n-------------------\n -4567890123456789\n               456\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "--\n-- Subqueries with ORDER BY & LIMIT clauses\n--\n-- In this syntax, ORDER BY/LIMIT apply to the result of the EXCEPT\nSELECT q1,q2 FROM int8_tbl EXCEPT SELECT q2,q1 FROM int8_tbl\nORDER BY q2,q1;\n        q1        |        q2         \n------------------+-------------------\n 4567890123456789 | -4567890123456789\n              123 |               456\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "-- This should fail, because q2 isn't a name of an EXCEPT output column\nSELECT q1 FROM int8_tbl EXCEPT SELECT q2 FROM int8_tbl ORDER BY q2 LIMIT 1;\nERROR:  column \"q2\" does not exist\nLINE 1: ... int8_tbl EXCEPT SELECT q2 FROM int8_tbl ORDER BY q2 LIMIT 1...\n                                                             ^\nDETAIL:  There is a column named \"q2\" in table \"*SELECT* 2\", but it cannot be referenced from this part of the query.\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "-- But this should work:\nSELECT q1 FROM int8_tbl EXCEPT (((SELECT q2 FROM int8_tbl ORDER BY q2 LIMIT 1))) ORDER BY 1;\n        q1        \n------------------\n              123\n 4567890123456789\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "--\n-- New syntaxes (7.1) permit new tests\n--\n(((((select * from int8_tbl)))));\n        q1        |        q2         \n------------------+-------------------\n              123 |               456\n              123 |  4567890123456789\n 4567890123456789 |               123\n 4567890123456789 |  4567890123456789\n 4567890123456789 | -4567890123456789\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "--\n-- Check behavior with empty select list (allowed since 9.4)\n--\nselect union select;\n--\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "select intersect select;\n--\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "select except select;\n--\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "-- check hashed implementation\nset enable_hashagg = true;\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "set enable_sort = false;\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "explain (costs off)\nselect from generate_series(1,5) union select from generate_series(1,3);\n                           QUERY PLAN                           \n----------------------------------------------------------------\n HashAggregate\n   ->  Append\n         ->  Function Scan on generate_series\n         ->  Function Scan on generate_series generate_series_1\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "explain (costs off)\nselect from generate_series(1,5) intersect select from generate_series(1,3);\n                              QUERY PLAN                              \n----------------------------------------------------------------------\n HashSetOp Intersect\n   ->  Append\n         ->  Subquery Scan on \"*SELECT* 1\"\n               ->  Function Scan on generate_series\n         ->  Subquery Scan on \"*SELECT* 2\"\n               ->  Function Scan on generate_series generate_series_1\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "select from generate_series(1,5) union select from generate_series(1,3);\n--\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "select from generate_series(1,5) union all select from generate_series(1,3);\n--\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "select from generate_series(1,5) intersect select from generate_series(1,3);\n--\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "select from generate_series(1,5) intersect all select from generate_series(1,3);\n--\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "select from generate_series(1,5) except select from generate_series(1,3);\n--\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "select from generate_series(1,5) except all select from generate_series(1,3);\n--\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "-- check sorted implementation\nset enable_hashagg = false;\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "set enable_sort = true;\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "explain (costs off)\nselect from generate_series(1,5) union select from generate_series(1,3);\n                           QUERY PLAN                           \n----------------------------------------------------------------\n Unique\n   ->  Append\n         ->  Function Scan on generate_series\n         ->  Function Scan on generate_series generate_series_1\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "explain (costs off)\nselect from generate_series(1,5) intersect select from generate_series(1,3);\n                              QUERY PLAN                              \n----------------------------------------------------------------------\n SetOp Intersect\n   ->  Append\n         ->  Subquery Scan on \"*SELECT* 1\"\n               ->  Function Scan on generate_series\n         ->  Subquery Scan on \"*SELECT* 2\"\n               ->  Function Scan on generate_series generate_series_1\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "select from generate_series(1,5) union select from generate_series(1,3);\n--\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "select from generate_series(1,5) union all select from generate_series(1,3);\n--\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "select from generate_series(1,5) intersect select from generate_series(1,3);\n--\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "select from generate_series(1,5) intersect all select from generate_series(1,3);\n--\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "select from generate_series(1,5) except select from generate_series(1,3);\n--\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "select from generate_series(1,5) except all select from generate_series(1,3);\n--\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "reset enable_hashagg;\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "reset enable_sort;\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "--\n-- Check handling of a case with unknown constants.  We don't guarantee\n-- an undecorated constant will work in all cases, but historically this\n-- usage has worked, so test we don't break it.\n--\nSELECT a.f1 FROM (SELECT 'test' AS f1 FROM varchar_tbl) a\nUNION\nSELECT b.f1 FROM (SELECT f1 FROM varchar_tbl) b\nORDER BY 1;\n  f1  \n------\n a\n ab\n abcd\n test\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "-- This should fail, but it should produce an error cursor\nSELECT '3.4'::numeric UNION SELECT 'foo';\nERROR:  invalid input syntax for type numeric: \"foo\"\nLINE 1: SELECT '3.4'::numeric UNION SELECT 'foo';\n                                           ^\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "--\n-- Test that expression-index constraints can be pushed down through\n-- UNION or UNION ALL\n--\nCREATE TEMP TABLE t1 (a text, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "CREATE INDEX t1_ab_idx on t1 ((a || b));\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "CREATE TEMP TABLE t2 (ab text primary key);\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "INSERT INTO t1 VALUES ('a', 'b'), ('x', 'y');\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "INSERT INTO t2 VALUES ('ab'), ('xy');\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "set enable_seqscan = off;\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "set enable_indexscan = on;\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "set enable_bitmapscan = off;\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "explain (costs off)\n SELECT * FROM\n (SELECT a || b AS ab FROM t1\n  UNION ALL\n  SELECT * FROM t2) t\n WHERE ab = 'ab';\n                 QUERY PLAN                  \n---------------------------------------------\n Append\n   ->  Index Scan using t1_ab_idx on t1\n         Index Cond: ((a || b) = 'ab'::text)\n   ->  Index Only Scan using t2_pkey on t2\n         Index Cond: (ab = 'ab'::text)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "explain (costs off)\n SELECT * FROM\n (SELECT a || b AS ab FROM t1\n  UNION\n  SELECT * FROM t2) t\n WHERE ab = 'ab';\n                    QUERY PLAN                     \n---------------------------------------------------\n HashAggregate\n   Group Key: ((t1.a || t1.b))\n   ->  Append\n         ->  Index Scan using t1_ab_idx on t1\n               Index Cond: ((a || b) = 'ab'::text)\n         ->  Index Only Scan using t2_pkey on t2\n               Index Cond: (ab = 'ab'::text)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "--\n-- Test that ORDER BY for UNION ALL can be pushed down to inheritance\n-- children.\n--\nCREATE TEMP TABLE t1c (b text, a text);\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "ALTER TABLE t1c INHERIT t1;\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "CREATE TEMP TABLE t2c (primary key (ab)) INHERITS (t2);\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "INSERT INTO t1c VALUES ('v', 'w'), ('c', 'd'), ('m', 'n'), ('e', 'f');\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "INSERT INTO t2c VALUES ('vw'), ('cd'), ('mn'), ('ef');\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "CREATE INDEX t1c_ab_idx on t1c ((a || b));\n",
+    "judged": false
+   },
+   {
+    "step": 152,
+    "expected": "set enable_seqscan = on;\n",
+    "judged": false
+   },
+   {
+    "step": 153,
+    "expected": "set enable_indexonlyscan = off;\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "explain (costs off)\n  SELECT * FROM\n  (SELECT a || b AS ab FROM t1\n   UNION ALL\n   SELECT ab FROM t2) t\n  ORDER BY 1 LIMIT 8;\n                     QUERY PLAN                      \n-----------------------------------------------------\n Limit\n   ->  Merge Append\n         Sort Key: ((t1.a || t1.b))\n         ->  Index Scan using t1_ab_idx on t1\n         ->  Index Scan using t1c_ab_idx on t1c t1_1\n         ->  Index Scan using t2_pkey on t2\n         ->  Index Scan using t2c_pkey on t2c t2_1\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "  SELECT * FROM\n  (SELECT a || b AS ab FROM t1\n   UNION ALL\n   SELECT ab FROM t2) t\n  ORDER BY 1 LIMIT 8;\n ab \n----\n ab\n ab\n cd\n dc\n ef\n fe\n mn\n nm\n(8 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "reset enable_seqscan;\n",
+    "judged": false
+   },
+   {
+    "step": 157,
+    "expected": "reset enable_indexscan;\n",
+    "judged": false
+   },
+   {
+    "step": 158,
+    "expected": "reset enable_bitmapscan;\n",
+    "judged": false
+   },
+   {
+    "step": 159,
+    "expected": "-- This simpler variant of the above test has been observed to fail differently\ncreate table events (event_id int primary key);\n",
+    "judged": false
+   },
+   {
+    "step": 160,
+    "expected": "create table other_events (event_id int primary key);\n",
+    "judged": false
+   },
+   {
+    "step": 161,
+    "expected": "create table events_child () inherits (events);\n",
+    "judged": false
+   },
+   {
+    "step": 162,
+    "expected": "explain (costs off)\nselect event_id\n from (select event_id from events\n       union all\n       select event_id from other_events) ss\n order by event_id;\n                        QUERY PLAN                        \n----------------------------------------------------------\n Merge Append\n   Sort Key: events.event_id\n   ->  Index Scan using events_pkey on events\n   ->  Sort\n         Sort Key: events_1.event_id\n         ->  Seq Scan on events_child events_1\n   ->  Index Scan using other_events_pkey on other_events\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 163,
+    "expected": "drop table events_child, events, other_events;\n",
+    "judged": false
+   },
+   {
+    "step": 164,
+    "expected": "reset enable_indexonlyscan;\n",
+    "judged": false
+   },
+   {
+    "step": 165,
+    "expected": "-- Test constraint exclusion of UNION ALL subqueries\nexplain (costs off)\n SELECT * FROM\n  (SELECT 1 AS t, * FROM tenk1 a\n   UNION ALL\n   SELECT 2 AS t, * FROM tenk1 b) c\n WHERE t = 2;\n     QUERY PLAN      \n---------------------\n Seq Scan on tenk1 b\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 166,
+    "expected": "-- Test that we push quals into UNION sub-selects only when it's safe\nexplain (costs off)\nSELECT * FROM\n  (SELECT 1 AS t, 2 AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n                    QUERY PLAN                    \n--------------------------------------------------\n Sort\n   Sort Key: (2)\n   ->  Unique\n         ->  Sort\n               Sort Key: (1), (2)\n               ->  Append\n                     ->  Result\n                     ->  Result\n                           One-Time Filter: false\n(9 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 167,
+    "expected": "SELECT * FROM\n  (SELECT 1 AS t, 2 AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n t | x \n---+---\n 1 | 2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 168,
+    "expected": "explain (costs off)\nSELECT * FROM\n  (SELECT 1 AS t, generate_series(1,10) AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Sort\n   Sort Key: ss.x\n   ->  Subquery Scan on ss\n         Filter: (ss.x < 4)\n         ->  HashAggregate\n               Group Key: (1), (generate_series(1, 10))\n               ->  Append\n                     ->  ProjectSet\n                           ->  Result\n                     ->  Result\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 169,
+    "expected": "SELECT * FROM\n  (SELECT 1 AS t, generate_series(1,10) AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n t | x \n---+---\n 1 | 1\n 1 | 2\n 1 | 3\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 170,
+    "expected": "explain (costs off)\nSELECT * FROM\n  (SELECT 1 AS t, (random()*3)::int AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x > 3\nORDER BY x;\n                                     QUERY PLAN                                     \n------------------------------------------------------------------------------------\n Sort\n   Sort Key: ss.x\n   ->  Subquery Scan on ss\n         Filter: (ss.x > 3)\n         ->  Unique\n               ->  Sort\n                     Sort Key: (1), (((random() * '3'::double precision))::integer)\n                     ->  Append\n                           ->  Result\n                           ->  Result\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 171,
+    "expected": "SELECT * FROM\n  (SELECT 1 AS t, (random()*3)::int AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x > 3\nORDER BY x;\n t | x \n---+---\n 2 | 4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 172,
+    "expected": "-- Test cases where the native ordering of a sub-select has more pathkeys\n-- than the outer query cares about\nexplain (costs off)\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere q2 = q2;\n                        QUERY PLAN                        \n----------------------------------------------------------\n Unique\n   ->  Merge Append\n         Sort Key: \"*SELECT* 1\".q1\n         ->  Subquery Scan on \"*SELECT* 1\"\n               ->  Unique\n                     ->  Sort\n                           Sort Key: i81.q1, i81.q2\n                           ->  Seq Scan on int8_tbl i81\n                                 Filter: (q2 IS NOT NULL)\n         ->  Subquery Scan on \"*SELECT* 2\"\n               ->  Unique\n                     ->  Sort\n                           Sort Key: i82.q1, i82.q2\n                           ->  Seq Scan on int8_tbl i82\n                                 Filter: (q2 IS NOT NULL)\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 173,
+    "expected": "select distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere q2 = q2;\n        q1        \n------------------\n              123\n 4567890123456789\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 174,
+    "expected": "explain (costs off)\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere -q1 = q2;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Unique\n   ->  Merge Append\n         Sort Key: \"*SELECT* 1\".q1\n         ->  Subquery Scan on \"*SELECT* 1\"\n               ->  Unique\n                     ->  Sort\n                           Sort Key: i81.q1, i81.q2\n                           ->  Seq Scan on int8_tbl i81\n                                 Filter: ((- q1) = q2)\n         ->  Subquery Scan on \"*SELECT* 2\"\n               ->  Unique\n                     ->  Sort\n                           Sort Key: i82.q1, i82.q2\n                           ->  Seq Scan on int8_tbl i82\n                                 Filter: ((- q1) = q2)\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 175,
+    "expected": "select distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere -q1 = q2;\n        q1        \n------------------\n 4567890123456789\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 176,
+    "expected": "-- Test proper handling of parameterized appendrel paths when the\n-- potential join qual is expensive\ncreate function expensivefunc(int) returns int\nlanguage plpgsql immutable strict cost 10000\nas $$begin return $1; end$$;\n",
+    "judged": false
+   },
+   {
+    "step": 177,
+    "expected": "create temp table t3 as select generate_series(-1000,1000) as x;\n",
+    "judged": false
+   },
+   {
+    "step": 178,
+    "expected": "create index t3i on t3 (expensivefunc(x));\n",
+    "judged": false
+   },
+   {
+    "step": 179,
+    "expected": "analyze t3;\n",
+    "judged": false
+   },
+   {
+    "step": 180,
+    "expected": "explain (costs off)\nselect * from\n  (select * from t3 a union all select * from t3 b) ss\n  join int4_tbl on f1 = expensivefunc(x);\n                         QUERY PLAN                         \n------------------------------------------------------------\n Nested Loop\n   ->  Seq Scan on int4_tbl\n   ->  Append\n         ->  Index Scan using t3i on t3 a\n               Index Cond: (expensivefunc(x) = int4_tbl.f1)\n         ->  Index Scan using t3i on t3 b\n               Index Cond: (expensivefunc(x) = int4_tbl.f1)\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 181,
+    "expected": "select * from\n  (select * from t3 a union all select * from t3 b) ss\n  join int4_tbl on f1 = expensivefunc(x);\n x | f1 \n---+----\n 0 |  0\n 0 |  0\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 182,
+    "expected": "drop table t3;\n",
+    "judged": false
+   },
+   {
+    "step": 183,
+    "expected": "drop function expensivefunc(int);\n",
+    "judged": false
+   },
+   {
+    "step": 184,
+    "expected": "-- Test handling of appendrel quals that const-simplify into an AND\nexplain (costs off)\nselect * from\n  (select *, 0 as x from int8_tbl a\n   union all\n   select *, 1 as x from int8_tbl b) ss\nwhere (x = 0) or (q1 >= q2 and q1 <= q2);\n                 QUERY PLAN                  \n---------------------------------------------\n Append\n   ->  Seq Scan on int8_tbl a\n   ->  Seq Scan on int8_tbl b\n         Filter: ((q1 >= q2) AND (q1 <= q2))\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 185,
+    "expected": "select * from\n  (select *, 0 as x from int8_tbl a\n   union all\n   select *, 1 as x from int8_tbl b) ss\nwhere (x = 0) or (q1 >= q2 and q1 <= q2);\n        q1        |        q2         | x \n------------------+-------------------+---\n              123 |               456 | 0\n              123 |  4567890123456789 | 0\n 4567890123456789 |               123 | 0\n 4567890123456789 |  4567890123456789 | 0\n 4567890123456789 | -4567890123456789 | 0\n 4567890123456789 |  4567890123456789 | 1\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 186,
+    "expected": "--\n-- Test the planner's ability to produce cheap startup plans with Append nodes\n--\n-- Ensure we get a Nested Loop join between tenk1 and tenk2\nexplain (costs off)\nselect t1.unique1 from tenk1 t1\ninner join tenk2 t2 on t1.tenthous = t2.tenthous\n   union all\n(values(1)) limit 1;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Limit\n   ->  Append\n         ->  Nested Loop\n               Join Filter: (t1.tenthous = t2.tenthous)\n               ->  Seq Scan on tenk1 t1\n               ->  Materialize\n                     ->  Seq Scan on tenk2 t2\n         ->  Result\n(8 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 187,
+    "expected": "-- Ensure there is no problem if cheapest_startup_path is NULL\nexplain (costs off)\nselect * from tenk1 t1\nleft join lateral\n  (select t1.tenthous from tenk2 t2 union all (values(1)))\non true limit 1;\n                            QUERY PLAN                             \n-------------------------------------------------------------------\n Limit\n   ->  Nested Loop Left Join\n         ->  Seq Scan on tenk1 t1\n         ->  Append\n               ->  Index Only Scan using tenk2_hundred on tenk2 t2\n               ->  Result\n(6 rows)\n\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "fc4089f3c65a5f1b413a3299ba02b66a8e5e37d0",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- UNION (also INTERSECT, EXCEPT)\n--\n\n-- Simple UNION constructs\n\nSELECT 1 AS two UNION SELECT 2 ORDER BY 1;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nSELECT 1 AS one UNION SELECT 1 ORDER BY 1;\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nSELECT 1 AS two UNION ALL SELECT 2;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\nSELECT 1 AS two UNION ALL SELECT 1;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nSELECT 1 AS three UNION SELECT 2 UNION SELECT 3 ORDER BY 1;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nSELECT 1 AS two UNION SELECT 2 UNION SELECT 2 ORDER BY 1;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nSELECT 1 AS three UNION SELECT 2 UNION ALL SELECT 2 ORDER BY 1;\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nSELECT 1.1 AS two UNION SELECT 2.2 ORDER BY 1;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\n-- Mixed types\n\nSELECT 1.1 AS two UNION SELECT 2 ORDER BY 1;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nSELECT 1 AS two UNION SELECT 2.2 ORDER BY 1;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nSELECT 1 AS one UNION SELECT 1.0::float8 ORDER BY 1;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "\nSELECT 1.1 AS two UNION ALL SELECT 2 ORDER BY 1;\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nSELECT 1.0::float8 AS two UNION ALL SELECT 1 ORDER BY 1;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "\nSELECT 1.1 AS three UNION SELECT 2 UNION SELECT 3 ORDER BY 1;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nSELECT 1.1::float8 AS two UNION SELECT 2 UNION SELECT 2.0::float8 ORDER BY 1;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nSELECT 1.1 AS three UNION SELECT 2 UNION ALL SELECT 2 ORDER BY 1;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nSELECT 1.1 AS two UNION (SELECT 2 UNION ALL SELECT 2) ORDER BY 1;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n--\n-- Try testing from tables...\n--\n\nSELECT f1 AS five FROM FLOAT8_TBL\nUNION\nSELECT f1 FROM FLOAT8_TBL\nORDER BY 1;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nSELECT f1 AS ten FROM FLOAT8_TBL\nUNION ALL\nSELECT f1 FROM FLOAT8_TBL;\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\nSELECT f1 AS nine FROM FLOAT8_TBL\nUNION\nSELECT f1 FROM INT4_TBL\nORDER BY 1;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nSELECT f1 AS ten FROM FLOAT8_TBL\nUNION ALL\nSELECT f1 FROM INT4_TBL;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\nSELECT f1 AS five FROM FLOAT8_TBL\n  WHERE f1 BETWEEN -1e6 AND 1e6\nUNION\nSELECT f1 FROM INT4_TBL\n  WHERE f1 BETWEEN 0 AND 1000000\nORDER BY 1;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nSELECT CAST(f1 AS char(4)) AS three FROM VARCHAR_TBL\nUNION\nSELECT f1 FROM CHAR_TBL\nORDER BY 1;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nSELECT f1 AS three FROM VARCHAR_TBL\nUNION\nSELECT CAST(f1 AS varchar) FROM CHAR_TBL\nORDER BY 1;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nSELECT f1 AS eight FROM VARCHAR_TBL\nUNION ALL\nSELECT f1 FROM CHAR_TBL;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nSELECT f1 AS five FROM TEXT_TBL\nUNION\nSELECT f1 FROM VARCHAR_TBL\nUNION\nSELECT TRIM(TRAILING FROM f1) FROM CHAR_TBL\nORDER BY 1;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\n--\n-- INTERSECT and EXCEPT\n--\n\nSELECT q2 FROM int8_tbl INTERSECT SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nSELECT q2 FROM int8_tbl INTERSECT ALL SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT q2 FROM int8_tbl EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nSELECT q2 FROM int8_tbl EXCEPT ALL SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nSELECT q2 FROM int8_tbl EXCEPT ALL SELECT DISTINCT q1 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\nSELECT q1 FROM int8_tbl EXCEPT SELECT q2 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nSELECT q1 FROM int8_tbl EXCEPT ALL SELECT q2 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\nSELECT q1 FROM int8_tbl EXCEPT ALL SELECT DISTINCT q2 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nSELECT q1 FROM int8_tbl EXCEPT ALL SELECT q1 FROM int8_tbl FOR NO KEY UPDATE;\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\n-- nested cases\n(SELECT 1,2,3 UNION SELECT 4,5,6) INTERSECT SELECT 4,5,6;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "(SELECT 1,2,3 UNION SELECT 4,5,6 ORDER BY 1,2) INTERSECT SELECT 4,5,6;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "(SELECT 1,2,3 UNION SELECT 4,5,6) EXCEPT SELECT 4,5,6;\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "(SELECT 1,2,3 UNION SELECT 4,5,6 ORDER BY 1,2) EXCEPT SELECT 4,5,6;\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\n-- exercise both hashed and sorted implementations of UNION/INTERSECT/EXCEPT\n\nset enable_hashagg to on;\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nexplain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "select count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nexplain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "select count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "\nexplain (costs off)\nselect unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "select unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nset enable_hashagg to off;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nexplain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "select count(*) from\n  ( select unique1 from tenk1 union select fivethous from tenk1 ) ss;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nexplain (costs off)\nselect count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "select count(*) from\n  ( select unique1 from tenk1 intersect select fivethous from tenk1 ) ss;\n",
+   "offset": 152
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\nexplain (costs off)\nselect unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "select unique1 from tenk1 except select unique2 from tenk1 where unique2 != 10;\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nreset enable_hashagg;\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- non-hashable type\nset enable_hashagg to on;\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nexplain (costs off)\nselect x from (values (100::money), (200::money)) _(x) union select x from (values (100::money), (300::money)) _(x);\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nset enable_hashagg to off;\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\nexplain (costs off)\nselect x from (values (100::money), (200::money)) _(x) union select x from (values (100::money), (300::money)) _(x);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nreset enable_hashagg;\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- arrays\nset enable_hashagg to on;\n",
+   "offset": 173
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nexplain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "select x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 180
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "select x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "select x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 185
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\n-- non-hashable type\nexplain (costs off)\nselect x from (values (array[100::money]), (array[200::money])) _(x) union select x from (values (array[100::money]), (array[300::money])) _(x);\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "select x from (values (array[100::money]), (array[200::money])) _(x) union select x from (values (array[100::money]), (array[300::money])) _(x);\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nset enable_hashagg to off;\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\nexplain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "select x from (values (array[1, 2]), (array[1, 3])) _(x) union select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "select x from (values (array[1, 2]), (array[1, 3])) _(x) intersect select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "explain (costs off)\nselect x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "select x from (values (array[1, 2]), (array[1, 3])) _(x) except select x from (values (array[1, 2]), (array[1, 4])) _(x);\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\nreset enable_hashagg;\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\n-- records\nset enable_hashagg to on;\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nexplain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "select x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "select x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "select x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "\n-- non-hashable type\n\n-- With an anonymous row type, the typcache does not report that the\n-- type is hashable.  (Otherwise, this would fail at execution time.)\nexplain (costs off)\nselect x from (values (row(100::money)), (row(200::money))) _(x) union select x from (values (row(100::money)), (row(300::money))) _(x);\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "select x from (values (row(100::money)), (row(200::money))) _(x) union select x from (values (row(100::money)), (row(300::money))) _(x);\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "\n-- With a defined row type, the typcache can inspect the type's fields\n-- for hashability.\ncreate type ct1 as (f1 money);\n",
+   "offset": 226
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "explain (costs off)\nselect x from (values (row(100::money)::ct1), (row(200::money)::ct1)) _(x) union select x from (values (row(100::money)::ct1), (row(300::money)::ct1)) _(x);\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "select x from (values (row(100::money)::ct1), (row(200::money)::ct1)) _(x) union select x from (values (row(100::money)::ct1), (row(300::money)::ct1)) _(x);\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "drop type ct1;\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "\nset enable_hashagg to off;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\nexplain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "select x from (values (row(1, 2)), (row(1, 3))) _(x) union select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "select x from (values (row(1, 2)), (row(1, 3))) _(x) intersect select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "explain (costs off)\nselect x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 243
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "select x from (values (row(1, 2)), (row(1, 3))) _(x) except select x from (values (row(1, 2)), (row(1, 4))) _(x);\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\nreset enable_hashagg;\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "\n--\n-- Mixed types\n--\n\nSELECT f1 FROM float8_tbl INTERSECT SELECT f1 FROM int4_tbl ORDER BY 1;\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\nSELECT f1 FROM float8_tbl EXCEPT SELECT f1 FROM int4_tbl ORDER BY 1;\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\n--\n-- Operator precedence and (((((extra))))) parentheses\n--\n\nSELECT q1 FROM int8_tbl INTERSECT SELECT q2 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl  ORDER BY 1;\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "\nSELECT q1 FROM int8_tbl INTERSECT (((SELECT q2 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl))) ORDER BY 1;\n",
+   "offset": 262
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "\n(((SELECT q1 FROM int8_tbl INTERSECT SELECT q2 FROM int8_tbl ORDER BY 1))) UNION ALL SELECT q2 FROM int8_tbl;\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\nSELECT q1 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "\nSELECT q1 FROM int8_tbl UNION ALL (((SELECT q2 FROM int8_tbl EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1)));\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "\n(((SELECT q1 FROM int8_tbl UNION ALL SELECT q2 FROM int8_tbl))) EXCEPT SELECT q1 FROM int8_tbl ORDER BY 1;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "\n--\n-- Subqueries with ORDER BY & LIMIT clauses\n--\n\n-- In this syntax, ORDER BY/LIMIT apply to the result of the EXCEPT\nSELECT q1,q2 FROM int8_tbl EXCEPT SELECT q2,q1 FROM int8_tbl\nORDER BY q2,q1;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "\n-- This should fail, because q2 isn't a name of an EXCEPT output column\nSELECT q1 FROM int8_tbl EXCEPT SELECT q2 FROM int8_tbl ORDER BY q2 LIMIT 1;\n",
+   "offset": 280
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "\n-- But this should work:\nSELECT q1 FROM int8_tbl EXCEPT (((SELECT q2 FROM int8_tbl ORDER BY q2 LIMIT 1))) ORDER BY 1;\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "\n--\n-- New syntaxes (7.1) permit new tests\n--\n\n(((((select * from int8_tbl)))));\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\n--\n-- Check behavior with empty select list (allowed since 9.4)\n--\n\nselect union select;\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "select intersect select;\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "select except select;\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "\n-- check hashed implementation\nset enable_hashagg = true;\n",
+   "offset": 300
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "set enable_sort = false;\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "\nexplain (costs off)\nselect from generate_series(1,5) union select from generate_series(1,3);\n",
+   "offset": 304
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "explain (costs off)\nselect from generate_series(1,5) intersect select from generate_series(1,3);\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\nselect from generate_series(1,5) union select from generate_series(1,3);\n",
+   "offset": 309
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "select from generate_series(1,5) union all select from generate_series(1,3);\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "select from generate_series(1,5) intersect select from generate_series(1,3);\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "select from generate_series(1,5) intersect all select from generate_series(1,3);\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "select from generate_series(1,5) except select from generate_series(1,3);\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "select from generate_series(1,5) except all select from generate_series(1,3);\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "\n-- check sorted implementation\nset enable_hashagg = false;\n",
+   "offset": 316
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "set enable_sort = true;\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "\nexplain (costs off)\nselect from generate_series(1,5) union select from generate_series(1,3);\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "explain (costs off)\nselect from generate_series(1,5) intersect select from generate_series(1,3);\n",
+   "offset": 323
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\nselect from generate_series(1,5) union select from generate_series(1,3);\n",
+   "offset": 325
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "select from generate_series(1,5) union all select from generate_series(1,3);\n",
+   "offset": 327
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "select from generate_series(1,5) intersect select from generate_series(1,3);\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "select from generate_series(1,5) intersect all select from generate_series(1,3);\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "select from generate_series(1,5) except select from generate_series(1,3);\n",
+   "offset": 330
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "select from generate_series(1,5) except all select from generate_series(1,3);\n",
+   "offset": 331
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "\nreset enable_hashagg;\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "reset enable_sort;\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "\n--\n-- Check handling of a case with unknown constants.  We don't guarantee\n-- an undecorated constant will work in all cases, but historically this\n-- usage has worked, so test we don't break it.\n--\n\nSELECT a.f1 FROM (SELECT 'test' AS f1 FROM varchar_tbl) a\nUNION\nSELECT b.f1 FROM (SELECT f1 FROM varchar_tbl) b\nORDER BY 1;\n",
+   "offset": 335
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "\n-- This should fail, but it should produce an error cursor\nSELECT '3.4'::numeric UNION SELECT 'foo';\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\n--\n-- Test that expression-index constraints can be pushed down through\n-- UNION or UNION ALL\n--\n\nCREATE TEMP TABLE t1 (a text, b text);\n",
+   "offset": 349
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "CREATE INDEX t1_ab_idx on t1 ((a || b));\n",
+   "offset": 356
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "CREATE TEMP TABLE t2 (ab text primary key);\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "INSERT INTO t1 VALUES ('a', 'b'), ('x', 'y');\n",
+   "offset": 358
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "INSERT INTO t2 VALUES ('ab'), ('xy');\n",
+   "offset": 359
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "\nset enable_seqscan = off;\n",
+   "offset": 360
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "set enable_indexscan = on;\n",
+   "offset": 362
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "set enable_bitmapscan = off;\n",
+   "offset": 363
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "\nexplain (costs off)\n SELECT * FROM\n (SELECT a || b AS ab FROM t1\n  UNION ALL\n  SELECT * FROM t2) t\n WHERE ab = 'ab';\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "\nexplain (costs off)\n SELECT * FROM\n (SELECT a || b AS ab FROM t1\n  UNION\n  SELECT * FROM t2) t\n WHERE ab = 'ab';\n",
+   "offset": 371
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\n--\n-- Test that ORDER BY for UNION ALL can be pushed down to inheritance\n-- children.\n--\n\nCREATE TEMP TABLE t1c (b text, a text);\n",
+   "offset": 378
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "ALTER TABLE t1c INHERIT t1;\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "CREATE TEMP TABLE t2c (primary key (ab)) INHERITS (t2);\n",
+   "offset": 386
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "INSERT INTO t1c VALUES ('v', 'w'), ('c', 'd'), ('m', 'n'), ('e', 'f');\n",
+   "offset": 387
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "INSERT INTO t2c VALUES ('vw'), ('cd'), ('mn'), ('ef');\n",
+   "offset": 388
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "CREATE INDEX t1c_ab_idx on t1c ((a || b));\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "\nset enable_seqscan = on;\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "set enable_indexonlyscan = off;\n",
+   "offset": 392
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "\nexplain (costs off)\n  SELECT * FROM\n  (SELECT a || b AS ab FROM t1\n   UNION ALL\n   SELECT ab FROM t2) t\n  ORDER BY 1 LIMIT 8;\n",
+   "offset": 393
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "\n  SELECT * FROM\n  (SELECT a || b AS ab FROM t1\n   UNION ALL\n   SELECT ab FROM t2) t\n  ORDER BY 1 LIMIT 8;\n",
+   "offset": 400
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "\nreset enable_seqscan;\n",
+   "offset": 406
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "reset enable_indexscan;\n",
+   "offset": 408
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "reset enable_bitmapscan;\n",
+   "offset": 409
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "\n-- This simpler variant of the above test has been observed to fail differently\n\ncreate table events (event_id int primary key);\n",
+   "offset": 410
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "create table other_events (event_id int primary key);\n",
+   "offset": 414
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "create table events_child () inherits (events);\n",
+   "offset": 415
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "\nexplain (costs off)\nselect event_id\n from (select event_id from events\n       union all\n       select event_id from other_events) ss\n order by event_id;\n",
+   "offset": 416
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "\ndrop table events_child, events, other_events;\n",
+   "offset": 423
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "\nreset enable_indexonlyscan;\n",
+   "offset": 425
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "\n-- Test constraint exclusion of UNION ALL subqueries\nexplain (costs off)\n SELECT * FROM\n  (SELECT 1 AS t, * FROM tenk1 a\n   UNION ALL\n   SELECT 2 AS t, * FROM tenk1 b) c\n WHERE t = 2;\n",
+   "offset": 427
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "\n-- Test that we push quals into UNION sub-selects only when it's safe\nexplain (costs off)\nSELECT * FROM\n  (SELECT 1 AS t, 2 AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n",
+   "offset": 435
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "\nSELECT * FROM\n  (SELECT 1 AS t, 2 AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n",
+   "offset": 444
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "\nexplain (costs off)\nSELECT * FROM\n  (SELECT 1 AS t, generate_series(1,10) AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n",
+   "offset": 451
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "\nSELECT * FROM\n  (SELECT 1 AS t, generate_series(1,10) AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x < 4\nORDER BY x;\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "\nexplain (costs off)\nSELECT * FROM\n  (SELECT 1 AS t, (random()*3)::int AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x > 3\nORDER BY x;\n",
+   "offset": 466
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "\nSELECT * FROM\n  (SELECT 1 AS t, (random()*3)::int AS x\n   UNION\n   SELECT 2 AS t, 4 AS x) ss\nWHERE x > 3\nORDER BY x;\n",
+   "offset": 474
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "\n-- Test cases where the native ordering of a sub-select has more pathkeys\n-- than the outer query cares about\nexplain (costs off)\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere q2 = q2;\n",
+   "offset": 481
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere q2 = q2;\n",
+   "offset": 490
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "\nexplain (costs off)\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere -q1 = q2;\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "\nselect distinct q1 from\n  (select distinct * from int8_tbl i81\n   union all\n   select distinct * from int8_tbl i82) ss\nwhere -q1 = q2;\n",
+   "offset": 503
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "\n-- Test proper handling of parameterized appendrel paths when the\n-- potential join qual is expensive\ncreate function expensivefunc(int) returns int\nlanguage plpgsql immutable strict cost 10000\nas $$begin return $1; end$$;\n",
+   "offset": 509
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "\ncreate temp table t3 as select generate_series(-1000,1000) as x;\n",
+   "offset": 515
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "create index t3i on t3 (expensivefunc(x));\n",
+   "offset": 517
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "analyze t3;\n",
+   "offset": 518
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "\nexplain (costs off)\nselect * from\n  (select * from t3 a union all select * from t3 b) ss\n  join int4_tbl on f1 = expensivefunc(x);\n",
+   "offset": 519
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "select * from\n  (select * from t3 a union all select * from t3 b) ss\n  join int4_tbl on f1 = expensivefunc(x);\n",
+   "offset": 524
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "\ndrop table t3;\n",
+   "offset": 527
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "drop function expensivefunc(int);\n",
+   "offset": 529
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "\n-- Test handling of appendrel quals that const-simplify into an AND\nexplain (costs off)\nselect * from\n  (select *, 0 as x from int8_tbl a\n   union all\n   select *, 1 as x from int8_tbl b) ss\nwhere (x = 0) or (q1 >= q2 and q1 <= q2);\n",
+   "offset": 530
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "select * from\n  (select *, 0 as x from int8_tbl a\n   union all\n   select *, 1 as x from int8_tbl b) ss\nwhere (x = 0) or (q1 >= q2 and q1 <= q2);\n",
+   "offset": 538
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "\n--\n-- Test the planner's ability to produce cheap startup plans with Append nodes\n--\n\n-- Ensure we get a Nested Loop join between tenk1 and tenk2\nexplain (costs off)\nselect t1.unique1 from tenk1 t1\ninner join tenk2 t2 on t1.tenthous = t2.tenthous\n   union all\n(values(1)) limit 1;\n",
+   "offset": 543
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "\n-- Ensure there is no problem if cheapest_startup_path is NULL\nexplain (costs off)\nselect * from tenk1 t1\nleft join lateral\n  (select t1.tenthous from tenk2 t2 union all (values(1)))\non true limit 1;\n",
+   "offset": 554
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/union.out\", \"first_judged_line\": 543, \"judged_steps\": [186, 187], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 560], \"test_file\": \"src/test/regress/sql/union.sql\", \"unechoed_steps\": []}"
+}

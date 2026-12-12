@@ -1,0 +1,565 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-7c0735bd343c",
+ "source": {
+  "kind": "git",
+  "commit": "7c0735bd343cf080509ce6998bc60c608131fd2b",
+  "date": "2026-11-09T06:20:31-08:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Reject pseudo-types in extended statistics expressions.",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "-- Generic extended statistics support\n\n--\n-- Note: tables for which we check estimated row counts should be created\n-- with autovacuum_enabled = off, so that we don't have unstable results\n-- from auto-analyze happening when we didn't expect it.\n--\n\n-- check the number of estimated/actual rows in the top node\ncreate function check_estimated_rows(text) returns table (estimated int, actual int)\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\n    tmp text[];\n    first_row bool := true;\nbegin\n    for ln in\n        execute format('explain analyze %s', $1)\n    loop\n        if first_row then\n            first_row := false;\n            tmp := regexp_match(ln, 'rows=(\\d*) .* rows=(\\d*)');\n            return query select tmp[1]::int, tmp[2]::int;\n        end if;\n    end loop;\nend;\n$$;\n",
+   "\n-- Verify failures\nCREATE TABLE ext_stats_test (x text, y int, z int, w xid);\n",
+   "CREATE STATISTICS tst;\n",
+   "CREATE STATISTICS tst ON a, b;\n",
+   "CREATE STATISTICS tst FROM sometab;\n",
+   "CREATE STATISTICS tst ON a, b FROM nonexistent;\n",
+   "CREATE STATISTICS tst ON a, b FROM ext_stats_test;\n",
+   "CREATE STATISTICS tst ON x, x, y FROM ext_stats_test;\n",
+   "CREATE STATISTICS tst ON x, x, y, x, x, y, x, x, y FROM ext_stats_test;\n",
+   "CREATE STATISTICS tst ON x, x, y, x, x, (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1) FROM ext_stats_test;\n",
+   "CREATE STATISTICS tst ON (x || 'x'), (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1) FROM ext_stats_test;\n",
+   "CREATE STATISTICS tst ON (x || 'x'), (x || 'x'), y FROM ext_stats_test;\n",
+   "CREATE STATISTICS tst (unrecognized) ON x, y FROM ext_stats_test;\n",
+   "-- unsupported targets\nCREATE STATISTICS tst ON x, y FROM ext_stats_test, ext_stats_test;\n",
+   "CREATE STATISTICS tst ON x, y FROM ext_stats_test, (SELECT * FROM ext_stats_test) AS foo;\n",
+   "CREATE STATISTICS tst ON a FROM (VALUES (x)) AS foo;\n",
+   "CREATE STATISTICS tst ON a FROM foo NATURAL JOIN bar;\n",
+   "CREATE STATISTICS tst ON a FROM (SELECT * FROM ext_stats_test) AS foo;\n",
+   "CREATE STATISTICS tst ON a FROM ext_stats_test s TABLESAMPLE system (x);\n",
+   "CREATE STATISTICS tst ON a FROM XMLTABLE('foo' PASSING 'bar' COLUMNS a text);\n",
+   "CREATE STATISTICS tst ON a FROM JSON_TABLE(jsonb '123', '$' COLUMNS (item int));\n",
+   "CREATE FUNCTION tftest(int) returns table(a int, b int) as $$\nSELECT $1, $1+i FROM generate_series(1,5) g(i);\n$$ LANGUAGE sql IMMUTABLE STRICT;\n",
+   "CREATE STATISTICS alt_stat2 ON a FROM tftest(1);\n",
+   "DROP FUNCTION tftest;\n",
+   "-- incorrect expressions\nCREATE STATISTICS tst ON (y) FROM ext_stats_test; -- single column reference\n",
+   "CREATE STATISTICS tst ON y + z FROM ext_stats_test; -- missing parentheses\n",
+   "CREATE STATISTICS tst ON (x, y) FROM ext_stats_test; -- tuple expression\n",
+   "-- statistics on system column not allowed\nCREATE STATISTICS tst on tableoid from ext_stats_test;\n",
+   "CREATE STATISTICS tst on (tableoid) from ext_stats_test;\n",
+   "CREATE STATISTICS tst on (tableoid::int+1) from ext_stats_test;\n",
+   "CREATE STATISTICS tst (ndistinct) ON xmin from ext_stats_test;\n",
+   "-- statistics kinds are not allowed with univariate statistics\nCREATE STATISTICS tst (ndistinct) ON (y + z) FROM ext_stats_test;\n",
+   "-- multivariate statistics without a less-than operator not supported\nCREATE STATISTICS tst (ndistinct) ON x, w from ext_stats_test;\n",
+   "-- expressions of a pseudo-type (e.g. an anonymous record) not supported, as\n-- such values cannot be interpreted in another session\nCREATE STATISTICS tst ON (row(x, y)) FROM ext_stats_test;\n",
+   "CREATE STATISTICS tst ON (array[row(x, y)]) FROM ext_stats_test;\n",
+   "-- nor are types containing a pseudo-type\nCREATE STATISTICS tst ON (array[NULL::pg_statistic]) FROM ext_stats_test;\n",
+   "CREATE STATISTICS tst ON (array[x::cstring]) FROM ext_stats_test;\n",
+   "-- expressions without a derivable collation not supported\nCREATE TABLE ext_stats_coll (a text COLLATE \"C\", b text COLLATE \"POSIX\");\n",
+   "CREATE STATISTICS tst ON ((a || b)) FROM ext_stats_coll;\n",
+   "DROP TABLE ext_stats_coll;\n",
+   "-- but an expression of a named composite type is fine\nCREATE TYPE ext_stats_rowtype AS (x text, y int);\n",
+   "CREATE STATISTICS tst ON (row(x, y)::ext_stats_rowtype) FROM ext_stats_test;\n",
+   "DROP STATISTICS tst;\n",
+   "DROP TYPE ext_stats_rowtype;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "stats_ext"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "-- Generic extended statistics support\n--\n-- Note: tables for which we check estimated row counts should be created\n-- with autovacuum_enabled = off, so that we don't have unstable results\n-- from auto-analyze happening when we didn't expect it.\n--\n-- check the number of estimated/actual rows in the top node\ncreate function check_estimated_rows(text) returns table (estimated int, actual int)\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\n    tmp text[];\n    first_row bool := true;\nbegin\n    for ln in\n        execute format('explain analyze %s', $1)\n    loop\n        if first_row then\n            first_row := false;\n            tmp := regexp_match(ln, 'rows=(\\d*) .* rows=(\\d*)');\n            return query select tmp[1]::int, tmp[2]::int;\n        end if;\n    end loop;\nend;\n$$;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- Verify failures\nCREATE TABLE ext_stats_test (x text, y int, z int, w xid);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "CREATE STATISTICS tst;\nERROR:  syntax error at or near \";\"\nLINE 1: CREATE STATISTICS tst;\n                             ^\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "CREATE STATISTICS tst ON a, b;\nERROR:  syntax error at or near \";\"\nLINE 1: CREATE STATISTICS tst ON a, b;\n                                     ^\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "CREATE STATISTICS tst FROM sometab;\nERROR:  syntax error at or near \"FROM\"\nLINE 1: CREATE STATISTICS tst FROM sometab;\n                              ^\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "CREATE STATISTICS tst ON a, b FROM nonexistent;\nERROR:  relation \"nonexistent\" does not exist\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "CREATE STATISTICS tst ON a, b FROM ext_stats_test;\nERROR:  column \"a\" does not exist\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "CREATE STATISTICS tst ON x, x, y FROM ext_stats_test;\nERROR:  duplicate column name in statistics definition\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE STATISTICS tst ON x, x, y, x, x, y, x, x, y FROM ext_stats_test;\nERROR:  cannot have more than 8 columns in statistics\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "CREATE STATISTICS tst ON x, x, y, x, x, (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1) FROM ext_stats_test;\nERROR:  cannot have more than 8 columns in statistics\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "CREATE STATISTICS tst ON (x || 'x'), (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1) FROM ext_stats_test;\nERROR:  cannot have more than 8 columns in statistics\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "CREATE STATISTICS tst ON (x || 'x'), (x || 'x'), y FROM ext_stats_test;\nERROR:  duplicate expression in statistics definition\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "CREATE STATISTICS tst (unrecognized) ON x, y FROM ext_stats_test;\nERROR:  unrecognized statistics kind \"unrecognized\"\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "-- unsupported targets\nCREATE STATISTICS tst ON x, y FROM ext_stats_test, ext_stats_test;\nERROR:  only a single relation is allowed in CREATE STATISTICS\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "CREATE STATISTICS tst ON x, y FROM ext_stats_test, (SELECT * FROM ext_stats_test) AS foo;\nERROR:  only a single relation is allowed in CREATE STATISTICS\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "CREATE STATISTICS tst ON a FROM (VALUES (x)) AS foo;\nERROR:  CREATE STATISTICS only supports relation names in the FROM clause\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "CREATE STATISTICS tst ON a FROM foo NATURAL JOIN bar;\nERROR:  CREATE STATISTICS only supports relation names in the FROM clause\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "CREATE STATISTICS tst ON a FROM (SELECT * FROM ext_stats_test) AS foo;\nERROR:  CREATE STATISTICS only supports relation names in the FROM clause\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "CREATE STATISTICS tst ON a FROM ext_stats_test s TABLESAMPLE system (x);\nERROR:  CREATE STATISTICS only supports relation names in the FROM clause\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "CREATE STATISTICS tst ON a FROM XMLTABLE('foo' PASSING 'bar' COLUMNS a text);\nERROR:  CREATE STATISTICS only supports relation names in the FROM clause\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "CREATE STATISTICS tst ON a FROM JSON_TABLE(jsonb '123', '$' COLUMNS (item int));\nERROR:  CREATE STATISTICS only supports relation names in the FROM clause\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "CREATE FUNCTION tftest(int) returns table(a int, b int) as $$\nSELECT $1, $1+i FROM generate_series(1,5) g(i);\n$$ LANGUAGE sql IMMUTABLE STRICT;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "CREATE STATISTICS alt_stat2 ON a FROM tftest(1);\nERROR:  CREATE STATISTICS only supports relation names in the FROM clause\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "DROP FUNCTION tftest;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "-- incorrect expressions\nCREATE STATISTICS tst ON (y) FROM ext_stats_test; -- single column reference\nERROR:  cannot create extended statistics on a single non-virtual column\nDETAIL:  Univariate statistics are already built for each individual non-virtual table column.\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "CREATE STATISTICS tst ON y + z FROM ext_stats_test; -- missing parentheses\nERROR:  syntax error at or near \"+\"\nLINE 1: CREATE STATISTICS tst ON y + z FROM ext_stats_test;\n                                   ^\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "CREATE STATISTICS tst ON (x, y) FROM ext_stats_test; -- tuple expression\nERROR:  syntax error at or near \",\"\nLINE 1: CREATE STATISTICS tst ON (x, y) FROM ext_stats_test;\n                                   ^\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "-- statistics on system column not allowed\nCREATE STATISTICS tst on tableoid from ext_stats_test;\nERROR:  statistics creation on system columns is not supported\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "CREATE STATISTICS tst on (tableoid) from ext_stats_test;\nERROR:  statistics creation on system columns is not supported\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "CREATE STATISTICS tst on (tableoid::int+1) from ext_stats_test;\nERROR:  statistics creation on system columns is not supported\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "CREATE STATISTICS tst (ndistinct) ON xmin from ext_stats_test;\nERROR:  statistics creation on system columns is not supported\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- statistics kinds are not allowed with univariate statistics\nCREATE STATISTICS tst (ndistinct) ON (y + z) FROM ext_stats_test;\nERROR:  cannot specify statistics kinds when building univariate statistics\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- multivariate statistics without a less-than operator not supported\nCREATE STATISTICS tst (ndistinct) ON x, w from ext_stats_test;\nERROR:  cannot create multivariate statistics on column \"w\"\nDETAIL:  The type xid has no default btree operator class.\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "-- expressions of a pseudo-type (e.g. an anonymous record) not supported, as\n-- such values cannot be interpreted in another session\nCREATE STATISTICS tst ON (row(x, y)) FROM ext_stats_test;\nERROR:  expression has pseudo-type record\n",
+    "judged": true
+   },
+   {
+    "step": 34,
+    "expected": "CREATE STATISTICS tst ON (array[row(x, y)]) FROM ext_stats_test;\nERROR:  expression has pseudo-type record[]\n",
+    "judged": true
+   },
+   {
+    "step": 35,
+    "expected": "-- nor are types containing a pseudo-type\nCREATE STATISTICS tst ON (array[NULL::pg_statistic]) FROM ext_stats_test;\nERROR:  column \"stavalues1\" has pseudo-type anyarray\n",
+    "judged": true
+   },
+   {
+    "step": 36,
+    "expected": "CREATE STATISTICS tst ON (array[x::cstring]) FROM ext_stats_test;\nERROR:  expression has pseudo-type cstring\n",
+    "judged": true
+   },
+   {
+    "step": 37,
+    "expected": "-- expressions without a derivable collation not supported\nCREATE TABLE ext_stats_coll (a text COLLATE \"C\", b text COLLATE \"POSIX\");\n",
+    "judged": true
+   },
+   {
+    "step": 38,
+    "expected": "CREATE STATISTICS tst ON ((a || b)) FROM ext_stats_coll;\nERROR:  no collation was derived for expression with collatable type text\nHINT:  Use the COLLATE clause to set the collation explicitly.\n",
+    "judged": true
+   },
+   {
+    "step": 39,
+    "expected": "DROP TABLE ext_stats_coll;\n",
+    "judged": true
+   },
+   {
+    "step": 40,
+    "expected": "-- but an expression of a named composite type is fine\nCREATE TYPE ext_stats_rowtype AS (x text, y int);\n",
+    "judged": true
+   },
+   {
+    "step": 41,
+    "expected": "CREATE STATISTICS tst ON (row(x, y)::ext_stats_rowtype) FROM ext_stats_test;\n",
+    "judged": true
+   },
+   {
+    "step": 42,
+    "expected": "DROP STATISTICS tst;\n",
+    "judged": true
+   },
+   {
+    "step": 43,
+    "expected": "DROP TYPE ext_stats_rowtype;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "7c0735bd343cf080509ce6998bc60c608131fd2b",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "-- Generic extended statistics support\n\n--\n-- Note: tables for which we check estimated row counts should be created\n-- with autovacuum_enabled = off, so that we don't have unstable results\n-- from auto-analyze happening when we didn't expect it.\n--\n\n-- check the number of estimated/actual rows in the top node\ncreate function check_estimated_rows(text) returns table (estimated int, actual int)\nlanguage plpgsql as\n$$\ndeclare\n    ln text;\n    tmp text[];\n    first_row bool := true;\nbegin\n    for ln in\n        execute format('explain analyze %s', $1)\n    loop\n        if first_row then\n            first_row := false;\n            tmp := regexp_match(ln, 'rows=(\\d*) .* rows=(\\d*)');\n            return query select tmp[1]::int, tmp[2]::int;\n        end if;\n    end loop;\nend;\n$$;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- Verify failures\nCREATE TABLE ext_stats_test (x text, y int, z int, w xid);\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "CREATE STATISTICS tst;\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "CREATE STATISTICS tst ON a, b;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "CREATE STATISTICS tst FROM sometab;\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "CREATE STATISTICS tst ON a, b FROM nonexistent;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "CREATE STATISTICS tst ON a, b FROM ext_stats_test;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "CREATE STATISTICS tst ON x, x, y FROM ext_stats_test;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE STATISTICS tst ON x, x, y, x, x, y, x, x, y FROM ext_stats_test;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "CREATE STATISTICS tst ON x, x, y, x, x, (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1) FROM ext_stats_test;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "CREATE STATISTICS tst ON (x || 'x'), (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1), (x || 'x'), (x || 'x'), (y + 1) FROM ext_stats_test;\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "CREATE STATISTICS tst ON (x || 'x'), (x || 'x'), y FROM ext_stats_test;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE STATISTICS tst (unrecognized) ON x, y FROM ext_stats_test;\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "-- unsupported targets\nCREATE STATISTICS tst ON x, y FROM ext_stats_test, ext_stats_test;\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "CREATE STATISTICS tst ON x, y FROM ext_stats_test, (SELECT * FROM ext_stats_test) AS foo;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "CREATE STATISTICS tst ON a FROM (VALUES (x)) AS foo;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "CREATE STATISTICS tst ON a FROM foo NATURAL JOIN bar;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "CREATE STATISTICS tst ON a FROM (SELECT * FROM ext_stats_test) AS foo;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "CREATE STATISTICS tst ON a FROM ext_stats_test s TABLESAMPLE system (x);\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "CREATE STATISTICS tst ON a FROM XMLTABLE('foo' PASSING 'bar' COLUMNS a text);\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "CREATE STATISTICS tst ON a FROM JSON_TABLE(jsonb '123', '$' COLUMNS (item int));\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "CREATE FUNCTION tftest(int) returns table(a int, b int) as $$\nSELECT $1, $1+i FROM generate_series(1,5) g(i);\n$$ LANGUAGE sql IMMUTABLE STRICT;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "CREATE STATISTICS alt_stat2 ON a FROM tftest(1);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "DROP FUNCTION tftest;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "-- incorrect expressions\nCREATE STATISTICS tst ON (y) FROM ext_stats_test; -- single column reference\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "CREATE STATISTICS tst ON y + z FROM ext_stats_test; -- missing parentheses\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "CREATE STATISTICS tst ON (x, y) FROM ext_stats_test; -- tuple expression\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "-- statistics on system column not allowed\nCREATE STATISTICS tst on tableoid from ext_stats_test;\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "CREATE STATISTICS tst on (tableoid) from ext_stats_test;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "CREATE STATISTICS tst on (tableoid::int+1) from ext_stats_test;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "CREATE STATISTICS tst (ndistinct) ON xmin from ext_stats_test;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "-- statistics kinds are not allowed with univariate statistics\nCREATE STATISTICS tst (ndistinct) ON (y + z) FROM ext_stats_test;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "-- multivariate statistics without a less-than operator not supported\nCREATE STATISTICS tst (ndistinct) ON x, w from ext_stats_test;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "-- expressions of a pseudo-type (e.g. an anonymous record) not supported, as\n-- such values cannot be interpreted in another session\nCREATE STATISTICS tst ON (row(x, y)) FROM ext_stats_test;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "CREATE STATISTICS tst ON (array[row(x, y)]) FROM ext_stats_test;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "-- nor are types containing a pseudo-type\nCREATE STATISTICS tst ON (array[NULL::pg_statistic]) FROM ext_stats_test;\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "CREATE STATISTICS tst ON (array[x::cstring]) FROM ext_stats_test;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "-- expressions without a derivable collation not supported\nCREATE TABLE ext_stats_coll (a text COLLATE \"C\", b text COLLATE \"POSIX\");\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "CREATE STATISTICS tst ON ((a || b)) FROM ext_stats_coll;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "DROP TABLE ext_stats_coll;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "-- but an expression of a named composite type is fine\nCREATE TYPE ext_stats_rowtype AS (x text, y int);\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "CREATE STATISTICS tst ON (row(x, y)::ext_stats_rowtype) FROM ext_stats_test;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "DROP STATISTICS tst;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "DROP TYPE ext_stats_rowtype;\n",
+   "offset": 85
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/stats_ext.out\", \"first_judged_line\": 70, \"judged_steps\": [33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [], \"setup_files\": [], \"steps_lines\": [1, 85], \"test_file\": \"src/test/regress/sql/stats_ext.sql\", \"unechoed_steps\": []}"
+}

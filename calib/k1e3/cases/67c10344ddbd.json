@@ -1,0 +1,925 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-67c10344ddbd",
+ "source": {
+  "kind": "git",
+  "commit": "67c10344ddbd1073f1b7aafb09d1b196a48735a1",
+  "date": "2026-11-20T17:07:37+02:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Always prune dead members in MultiXactIdExpand, to fix assertion",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Tests for some likely failure cases with combo cmin/cmax mechanism\n--\nCREATE TEMP TABLE combocidtest (foobar int);\n",
+   "\nBEGIN;\n",
+   "\n-- a few dummy ops to push up the CommandId counter\nINSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "\nINSERT INTO combocidtest VALUES (1);\n",
+   "INSERT INTO combocidtest VALUES (2);\n",
+   "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "\nSAVEPOINT s1;\n",
+   "\nUPDATE combocidtest SET foobar = foobar + 10;\n",
+   "\n-- here we should see only updated tuples\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "\nROLLBACK TO s1;\n",
+   "\n-- now we should see old tuples, but with combo CIDs starting at 0\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "\nCOMMIT;\n",
+   "\n-- combo data is not there anymore, but should still see tuples\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "\n-- Test combo CIDs with portals\nBEGIN;\n",
+   "\nINSERT INTO combocidtest VALUES (333);\n",
+   "\nDECLARE c CURSOR FOR SELECT ctid,cmin,* FROM combocidtest;\n",
+   "\nDELETE FROM combocidtest;\n",
+   "\nFETCH ALL FROM c;\n",
+   "\nROLLBACK;\n",
+   "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "\n-- check behavior with locked tuples\nBEGIN;\n",
+   "\n-- a few dummy ops to push up the CommandId counter\nINSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "\nINSERT INTO combocidtest VALUES (444);\n",
+   "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "\nSAVEPOINT s1;\n",
+   "\n-- this doesn't affect cmin\nSELECT ctid,cmin,* FROM combocidtest FOR UPDATE;\n",
+   "SELECT ctid,cmin,* FROM combocidtest;\n",
+   "\n-- but this does\nUPDATE combocidtest SET foobar = foobar + 10;\n",
+   "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "\nROLLBACK TO s1;\n",
+   "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "\nCOMMIT;\n",
+   "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "\n-- test for bug reported in\n-- CABRT9RC81YUf1=jsmWopcKJEro=VoeG2ou6sPwyOUTx_qteRsg@mail.gmail.com\nCREATE TABLE IF NOT EXISTS testcase(\n\tid int PRIMARY KEY,\n\tbalance numeric\n);\n",
+   "INSERT INTO testcase VALUES (1, 0);\n",
+   "BEGIN;\n",
+   "SELECT * FROM testcase WHERE testcase.id = 1 FOR UPDATE;\n",
+   "UPDATE testcase SET balance = balance + 400 WHERE id=1;\n",
+   "SAVEPOINT subxact;\n",
+   "UPDATE testcase SET balance = balance - 100 WHERE id=1;\n",
+   "ROLLBACK TO SAVEPOINT subxact;\n",
+   "-- should return one tuple\nSELECT * FROM testcase WHERE id = 1 FOR UPDATE;\n",
+   "ROLLBACK;\n",
+   "DROP TABLE testcase;\n",
+   "\n-- Test for bug reported in\n-- CAOG+RQ6ECiiFH7bb7e1M0bkd0whprp=T0u=rvARSaPOGrY-NDQ@mail.gmail.com.\n-- The bug was not in combocid handling, but the sequence of commands\n-- is very similar to the previous case.\n--\n-- If the new tuple of an UPDATE needs toasting or doesn't fit on the\n-- page, heap_update() temporarily releases the buffer lock.  Before\n-- doing so, it marks the old tuple as locked, and that tripped an\n-- assertion if the tuple was already locked in the same mode earlier\n-- in the transaction, and the multixid also contained an aborted\n-- updating transaction.  The assertion assumed that the multixid on\n-- the tuple was lock-only, but didn't take the possibility of an\n-- aborted updating XID into account.  That was fixed by making\n-- MultiXactIdExpand() to remove the aborted XID in all cases, making\n-- the assertion valid again.\nCREATE TABLE testcase(\n\tid int PRIMARY KEY,\n\tval text\n);\n",
+   "INSERT INTO testcase VALUES (1, '');\n",
+   "BEGIN;\n",
+   "-- Lock the row in the top transaction\nSELECT id FROM testcase WHERE id = 1 FOR NO KEY UPDATE;\n",
+   "\n-- Update the row in a subtransaction, creating a multixid, and abort\n-- the subtransaction.\nSAVEPOINT subxact;\n",
+   "UPDATE testcase SET val = 'subxact' WHERE id = 1;\n",
+   "ROLLBACK TO SAVEPOINT subxact;\n",
+   "RELEASE SAVEPOINT subxact;\n",
+   "\n-- Update the row again in the same top-level transaction.  The new\n-- value is large so that it needs to be toasted; that triggers the\n-- codepath in heap_update() that first locks the tuple.  Thanks to\n-- the FOR NO KEY UPDATE select earlier in the transaction, the tuple\n-- is already locked.\nUPDATE testcase SET val = repeat('x', 10000) WHERE id = 1;\n",
+   "\n-- Should return the updated tuple\nSELECT id, length(val) FROM testcase;\n",
+   "COMMIT;\n",
+   "\nDROP TABLE testcase;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "combocid"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Tests for some likely failure cases with combo cmin/cmax mechanism\n--\nCREATE TEMP TABLE combocidtest (foobar int);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- a few dummy ops to push up the CommandId counter\nINSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "INSERT INTO combocidtest VALUES (1);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "INSERT INTO combocidtest VALUES (2);\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |   10 |      1\n (0,2) |   11 |      2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SAVEPOINT s1;\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "UPDATE combocidtest SET foobar = foobar + 10;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "-- here we should see only updated tuples\nSELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,3) |   12 |     11\n (0,4) |   12 |     12\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "ROLLBACK TO s1;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- now we should see old tuples, but with combo CIDs starting at 0\nSELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |    0 |      1\n (0,2) |    1 |      2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "-- combo data is not there anymore, but should still see tuples\nSELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |    0 |      1\n (0,2) |    1 |      2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "-- Test combo CIDs with portals\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "INSERT INTO combocidtest VALUES (333);\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "DECLARE c CURSOR FOR SELECT ctid,cmin,* FROM combocidtest;\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "DELETE FROM combocidtest;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "FETCH ALL FROM c;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |    1 |      1\n (0,2) |    1 |      2\n (0,5) |    0 |    333\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "SELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |    1 |      1\n (0,2) |    1 |      2\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- check behavior with locked tuples\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "-- a few dummy ops to push up the CommandId counter\nINSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "INSERT INTO combocidtest VALUES (444);\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "SELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |    1 |      1\n (0,2) |    1 |      2\n (0,6) |   10 |    444\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "SAVEPOINT s1;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "-- this doesn't affect cmin\nSELECT ctid,cmin,* FROM combocidtest FOR UPDATE;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |    1 |      1\n (0,2) |    1 |      2\n (0,6) |   10 |    444\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "SELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |    1 |      1\n (0,2) |    1 |      2\n (0,6) |   10 |    444\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "-- but this does\nUPDATE combocidtest SET foobar = foobar + 10;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "SELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,7) |   12 |     11\n (0,8) |   12 |     12\n (0,9) |   12 |    454\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "ROLLBACK TO s1;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |   12 |      1\n (0,2) |   12 |      2\n (0,6) |    0 |    444\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "SELECT ctid,cmin,* FROM combocidtest;\n ctid  | cmin | foobar \n-------+------+--------\n (0,1) |   12 |      1\n (0,2) |   12 |      2\n (0,6) |    0 |    444\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "-- test for bug reported in\n-- CABRT9RC81YUf1=jsmWopcKJEro=VoeG2ou6sPwyOUTx_qteRsg@mail.gmail.com\nCREATE TABLE IF NOT EXISTS testcase(\n\tid int PRIMARY KEY,\n\tbalance numeric\n);\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "INSERT INTO testcase VALUES (1, 0);\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SELECT * FROM testcase WHERE testcase.id = 1 FOR UPDATE;\n id | balance \n----+---------\n  1 |       0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "UPDATE testcase SET balance = balance + 400 WHERE id=1;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "SAVEPOINT subxact;\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "UPDATE testcase SET balance = balance - 100 WHERE id=1;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "ROLLBACK TO SAVEPOINT subxact;\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "-- should return one tuple\nSELECT * FROM testcase WHERE id = 1 FOR UPDATE;\n id | balance \n----+---------\n  1 |     400\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "DROP TABLE testcase;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "-- Test for bug reported in\n-- CAOG+RQ6ECiiFH7bb7e1M0bkd0whprp=T0u=rvARSaPOGrY-NDQ@mail.gmail.com.\n-- The bug was not in combocid handling, but the sequence of commands\n-- is very similar to the previous case.\n--\n-- If the new tuple of an UPDATE needs toasting or doesn't fit on the\n-- page, heap_update() temporarily releases the buffer lock.  Before\n-- doing so, it marks the old tuple as locked, and that tripped an\n-- assertion if the tuple was already locked in the same mode earlier\n-- in the transaction, and the multixid also contained an aborted\n-- updating transaction.  The assertion assumed that the multixid on\n-- the tuple was lock-only, but didn't take the possibility of an\n-- aborted updating XID into account.  That was fixed by making\n-- MultiXactIdExpand() to remove the aborted XID in all cases, making\n-- the assertion valid again.\nCREATE TABLE testcase(\n\tid int PRIMARY KEY,\n\tval text\n);\n",
+    "judged": true
+   },
+   {
+    "step": 63,
+    "expected": "INSERT INTO testcase VALUES (1, '');\n",
+    "judged": true
+   },
+   {
+    "step": 64,
+    "expected": "BEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 65,
+    "expected": "-- Lock the row in the top transaction\nSELECT id FROM testcase WHERE id = 1 FOR NO KEY UPDATE;\n id \n----\n  1\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 66,
+    "expected": "-- Update the row in a subtransaction, creating a multixid, and abort\n-- the subtransaction.\nSAVEPOINT subxact;\n",
+    "judged": true
+   },
+   {
+    "step": 67,
+    "expected": "UPDATE testcase SET val = 'subxact' WHERE id = 1;\n",
+    "judged": true
+   },
+   {
+    "step": 68,
+    "expected": "ROLLBACK TO SAVEPOINT subxact;\n",
+    "judged": true
+   },
+   {
+    "step": 69,
+    "expected": "RELEASE SAVEPOINT subxact;\n",
+    "judged": true
+   },
+   {
+    "step": 70,
+    "expected": "-- Update the row again in the same top-level transaction.  The new\n-- value is large so that it needs to be toasted; that triggers the\n-- codepath in heap_update() that first locks the tuple.  Thanks to\n-- the FOR NO KEY UPDATE select earlier in the transaction, the tuple\n-- is already locked.\nUPDATE testcase SET val = repeat('x', 10000) WHERE id = 1;\n",
+    "judged": true
+   },
+   {
+    "step": 71,
+    "expected": "-- Should return the updated tuple\nSELECT id, length(val) FROM testcase;\n id | length \n----+--------\n  1 |  10000\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 72,
+    "expected": "COMMIT;\n",
+    "judged": true
+   },
+   {
+    "step": 73,
+    "expected": "DROP TABLE testcase;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "67c10344ddbd1073f1b7aafb09d1b196a48735a1",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Tests for some likely failure cases with combo cmin/cmax mechanism\n--\nCREATE TEMP TABLE combocidtest (foobar int);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\nBEGIN;\n",
+   "offset": 5
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- a few dummy ops to push up the CommandId counter\nINSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 7
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 11
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 12
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\nINSERT INTO combocidtest VALUES (1);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "INSERT INTO combocidtest VALUES (2);\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\nSAVEPOINT s1;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "\nUPDATE combocidtest SET foobar = foobar + 10;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "\n-- here we should see only updated tuples\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nROLLBACK TO s1;\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- now we should see old tuples, but with combo CIDs starting at 0\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nCOMMIT;\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\n-- combo data is not there anymore, but should still see tuples\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\n-- Test combo CIDs with portals\nBEGIN;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nINSERT INTO combocidtest VALUES (333);\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nDECLARE c CURSOR FOR SELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\nDELETE FROM combocidtest;\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nFETCH ALL FROM c;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nROLLBACK;\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- check behavior with locked tuples\nBEGIN;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\n-- a few dummy ops to push up the CommandId counter\nINSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "INSERT INTO combocidtest SELECT 1 LIMIT 0;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nINSERT INTO combocidtest VALUES (444);\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nSAVEPOINT s1;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\n-- this doesn't affect cmin\nSELECT ctid,cmin,* FROM combocidtest FOR UPDATE;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "SELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "\n-- but this does\nUPDATE combocidtest SET foobar = foobar + 10;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nROLLBACK TO s1;\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nCOMMIT;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\nSELECT ctid,cmin,* FROM combocidtest;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "\n-- test for bug reported in\n-- CABRT9RC81YUf1=jsmWopcKJEro=VoeG2ou6sPwyOUTx_qteRsg@mail.gmail.com\nCREATE TABLE IF NOT EXISTS testcase(\n\tid int PRIMARY KEY,\n\tbalance numeric\n);\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "INSERT INTO testcase VALUES (1, 0);\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "BEGIN;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "SELECT * FROM testcase WHERE testcase.id = 1 FOR UPDATE;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "UPDATE testcase SET balance = balance + 400 WHERE id=1;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SAVEPOINT subxact;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "UPDATE testcase SET balance = balance - 100 WHERE id=1;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "ROLLBACK TO SAVEPOINT subxact;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "-- should return one tuple\nSELECT * FROM testcase WHERE id = 1 FOR UPDATE;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "ROLLBACK;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "DROP TABLE testcase;\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\n-- Test for bug reported in\n-- CAOG+RQ6ECiiFH7bb7e1M0bkd0whprp=T0u=rvARSaPOGrY-NDQ@mail.gmail.com.\n-- The bug was not in combocid handling, but the sequence of commands\n-- is very similar to the previous case.\n--\n-- If the new tuple of an UPDATE needs toasting or doesn't fit on the\n-- page, heap_update() temporarily releases the buffer lock.  Before\n-- doing so, it marks the old tuple as locked, and that tripped an\n-- assertion if the tuple was already locked in the same mode earlier\n-- in the transaction, and the multixid also contained an aborted\n-- updating transaction.  The assertion assumed that the multixid on\n-- the tuple was lock-only, but didn't take the possibility of an\n-- aborted updating XID into account.  That was fixed by making\n-- MultiXactIdExpand() to remove the aborted XID in all cases, making\n-- the assertion valid again.\nCREATE TABLE testcase(\n\tid int PRIMARY KEY,\n\tval text\n);\n",
+   "offset": 112
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "INSERT INTO testcase VALUES (1, '');\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "BEGIN;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "-- Lock the row in the top transaction\nSELECT id FROM testcase WHERE id = 1 FOR NO KEY UPDATE;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\n-- Update the row in a subtransaction, creating a multixid, and abort\n-- the subtransaction.\nSAVEPOINT subxact;\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "UPDATE testcase SET val = 'subxact' WHERE id = 1;\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "ROLLBACK TO SAVEPOINT subxact;\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "RELEASE SAVEPOINT subxact;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n-- Update the row again in the same top-level transaction.  The new\n-- value is large so that it needs to be toasted; that triggers the\n-- codepath in heap_update() that first locks the tuple.  Thanks to\n-- the FOR NO KEY UPDATE select earlier in the transaction, the tuple\n-- is already locked.\nUPDATE testcase SET val = repeat('x', 10000) WHERE id = 1;\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\n-- Should return the updated tuple\nSELECT id, length(val) FROM testcase;\n",
+   "offset": 150
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "COMMIT;\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nDROP TABLE testcase;\n",
+   "offset": 154
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/combocid.out\", \"first_judged_line\": 112, \"judged_steps\": [62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"cursor\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 155], \"test_file\": \"src/test/regress/sql/combocid.sql\", \"unechoed_steps\": []}"
+}

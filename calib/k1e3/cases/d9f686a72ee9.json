@@ -1,0 +1,1429 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-d9f686a72ee9",
+ "source": {
+  "kind": "git",
+  "commit": "d9f686a72ee91f6773e5d2bc52994db8d7157a8e",
+  "date": "2024-04-18T15:35:15+02:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix restore of not-null constraints with inheritance",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- CONSTRAINTS\n-- Constraints can be specified with:\n--  - DEFAULT clause\n--  - CHECK clauses\n--  - PRIMARY KEY clauses\n--  - UNIQUE clauses\n--  - EXCLUDE clauses\n--\n\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "\n--\n-- DEFAULT syntax\n--\n\nCREATE TABLE DEFAULT_TBL (i int DEFAULT 100,\n\tx text DEFAULT 'vadim', f float8 DEFAULT 123.456);\n",
+   "\nINSERT INTO DEFAULT_TBL VALUES (1, 'thomas', 57.0613);\n",
+   "INSERT INTO DEFAULT_TBL VALUES (1, 'bruce');\n",
+   "INSERT INTO DEFAULT_TBL (i, f) VALUES (2, 987.654);\n",
+   "INSERT INTO DEFAULT_TBL (x) VALUES ('marc');\n",
+   "INSERT INTO DEFAULT_TBL VALUES (3, null, 1.0);\n",
+   "\nSELECT * FROM DEFAULT_TBL;\n",
+   "\nCREATE SEQUENCE DEFAULT_SEQ;\n",
+   "\nCREATE TABLE DEFAULTEXPR_TBL (i1 int DEFAULT 100 + (200-199) * 2,\n\ti2 int DEFAULT nextval('default_seq'));\n",
+   "\nINSERT INTO DEFAULTEXPR_TBL VALUES (-1, -2);\n",
+   "INSERT INTO DEFAULTEXPR_TBL (i1) VALUES (-3);\n",
+   "INSERT INTO DEFAULTEXPR_TBL (i2) VALUES (-4);\n",
+   "INSERT INTO DEFAULTEXPR_TBL (i2) VALUES (NULL);\n",
+   "\nSELECT * FROM DEFAULTEXPR_TBL;\n",
+   "\n-- syntax errors\n--  test for extraneous comma\nCREATE TABLE error_tbl (i int DEFAULT (100, ));\n",
+   "--  this will fail because gram.y uses b_expr not a_expr for defaults,\n--  to avoid a shift/reduce conflict that arises from NOT NULL being\n--  part of the column definition syntax:\nCREATE TABLE error_tbl (b1 bool DEFAULT 1 IN (1, 2));\n",
+   "--  this should work, however:\nCREATE TABLE error_tbl (b1 bool DEFAULT (1 IN (1, 2)));\n",
+   "\nDROP TABLE error_tbl;\n",
+   "\n--\n-- CHECK syntax\n--\n\nCREATE TABLE CHECK_TBL (x int,\n\tCONSTRAINT CHECK_CON CHECK (x > 3));\n",
+   "\nINSERT INTO CHECK_TBL VALUES (5);\n",
+   "INSERT INTO CHECK_TBL VALUES (4);\n",
+   "INSERT INTO CHECK_TBL VALUES (3);\n",
+   "INSERT INTO CHECK_TBL VALUES (2);\n",
+   "INSERT INTO CHECK_TBL VALUES (6);\n",
+   "INSERT INTO CHECK_TBL VALUES (1);\n",
+   "\nSELECT * FROM CHECK_TBL;\n",
+   "\nCREATE SEQUENCE CHECK_SEQ;\n",
+   "\nCREATE TABLE CHECK2_TBL (x int, y text, z int,\n\tCONSTRAINT SEQUENCE_CON\n\tCHECK (x > 3 and y <> 'check failed' and z < 8));\n",
+   "\nINSERT INTO CHECK2_TBL VALUES (4, 'check ok', -2);\n",
+   "INSERT INTO CHECK2_TBL VALUES (1, 'x check failed', -2);\n",
+   "INSERT INTO CHECK2_TBL VALUES (5, 'z check failed', 10);\n",
+   "INSERT INTO CHECK2_TBL VALUES (0, 'check failed', -2);\n",
+   "INSERT INTO CHECK2_TBL VALUES (6, 'check failed', 11);\n",
+   "INSERT INTO CHECK2_TBL VALUES (7, 'check ok', 7);\n",
+   "\nSELECT * from CHECK2_TBL;\n",
+   "\n--\n-- Check constraints on INSERT\n--\n\nCREATE SEQUENCE INSERT_SEQ;\n",
+   "\nCREATE TABLE INSERT_TBL (x INT DEFAULT nextval('insert_seq'),\n\ty TEXT DEFAULT '-NULL-',\n\tz INT DEFAULT -1 * currval('insert_seq'),\n\tCONSTRAINT INSERT_TBL_CON CHECK (x >= 3 AND y <> 'check failed' AND x < 8),\n\tCHECK (x + z = 0));\n",
+   "\nINSERT INTO INSERT_TBL(x,z) VALUES (2, -2);\n",
+   "\nSELECT * FROM INSERT_TBL;\n",
+   "\nSELECT 'one' AS one, nextval('insert_seq');\n",
+   "\nINSERT INTO INSERT_TBL(y) VALUES ('Y');\n",
+   "INSERT INTO INSERT_TBL(y) VALUES ('Y');\n",
+   "INSERT INTO INSERT_TBL(x,z) VALUES (1, -2);\n",
+   "INSERT INTO INSERT_TBL(z,x) VALUES (-7,  7);\n",
+   "INSERT INTO INSERT_TBL VALUES (5, 'check failed', -5);\n",
+   "INSERT INTO INSERT_TBL VALUES (7, '!check failed', -7);\n",
+   "INSERT INTO INSERT_TBL(y) VALUES ('-!NULL-');\n",
+   "\nSELECT * FROM INSERT_TBL;\n",
+   "\nINSERT INTO INSERT_TBL(y,z) VALUES ('check failed', 4);\n",
+   "INSERT INTO INSERT_TBL(x,y) VALUES (5, 'check failed');\n",
+   "INSERT INTO INSERT_TBL(x,y) VALUES (5, '!check failed');\n",
+   "INSERT INTO INSERT_TBL(y) VALUES ('-!NULL-');\n",
+   "\nSELECT * FROM INSERT_TBL;\n",
+   "\nSELECT 'seven' AS one, nextval('insert_seq');\n",
+   "\nINSERT INTO INSERT_TBL(y) VALUES ('Y');\n",
+   "\nSELECT 'eight' AS one, currval('insert_seq');\n",
+   "\n-- According to SQL, it is OK to insert a record that gives rise to NULL\n-- constraint-condition results.  Postgres used to reject this, but it\n-- was wrong:\nINSERT INTO INSERT_TBL VALUES (null, null, null);\n",
+   "\nSELECT * FROM INSERT_TBL;\n",
+   "\n--\n-- Check constraints on system columns\n--\n\nCREATE TABLE SYS_COL_CHECK_TBL (city text, state text, is_capital bool,\n                  altitude int,\n                  CHECK (NOT (is_capital AND tableoid::regclass::text = 'sys_col_check_tbl')));\n",
+   "\nINSERT INTO SYS_COL_CHECK_TBL VALUES ('Seattle', 'Washington', false, 100);\n",
+   "INSERT INTO SYS_COL_CHECK_TBL VALUES ('Olympia', 'Washington', true, 100);\n",
+   "\nSELECT *, tableoid::regclass::text FROM SYS_COL_CHECK_TBL;\n",
+   "\nDROP TABLE SYS_COL_CHECK_TBL;\n",
+   "\n--\n-- Check constraints on system columns other then TableOid should return error\n--\nCREATE TABLE SYS_COL_CHECK_TBL (city text, state text, is_capital bool,\n                  altitude int,\n\t\t\t\t  CHECK (NOT (is_capital AND ctid::text = 'sys_col_check_tbl')));\n",
+   "\n--\n-- Check inheritance of defaults and constraints\n--\n\nCREATE TABLE INSERT_CHILD (cx INT default 42,\n\tcy INT CHECK (cy > x))\n\tINHERITS (INSERT_TBL);\n",
+   "\nINSERT INTO INSERT_CHILD(x,z,cy) VALUES (7,-7,11);\n",
+   "INSERT INTO INSERT_CHILD(x,z,cy) VALUES (7,-7,6);\n",
+   "INSERT INTO INSERT_CHILD(x,z,cy) VALUES (6,-7,7);\n",
+   "INSERT INTO INSERT_CHILD(x,y,z,cy) VALUES (6,'check failed',-6,7);\n",
+   "\nSELECT * FROM INSERT_CHILD;\n",
+   "\nDROP TABLE INSERT_CHILD;\n",
+   "\n--\n-- Check NO INHERIT type of constraints and inheritance\n--\n\nCREATE TABLE ATACC1 (TEST INT\n\tCHECK (TEST > 0) NO INHERIT);\n",
+   "\nCREATE TABLE ATACC2 (TEST2 INT) INHERITS (ATACC1);\n",
+   "-- check constraint is not there on child\nINSERT INTO ATACC2 (TEST) VALUES (-3);\n",
+   "-- check constraint is there on parent\nINSERT INTO ATACC1 (TEST) VALUES (-3);\n",
+   "DROP TABLE ATACC1 CASCADE;\n",
+   "\nCREATE TABLE ATACC1 (TEST INT, TEST2 INT\n\tCHECK (TEST > 0), CHECK (TEST2 > 10) NO INHERIT);\n",
+   "\nCREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+   "-- check constraint is there on child\nINSERT INTO ATACC2 (TEST) VALUES (-3);\n",
+   "-- check constraint is there on parent\nINSERT INTO ATACC1 (TEST) VALUES (-3);\n",
+   "-- check constraint is not there on child\nINSERT INTO ATACC2 (TEST2) VALUES (3);\n",
+   "-- check constraint is there on parent\nINSERT INTO ATACC1 (TEST2) VALUES (3);\n",
+   "DROP TABLE ATACC1 CASCADE;\n",
+   "\n-- NOT NULL NO INHERIT\nCREATE TABLE ATACC1 (a int, not null a no inherit);\n",
+   "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+   "\\d+ ATACC2\n",
+   "DROP TABLE ATACC1, ATACC2;\n",
+   "CREATE TABLE ATACC1 (a int);\n",
+   "ALTER TABLE ATACC1 ADD NOT NULL a NO INHERIT;\n",
+   "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+   "\\d+ ATACC2\n",
+   "DROP TABLE ATACC1, ATACC2;\n",
+   "CREATE TABLE ATACC1 (a int);\n",
+   "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+   "ALTER TABLE ATACC1 ADD NOT NULL a NO INHERIT;\n",
+   "\\d+ ATACC2\n",
+   "DROP TABLE ATACC1, ATACC2;\n",
+   "\n-- overridding a no-inherit constraint with an inheritable one\nCREATE TABLE ATACC2 (a int, CONSTRAINT a_is_not_null NOT NULL a NO INHERIT);\n",
+   "CREATE TABLE ATACC1 (a int);\n",
+   "CREATE TABLE ATACC3 (a int) INHERITS (ATACC2);\n",
+   "INSERT INTO ATACC3 VALUES (null);\t-- make sure we scan atacc3\n",
+   "ALTER TABLE ATACC2 INHERIT ATACC1;\n",
+   "ALTER TABLE ATACC1 ADD CONSTRAINT ditto NOT NULL a;\n",
+   "DELETE FROM ATACC3;\n",
+   "ALTER TABLE ATACC1 ADD CONSTRAINT ditto NOT NULL a;\n",
+   "\\d+ ATACC[123]\n",
+   "ALTER TABLE ATACC2 DROP CONSTRAINT a_is_not_null;\n",
+   "ALTER TABLE ATACC1 DROP CONSTRAINT ditto;\n",
+   "\\d+ ATACC3\n",
+   "DROP TABLE ATACC1, ATACC2, ATACC3;\n",
+   "\n-- The same cannot be achieved this way\nCREATE TABLE ATACC2 (a int, CONSTRAINT a_is_not_null NOT NULL a NO INHERIT);\n",
+   "CREATE TABLE ATACC1 (a int, CONSTRAINT ditto NOT NULL a);\n",
+   "CREATE TABLE ATACC3 (a int) INHERITS (ATACC2);\n",
+   "ALTER TABLE ATACC2 INHERIT ATACC1;\n",
+   "DROP TABLE ATACC1, ATACC2, ATACC3;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "constraints"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- CONSTRAINTS\n-- Constraints can be specified with:\n--  - DEFAULT clause\n--  - CHECK clauses\n--  - PRIMARY KEY clauses\n--  - UNIQUE clauses\n--  - EXCLUDE clauses\n--\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "--\n-- DEFAULT syntax\n--\nCREATE TABLE DEFAULT_TBL (i int DEFAULT 100,\n\tx text DEFAULT 'vadim', f float8 DEFAULT 123.456);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "INSERT INTO DEFAULT_TBL VALUES (1, 'thomas', 57.0613);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "INSERT INTO DEFAULT_TBL VALUES (1, 'bruce');\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "INSERT INTO DEFAULT_TBL (i, f) VALUES (2, 987.654);\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "INSERT INTO DEFAULT_TBL (x) VALUES ('marc');\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "INSERT INTO DEFAULT_TBL VALUES (3, null, 1.0);\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SELECT * FROM DEFAULT_TBL;\n  i  |   x    |    f    \n-----+--------+---------\n   1 | thomas | 57.0613\n   1 | bruce  | 123.456\n   2 | vadim  | 987.654\n 100 | marc   | 123.456\n   3 |        |       1\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE SEQUENCE DEFAULT_SEQ;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "CREATE TABLE DEFAULTEXPR_TBL (i1 int DEFAULT 100 + (200-199) * 2,\n\ti2 int DEFAULT nextval('default_seq'));\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "INSERT INTO DEFAULTEXPR_TBL VALUES (-1, -2);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "INSERT INTO DEFAULTEXPR_TBL (i1) VALUES (-3);\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "INSERT INTO DEFAULTEXPR_TBL (i2) VALUES (-4);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "INSERT INTO DEFAULTEXPR_TBL (i2) VALUES (NULL);\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "SELECT * FROM DEFAULTEXPR_TBL;\n i1  | i2 \n-----+----\n  -1 | -2\n  -3 |  1\n 102 | -4\n 102 |   \n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- syntax errors\n--  test for extraneous comma\nCREATE TABLE error_tbl (i int DEFAULT (100, ));\nERROR:  syntax error at or near \")\"\nLINE 1: CREATE TABLE error_tbl (i int DEFAULT (100, ));\n                                                    ^\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "--  this will fail because gram.y uses b_expr not a_expr for defaults,\n--  to avoid a shift/reduce conflict that arises from NOT NULL being\n--  part of the column definition syntax:\nCREATE TABLE error_tbl (b1 bool DEFAULT 1 IN (1, 2));\nERROR:  syntax error at or near \"IN\"\nLINE 1: CREATE TABLE error_tbl (b1 bool DEFAULT 1 IN (1, 2));\n                                                  ^\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "--  this should work, however:\nCREATE TABLE error_tbl (b1 bool DEFAULT (1 IN (1, 2)));\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "DROP TABLE error_tbl;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "--\n-- CHECK syntax\n--\nCREATE TABLE CHECK_TBL (x int,\n\tCONSTRAINT CHECK_CON CHECK (x > 3));\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "INSERT INTO CHECK_TBL VALUES (5);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "INSERT INTO CHECK_TBL VALUES (4);\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "INSERT INTO CHECK_TBL VALUES (3);\nERROR:  new row for relation \"check_tbl\" violates check constraint \"check_con\"\nDETAIL:  Failing row contains (3).\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "INSERT INTO CHECK_TBL VALUES (2);\nERROR:  new row for relation \"check_tbl\" violates check constraint \"check_con\"\nDETAIL:  Failing row contains (2).\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "INSERT INTO CHECK_TBL VALUES (6);\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "INSERT INTO CHECK_TBL VALUES (1);\nERROR:  new row for relation \"check_tbl\" violates check constraint \"check_con\"\nDETAIL:  Failing row contains (1).\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "SELECT * FROM CHECK_TBL;\n x \n---\n 5\n 4\n 6\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "CREATE SEQUENCE CHECK_SEQ;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "CREATE TABLE CHECK2_TBL (x int, y text, z int,\n\tCONSTRAINT SEQUENCE_CON\n\tCHECK (x > 3 and y <> 'check failed' and z < 8));\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "INSERT INTO CHECK2_TBL VALUES (4, 'check ok', -2);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "INSERT INTO CHECK2_TBL VALUES (1, 'x check failed', -2);\nERROR:  new row for relation \"check2_tbl\" violates check constraint \"sequence_con\"\nDETAIL:  Failing row contains (1, x check failed, -2).\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "INSERT INTO CHECK2_TBL VALUES (5, 'z check failed', 10);\nERROR:  new row for relation \"check2_tbl\" violates check constraint \"sequence_con\"\nDETAIL:  Failing row contains (5, z check failed, 10).\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "INSERT INTO CHECK2_TBL VALUES (0, 'check failed', -2);\nERROR:  new row for relation \"check2_tbl\" violates check constraint \"sequence_con\"\nDETAIL:  Failing row contains (0, check failed, -2).\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO CHECK2_TBL VALUES (6, 'check failed', 11);\nERROR:  new row for relation \"check2_tbl\" violates check constraint \"sequence_con\"\nDETAIL:  Failing row contains (6, check failed, 11).\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "INSERT INTO CHECK2_TBL VALUES (7, 'check ok', 7);\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "SELECT * from CHECK2_TBL;\n x |    y     | z  \n---+----------+----\n 4 | check ok | -2\n 7 | check ok |  7\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "--\n-- Check constraints on INSERT\n--\nCREATE SEQUENCE INSERT_SEQ;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "CREATE TABLE INSERT_TBL (x INT DEFAULT nextval('insert_seq'),\n\ty TEXT DEFAULT '-NULL-',\n\tz INT DEFAULT -1 * currval('insert_seq'),\n\tCONSTRAINT INSERT_TBL_CON CHECK (x >= 3 AND y <> 'check failed' AND x < 8),\n\tCHECK (x + z = 0));\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "INSERT INTO INSERT_TBL(x,z) VALUES (2, -2);\nERROR:  new row for relation \"insert_tbl\" violates check constraint \"insert_tbl_con\"\nDETAIL:  Failing row contains (2, -NULL-, -2).\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "SELECT * FROM INSERT_TBL;\n x | y | z \n---+---+---\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "SELECT 'one' AS one, nextval('insert_seq');\n one | nextval \n-----+---------\n one |       1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "INSERT INTO INSERT_TBL(y) VALUES ('Y');\nERROR:  new row for relation \"insert_tbl\" violates check constraint \"insert_tbl_con\"\nDETAIL:  Failing row contains (2, Y, -2).\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "INSERT INTO INSERT_TBL(y) VALUES ('Y');\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "INSERT INTO INSERT_TBL(x,z) VALUES (1, -2);\nERROR:  new row for relation \"insert_tbl\" violates check constraint \"insert_tbl_check\"\nDETAIL:  Failing row contains (1, -NULL-, -2).\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "INSERT INTO INSERT_TBL(z,x) VALUES (-7,  7);\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "INSERT INTO INSERT_TBL VALUES (5, 'check failed', -5);\nERROR:  new row for relation \"insert_tbl\" violates check constraint \"insert_tbl_con\"\nDETAIL:  Failing row contains (5, check failed, -5).\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "INSERT INTO INSERT_TBL VALUES (7, '!check failed', -7);\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "INSERT INTO INSERT_TBL(y) VALUES ('-!NULL-');\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "SELECT * FROM INSERT_TBL;\n x |       y       | z  \n---+---------------+----\n 3 | Y             | -3\n 7 | -NULL-        | -7\n 7 | !check failed | -7\n 4 | -!NULL-       | -4\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "INSERT INTO INSERT_TBL(y,z) VALUES ('check failed', 4);\nERROR:  new row for relation \"insert_tbl\" violates check constraint \"insert_tbl_check\"\nDETAIL:  Failing row contains (5, check failed, 4).\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "INSERT INTO INSERT_TBL(x,y) VALUES (5, 'check failed');\nERROR:  new row for relation \"insert_tbl\" violates check constraint \"insert_tbl_con\"\nDETAIL:  Failing row contains (5, check failed, -5).\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "INSERT INTO INSERT_TBL(x,y) VALUES (5, '!check failed');\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "INSERT INTO INSERT_TBL(y) VALUES ('-!NULL-');\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "SELECT * FROM INSERT_TBL;\n x |       y       | z  \n---+---------------+----\n 3 | Y             | -3\n 7 | -NULL-        | -7\n 7 | !check failed | -7\n 4 | -!NULL-       | -4\n 5 | !check failed | -5\n 6 | -!NULL-       | -6\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "SELECT 'seven' AS one, nextval('insert_seq');\n  one  | nextval \n-------+---------\n seven |       7\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "INSERT INTO INSERT_TBL(y) VALUES ('Y');\nERROR:  new row for relation \"insert_tbl\" violates check constraint \"insert_tbl_con\"\nDETAIL:  Failing row contains (8, Y, -8).\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "SELECT 'eight' AS one, currval('insert_seq');\n  one  | currval \n-------+---------\n eight |       8\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "-- According to SQL, it is OK to insert a record that gives rise to NULL\n-- constraint-condition results.  Postgres used to reject this, but it\n-- was wrong:\nINSERT INTO INSERT_TBL VALUES (null, null, null);\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "SELECT * FROM INSERT_TBL;\n x |       y       | z  \n---+---------------+----\n 3 | Y             | -3\n 7 | -NULL-        | -7\n 7 | !check failed | -7\n 4 | -!NULL-       | -4\n 5 | !check failed | -5\n 6 | -!NULL-       | -6\n   |               |   \n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "--\n-- Check constraints on system columns\n--\nCREATE TABLE SYS_COL_CHECK_TBL (city text, state text, is_capital bool,\n                  altitude int,\n                  CHECK (NOT (is_capital AND tableoid::regclass::text = 'sys_col_check_tbl')));\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "INSERT INTO SYS_COL_CHECK_TBL VALUES ('Seattle', 'Washington', false, 100);\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "INSERT INTO SYS_COL_CHECK_TBL VALUES ('Olympia', 'Washington', true, 100);\nERROR:  new row for relation \"sys_col_check_tbl\" violates check constraint \"sys_col_check_tbl_check\"\nDETAIL:  Failing row contains (Olympia, Washington, t, 100).\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SELECT *, tableoid::regclass::text FROM SYS_COL_CHECK_TBL;\n  city   |   state    | is_capital | altitude |     tableoid      \n---------+------------+------------+----------+-------------------\n Seattle | Washington | f          |      100 | sys_col_check_tbl\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "DROP TABLE SYS_COL_CHECK_TBL;\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "--\n-- Check constraints on system columns other then TableOid should return error\n--\nCREATE TABLE SYS_COL_CHECK_TBL (city text, state text, is_capital bool,\n                  altitude int,\n\t\t\t\t  CHECK (NOT (is_capital AND ctid::text = 'sys_col_check_tbl')));\nERROR:  system column \"ctid\" reference in check constraint is invalid\nLINE 3:       CHECK (NOT (is_capital AND ctid::text = 'sys_col_check...\n                                         ^\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "--\n-- Check inheritance of defaults and constraints\n--\nCREATE TABLE INSERT_CHILD (cx INT default 42,\n\tcy INT CHECK (cy > x))\n\tINHERITS (INSERT_TBL);\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "INSERT INTO INSERT_CHILD(x,z,cy) VALUES (7,-7,11);\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "INSERT INTO INSERT_CHILD(x,z,cy) VALUES (7,-7,6);\nERROR:  new row for relation \"insert_child\" violates check constraint \"insert_child_check\"\nDETAIL:  Failing row contains (7, -NULL-, -7, 42, 6).\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "INSERT INTO INSERT_CHILD(x,z,cy) VALUES (6,-7,7);\nERROR:  new row for relation \"insert_child\" violates check constraint \"insert_tbl_check\"\nDETAIL:  Failing row contains (6, -NULL-, -7, 42, 7).\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "INSERT INTO INSERT_CHILD(x,y,z,cy) VALUES (6,'check failed',-6,7);\nERROR:  new row for relation \"insert_child\" violates check constraint \"insert_tbl_con\"\nDETAIL:  Failing row contains (6, check failed, -6, 42, 7).\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "SELECT * FROM INSERT_CHILD;\n x |   y    | z  | cx | cy \n---+--------+----+----+----\n 7 | -NULL- | -7 | 42 | 11\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "DROP TABLE INSERT_CHILD;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "--\n-- Check NO INHERIT type of constraints and inheritance\n--\nCREATE TABLE ATACC1 (TEST INT\n\tCHECK (TEST > 0) NO INHERIT);\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "CREATE TABLE ATACC2 (TEST2 INT) INHERITS (ATACC1);\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "-- check constraint is not there on child\nINSERT INTO ATACC2 (TEST) VALUES (-3);\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "-- check constraint is there on parent\nINSERT INTO ATACC1 (TEST) VALUES (-3);\nERROR:  new row for relation \"atacc1\" violates check constraint \"atacc1_test_check\"\nDETAIL:  Failing row contains (-3).\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "DROP TABLE ATACC1 CASCADE;\nNOTICE:  drop cascades to table atacc2\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "CREATE TABLE ATACC1 (TEST INT, TEST2 INT\n\tCHECK (TEST > 0), CHECK (TEST2 > 10) NO INHERIT);\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "-- check constraint is there on child\nINSERT INTO ATACC2 (TEST) VALUES (-3);\nERROR:  new row for relation \"atacc2\" violates check constraint \"atacc1_test_check\"\nDETAIL:  Failing row contains (-3, null).\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "-- check constraint is there on parent\nINSERT INTO ATACC1 (TEST) VALUES (-3);\nERROR:  new row for relation \"atacc1\" violates check constraint \"atacc1_test_check\"\nDETAIL:  Failing row contains (-3, null).\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "-- check constraint is not there on child\nINSERT INTO ATACC2 (TEST2) VALUES (3);\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "-- check constraint is there on parent\nINSERT INTO ATACC1 (TEST2) VALUES (3);\nERROR:  new row for relation \"atacc1\" violates check constraint \"atacc1_test2_check\"\nDETAIL:  Failing row contains (null, 3).\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "DROP TABLE ATACC1 CASCADE;\nNOTICE:  drop cascades to table atacc2\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "-- NOT NULL NO INHERIT\nCREATE TABLE ATACC1 (a int, not null a no inherit);\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "\\d+ ATACC2\n                                  Table \"public.atacc2\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n a      | integer |           |          |         | plain   |              | \nInherits: atacc1\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "DROP TABLE ATACC1, ATACC2;\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "CREATE TABLE ATACC1 (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "ALTER TABLE ATACC1 ADD NOT NULL a NO INHERIT;\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "\\d+ ATACC2\n                                  Table \"public.atacc2\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n a      | integer |           |          |         | plain   |              | \nInherits: atacc1\n\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "DROP TABLE ATACC1, ATACC2;\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "CREATE TABLE ATACC1 (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "ALTER TABLE ATACC1 ADD NOT NULL a NO INHERIT;\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "\\d+ ATACC2\n                                  Table \"public.atacc2\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n a      | integer |           |          |         | plain   |              | \nInherits: atacc1\n\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "DROP TABLE ATACC1, ATACC2;\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "-- overridding a no-inherit constraint with an inheritable one\nCREATE TABLE ATACC2 (a int, CONSTRAINT a_is_not_null NOT NULL a NO INHERIT);\n",
+    "judged": true
+   },
+   {
+    "step": 99,
+    "expected": "CREATE TABLE ATACC1 (a int);\n",
+    "judged": true
+   },
+   {
+    "step": 100,
+    "expected": "CREATE TABLE ATACC3 (a int) INHERITS (ATACC2);\nNOTICE:  merging column \"a\" with inherited definition\n",
+    "judged": true
+   },
+   {
+    "step": 101,
+    "expected": "INSERT INTO ATACC3 VALUES (null);\t-- make sure we scan atacc3\n",
+    "judged": true
+   },
+   {
+    "step": 102,
+    "expected": "ALTER TABLE ATACC2 INHERIT ATACC1;\n",
+    "judged": true
+   },
+   {
+    "step": 103,
+    "expected": "ALTER TABLE ATACC1 ADD CONSTRAINT ditto NOT NULL a;\nERROR:  column \"a\" of relation \"atacc3\" contains null values\n",
+    "judged": true
+   },
+   {
+    "step": 104,
+    "expected": "DELETE FROM ATACC3;\n",
+    "judged": true
+   },
+   {
+    "step": 105,
+    "expected": "ALTER TABLE ATACC1 ADD CONSTRAINT ditto NOT NULL a;\n",
+    "judged": true
+   },
+   {
+    "step": 106,
+    "expected": "\\d+ ATACC[123]\n                                  Table \"public.atacc1\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n a      | integer |           | not null |         | plain   |              | \nNot-null constraints:\n    \"ditto\" NOT NULL \"a\"\nChild tables: atacc2\n\n                                  Table \"public.atacc2\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n a      | integer |           | not null |         | plain   |              | \nNot-null constraints:\n    \"a_is_not_null\" NOT NULL \"a\" (local, inherited)\nInherits: atacc1\nChild tables: atacc3\n\n                                  Table \"public.atacc3\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n a      | integer |           | not null |         | plain   |              | \nNot-null constraints:\n    \"ditto\" NOT NULL \"a\" (inherited)\nInherits: atacc2\n\n",
+    "judged": true
+   },
+   {
+    "step": 107,
+    "expected": "ALTER TABLE ATACC2 DROP CONSTRAINT a_is_not_null;\n",
+    "judged": true
+   },
+   {
+    "step": 108,
+    "expected": "ALTER TABLE ATACC1 DROP CONSTRAINT ditto;\n",
+    "judged": true
+   },
+   {
+    "step": 109,
+    "expected": "\\d+ ATACC3\n                                  Table \"public.atacc3\"\n Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description \n--------+---------+-----------+----------+---------+---------+--------------+-------------\n a      | integer |           |          |         | plain   |              | \nInherits: atacc2\n\n",
+    "judged": true
+   },
+   {
+    "step": 110,
+    "expected": "DROP TABLE ATACC1, ATACC2, ATACC3;\n",
+    "judged": true
+   },
+   {
+    "step": 111,
+    "expected": "-- The same cannot be achieved this way\nCREATE TABLE ATACC2 (a int, CONSTRAINT a_is_not_null NOT NULL a NO INHERIT);\n",
+    "judged": true
+   },
+   {
+    "step": 112,
+    "expected": "CREATE TABLE ATACC1 (a int, CONSTRAINT ditto NOT NULL a);\n",
+    "judged": true
+   },
+   {
+    "step": 113,
+    "expected": "CREATE TABLE ATACC3 (a int) INHERITS (ATACC2);\nNOTICE:  merging column \"a\" with inherited definition\n",
+    "judged": true
+   },
+   {
+    "step": 114,
+    "expected": "ALTER TABLE ATACC2 INHERIT ATACC1;\nERROR:  cannot add NOT NULL constraint to column \"a\" of relation \"atacc2\" with inheritance children\nDETAIL:  Existing constraint \"a_is_not_null\" is marked NO INHERIT.\n",
+    "judged": true
+   },
+   {
+    "step": 115,
+    "expected": "DROP TABLE ATACC1, ATACC2, ATACC3;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "d9f686a72ee91f6773e5d2bc52994db8d7157a8e",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- CONSTRAINTS\n-- Constraints can be specified with:\n--  - DEFAULT clause\n--  - CHECK clauses\n--  - PRIMARY KEY clauses\n--  - UNIQUE clauses\n--  - EXCLUDE clauses\n--\n\n-- directory paths are passed to us in environment variables\n\\getenv abs_srcdir PG_ABS_SRCDIR\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n--\n-- DEFAULT syntax\n--\n\nCREATE TABLE DEFAULT_TBL (i int DEFAULT 100,\n\tx text DEFAULT 'vadim', f float8 DEFAULT 123.456);\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\nINSERT INTO DEFAULT_TBL VALUES (1, 'thomas', 57.0613);\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "INSERT INTO DEFAULT_TBL VALUES (1, 'bruce');\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "INSERT INTO DEFAULT_TBL (i, f) VALUES (2, 987.654);\n",
+   "offset": 23
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "INSERT INTO DEFAULT_TBL (x) VALUES ('marc');\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "INSERT INTO DEFAULT_TBL VALUES (3, null, 1.0);\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nSELECT * FROM DEFAULT_TBL;\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nCREATE SEQUENCE DEFAULT_SEQ;\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "\nCREATE TABLE DEFAULTEXPR_TBL (i1 int DEFAULT 100 + (200-199) * 2,\n\ti2 int DEFAULT nextval('default_seq'));\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\nINSERT INTO DEFAULTEXPR_TBL VALUES (-1, -2);\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "INSERT INTO DEFAULTEXPR_TBL (i1) VALUES (-3);\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "INSERT INTO DEFAULTEXPR_TBL (i2) VALUES (-4);\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "INSERT INTO DEFAULTEXPR_TBL (i2) VALUES (NULL);\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\nSELECT * FROM DEFAULTEXPR_TBL;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- syntax errors\n--  test for extraneous comma\nCREATE TABLE error_tbl (i int DEFAULT (100, ));\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "--  this will fail because gram.y uses b_expr not a_expr for defaults,\n--  to avoid a shift/reduce conflict that arises from NOT NULL being\n--  part of the column definition syntax:\nCREATE TABLE error_tbl (b1 bool DEFAULT 1 IN (1, 2));\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "--  this should work, however:\nCREATE TABLE error_tbl (b1 bool DEFAULT (1 IN (1, 2)));\n",
+   "offset": 48
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\nDROP TABLE error_tbl;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n--\n-- CHECK syntax\n--\n\nCREATE TABLE CHECK_TBL (x int,\n\tCONSTRAINT CHECK_CON CHECK (x > 3));\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\nINSERT INTO CHECK_TBL VALUES (5);\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "INSERT INTO CHECK_TBL VALUES (4);\n",
+   "offset": 61
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "INSERT INTO CHECK_TBL VALUES (3);\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "INSERT INTO CHECK_TBL VALUES (2);\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "INSERT INTO CHECK_TBL VALUES (6);\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "INSERT INTO CHECK_TBL VALUES (1);\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\nSELECT * FROM CHECK_TBL;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nCREATE SEQUENCE CHECK_SEQ;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\nCREATE TABLE CHECK2_TBL (x int, y text, z int,\n\tCONSTRAINT SEQUENCE_CON\n\tCHECK (x > 3 and y <> 'check failed' and z < 8));\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\nINSERT INTO CHECK2_TBL VALUES (4, 'check ok', -2);\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "INSERT INTO CHECK2_TBL VALUES (1, 'x check failed', -2);\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "INSERT INTO CHECK2_TBL VALUES (5, 'z check failed', 10);\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "INSERT INTO CHECK2_TBL VALUES (0, 'check failed', -2);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "INSERT INTO CHECK2_TBL VALUES (6, 'check failed', 11);\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "INSERT INTO CHECK2_TBL VALUES (7, 'check ok', 7);\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nSELECT * from CHECK2_TBL;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\n--\n-- Check constraints on INSERT\n--\n\nCREATE SEQUENCE INSERT_SEQ;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\nCREATE TABLE INSERT_TBL (x INT DEFAULT nextval('insert_seq'),\n\ty TEXT DEFAULT '-NULL-',\n\tz INT DEFAULT -1 * currval('insert_seq'),\n\tCONSTRAINT INSERT_TBL_CON CHECK (x >= 3 AND y <> 'check failed' AND x < 8),\n\tCHECK (x + z = 0));\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nINSERT INTO INSERT_TBL(x,z) VALUES (2, -2);\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\nSELECT * FROM INSERT_TBL;\n",
+   "offset": 97
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nSELECT 'one' AS one, nextval('insert_seq');\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\nINSERT INTO INSERT_TBL(y) VALUES ('Y');\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "INSERT INTO INSERT_TBL(y) VALUES ('Y');\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "INSERT INTO INSERT_TBL(x,z) VALUES (1, -2);\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "INSERT INTO INSERT_TBL(z,x) VALUES (-7,  7);\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "INSERT INTO INSERT_TBL VALUES (5, 'check failed', -5);\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "INSERT INTO INSERT_TBL VALUES (7, '!check failed', -7);\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "INSERT INTO INSERT_TBL(y) VALUES ('-!NULL-');\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nSELECT * FROM INSERT_TBL;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nINSERT INTO INSERT_TBL(y,z) VALUES ('check failed', 4);\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "INSERT INTO INSERT_TBL(x,y) VALUES (5, 'check failed');\n",
+   "offset": 113
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "INSERT INTO INSERT_TBL(x,y) VALUES (5, '!check failed');\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "INSERT INTO INSERT_TBL(y) VALUES ('-!NULL-');\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\nSELECT * FROM INSERT_TBL;\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\nSELECT 'seven' AS one, nextval('insert_seq');\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\nINSERT INTO INSERT_TBL(y) VALUES ('Y');\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nSELECT 'eight' AS one, currval('insert_seq');\n",
+   "offset": 122
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\n-- According to SQL, it is OK to insert a record that gives rise to NULL\n-- constraint-condition results.  Postgres used to reject this, but it\n-- was wrong:\nINSERT INTO INSERT_TBL VALUES (null, null, null);\n",
+   "offset": 124
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\nSELECT * FROM INSERT_TBL;\n",
+   "offset": 129
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n--\n-- Check constraints on system columns\n--\n\nCREATE TABLE SYS_COL_CHECK_TBL (city text, state text, is_capital bool,\n                  altitude int,\n                  CHECK (NOT (is_capital AND tableoid::regclass::text = 'sys_col_check_tbl')));\n",
+   "offset": 131
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\nINSERT INTO SYS_COL_CHECK_TBL VALUES ('Seattle', 'Washington', false, 100);\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "INSERT INTO SYS_COL_CHECK_TBL VALUES ('Olympia', 'Washington', true, 100);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nSELECT *, tableoid::regclass::text FROM SYS_COL_CHECK_TBL;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nDROP TABLE SYS_COL_CHECK_TBL;\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\n--\n-- Check constraints on system columns other then TableOid should return error\n--\nCREATE TABLE SYS_COL_CHECK_TBL (city text, state text, is_capital bool,\n                  altitude int,\n\t\t\t\t  CHECK (NOT (is_capital AND ctid::text = 'sys_col_check_tbl')));\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\n--\n-- Check inheritance of defaults and constraints\n--\n\nCREATE TABLE INSERT_CHILD (cx INT default 42,\n\tcy INT CHECK (cy > x))\n\tINHERITS (INSERT_TBL);\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nINSERT INTO INSERT_CHILD(x,z,cy) VALUES (7,-7,11);\n",
+   "offset": 161
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "INSERT INTO INSERT_CHILD(x,z,cy) VALUES (7,-7,6);\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "INSERT INTO INSERT_CHILD(x,z,cy) VALUES (6,-7,7);\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "INSERT INTO INSERT_CHILD(x,y,z,cy) VALUES (6,'check failed',-6,7);\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nSELECT * FROM INSERT_CHILD;\n",
+   "offset": 166
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\nDROP TABLE INSERT_CHILD;\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "\n--\n-- Check NO INHERIT type of constraints and inheritance\n--\n\nCREATE TABLE ATACC1 (TEST INT\n\tCHECK (TEST > 0) NO INHERIT);\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\nCREATE TABLE ATACC2 (TEST2 INT) INHERITS (ATACC1);\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "-- check constraint is not there on child\nINSERT INTO ATACC2 (TEST) VALUES (-3);\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "-- check constraint is there on parent\nINSERT INTO ATACC1 (TEST) VALUES (-3);\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "DROP TABLE ATACC1 CASCADE;\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\nCREATE TABLE ATACC1 (TEST INT, TEST2 INT\n\tCHECK (TEST > 0), CHECK (TEST2 > 10) NO INHERIT);\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\nCREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+   "offset": 187
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "-- check constraint is there on child\nINSERT INTO ATACC2 (TEST) VALUES (-3);\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "-- check constraint is there on parent\nINSERT INTO ATACC1 (TEST) VALUES (-3);\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "-- check constraint is not there on child\nINSERT INTO ATACC2 (TEST2) VALUES (3);\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "-- check constraint is there on parent\nINSERT INTO ATACC1 (TEST2) VALUES (3);\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "DROP TABLE ATACC1 CASCADE;\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\n-- NOT NULL NO INHERIT\nCREATE TABLE ATACC1 (a int, not null a no inherit);\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "\\d+ ATACC2\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "DROP TABLE ATACC1, ATACC2;\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "CREATE TABLE ATACC1 (a int);\n",
+   "offset": 204
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "ALTER TABLE ATACC1 ADD NOT NULL a NO INHERIT;\n",
+   "offset": 205
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\\d+ ATACC2\n",
+   "offset": 207
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "DROP TABLE ATACC1, ATACC2;\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "CREATE TABLE ATACC1 (a int);\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "CREATE TABLE ATACC2 () INHERITS (ATACC1);\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "ALTER TABLE ATACC1 ADD NOT NULL a NO INHERIT;\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "\\d+ ATACC2\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "DROP TABLE ATACC1, ATACC2;\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\n-- overridding a no-inherit constraint with an inheritable one\nCREATE TABLE ATACC2 (a int, CONSTRAINT a_is_not_null NOT NULL a NO INHERIT);\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "CREATE TABLE ATACC1 (a int);\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "CREATE TABLE ATACC3 (a int) INHERITS (ATACC2);\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "INSERT INTO ATACC3 VALUES (null);\t-- make sure we scan atacc3\n",
+   "offset": 219
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "ALTER TABLE ATACC2 INHERIT ATACC1;\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "ALTER TABLE ATACC1 ADD CONSTRAINT ditto NOT NULL a;\n",
+   "offset": 221
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "DELETE FROM ATACC3;\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "ALTER TABLE ATACC1 ADD CONSTRAINT ditto NOT NULL a;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "\\d+ ATACC[123]\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "ALTER TABLE ATACC2 DROP CONSTRAINT a_is_not_null;\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "ALTER TABLE ATACC1 DROP CONSTRAINT ditto;\n",
+   "offset": 226
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "\\d+ ATACC3\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "DROP TABLE ATACC1, ATACC2, ATACC3;\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\n-- The same cannot be achieved this way\nCREATE TABLE ATACC2 (a int, CONSTRAINT a_is_not_null NOT NULL a NO INHERIT);\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "CREATE TABLE ATACC1 (a int, CONSTRAINT ditto NOT NULL a);\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "CREATE TABLE ATACC3 (a int) INHERITS (ATACC2);\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "ALTER TABLE ATACC2 INHERIT ATACC1;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "DROP TABLE ATACC1, ATACC2, ATACC3;\n",
+   "offset": 235
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/constraints.out\", \"first_judged_line\": 214, \"judged_steps\": [98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"psql_variable\"], \"setup_files\": [], \"steps_lines\": [1, 235], \"test_file\": \"src/test/regress/sql/constraints.sql\", \"unechoed_steps\": []}"
+}

@@ -1,0 +1,3481 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-3beee6e77c8f",
+ "source": {
+  "kind": "git",
+  "commit": "3beee6e77c8f7df9c1b8b94199d92d0dbba68063",
+  "date": "2026-11-09T06:20:30-08:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Handle composite type changes in ExecEvalFieldStore[De]Form",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- ROWTYPES\n--\n\n-- Make both a standalone composite type and a table rowtype\n\ncreate type complex as (r float8, i float8);\n",
+   "\ncreate temp table fullname (first text, last text);\n",
+   "\n-- Nested composite\n\ncreate type quad as (c1 complex, c2 complex);\n",
+   "\n-- Some simple tests of I/O conversions and row construction\n\nselect (1.1,2.2)::complex, row((3.3,4.4),(5.5,null))::quad;\n",
+   "\nselect row('Joe', 'Blow')::fullname, '(Joe,Blow)'::fullname;\n",
+   "\nselect '(Joe,von Blow)'::fullname, '(Joe,d''Blow)'::fullname;\n",
+   "\nselect '(Joe,\"von\"\"Blow\")'::fullname, E'(Joe,d\\\\\\\\Blow)'::fullname;\n",
+   "\nselect '(Joe,\"Blow,Jr\")'::fullname;\n",
+   "\nselect '(Joe,)'::fullname;\t-- ok, null 2nd column\n",
+   "select '(Joe)'::fullname;\t-- bad\n",
+   "select '(Joe,,)'::fullname;\t-- bad\n",
+   "select '[]'::fullname;          -- bad\n",
+   "select ' (Joe,Blow)  '::fullname;  -- ok, extra whitespace\n",
+   "select '(Joe,Blow) /'::fullname;  -- bad\n",
+   "\n-- test non-error-throwing API\nSELECT pg_input_is_valid('(1,2)', 'complex');\n",
+   "SELECT pg_input_is_valid('(1,2', 'complex');\n",
+   "SELECT pg_input_is_valid('(1,zed)', 'complex');\n",
+   "SELECT * FROM pg_input_error_info('(1,zed)', 'complex');\n",
+   "SELECT * FROM pg_input_error_info('(1,1e400)', 'complex');\n",
+   "\ncreate temp table quadtable(f1 int, q quad);\n",
+   "\ninsert into quadtable values (1, ((3.3,4.4),(5.5,6.6)));\n",
+   "insert into quadtable values (2, ((null,4.4),(5.5,6.6)));\n",
+   "\nselect * from quadtable;\n",
+   "\nselect f1, q.c1 from quadtable;\t\t-- fails, q is a table reference\n",
+   "\nselect f1, (q).c1, (qq.q).c1.i from quadtable qq;\n",
+   "\ncreate temp table people (fn fullname, bd date);\n",
+   "\ninsert into people values ('(Joe,Blow)', '1984-01-10');\n",
+   "\nselect * from people;\n",
+   "\n-- at the moment this will not work due to ALTER TABLE inadequacy:\nalter table fullname add column suffix text default '';\n",
+   "\n-- but this should work:\nalter table fullname add column suffix text default null;\n",
+   "\nselect * from people;\n",
+   "\n-- test insertion/updating of subfields\nupdate people set fn.suffix = 'Jr';\n",
+   "\nselect * from people;\n",
+   "\ninsert into quadtable (f1, q.c1.r, q.c2.i) values(44,55,66);\n",
+   "\nupdate quadtable set q.c1.r = 12 where f1 = 2;\n",
+   "\nupdate quadtable set q.c1 = 12;  -- error, type mismatch\n",
+   "\nselect * from quadtable;\n",
+   "\n-- The object here is to ensure that toasted references inside\n-- composite values don't cause problems.  The large f1 value will\n-- be toasted inside pp, it must still work after being copied to people.\n\ncreate temp table pp (f1 text);\n",
+   "insert into pp values (repeat('abcdefghijkl', 100000));\n",
+   "\ninsert into people select ('Jim', f1, null)::fullname, current_date from pp;\n",
+   "\nselect (fn).first, substr((fn).last, 1, 20), length((fn).last) from people;\n",
+   "\n-- try an update on a toasted composite value, too\nupdate people set fn.first = 'Jack';\n",
+   "\nselect (fn).first, substr((fn).last, 1, 20), length((fn).last) from people;\n",
+   "\n-- Test row comparison semantics.  Prior to PG 8.2 we did this in a totally\n-- non-spec-compliant way.\n\nselect ROW(1,2) < ROW(1,3) as true;\n",
+   "select ROW(1,2) < ROW(1,1) as false;\n",
+   "select ROW(1,2) < ROW(1,NULL) as null;\n",
+   "select ROW(1,2,3) < ROW(1,3,NULL) as true; -- the NULL is not examined\n",
+   "select ROW(11,'ABC') < ROW(11,'DEF') as true;\n",
+   "select ROW(11,'ABC') > ROW(11,'DEF') as false;\n",
+   "select ROW(12,'ABC') > ROW(11,'DEF') as true;\n",
+   "\n-- = and <> have different NULL-behavior than < etc\nselect ROW(1,2,3) < ROW(1,NULL,4) as null;\n",
+   "select ROW(1,2,3) = ROW(1,NULL,4) as false;\n",
+   "select ROW(1,2,3) <> ROW(1,NULL,4) as true;\n",
+   "\n-- We allow operators beyond the six standard ones, if they have btree\n-- operator classes.\nselect ROW('ABC','DEF') ~<=~ ROW('DEF','ABC') as true;\n",
+   "select ROW('ABC','DEF') ~>=~ ROW('DEF','ABC') as false;\n",
+   "select ROW('ABC','DEF') ~~ ROW('DEF','ABC') as fail;\n",
+   "\n-- Comparisons of ROW() expressions can cope with some type mismatches\nselect ROW(1,2) = ROW(1,2::int8);\n",
+   "select ROW(1,2) in (ROW(3,4), ROW(1,2));\n",
+   "select ROW(1,2) in (ROW(3,4), ROW(1,2::int8));\n",
+   "\n-- Check row comparison with a subselect\nselect unique1, unique2 from tenk1\nwhere (unique1, unique2) < any (select ten, ten from tenk1 where hundred < 3)\n      and unique1 <= 20\norder by 1;\n",
+   "\n-- Also check row comparison with an indexable condition\nexplain (costs off)\nselect thousand, tenthous from tenk1\nwhere (thousand, tenthous) >= (997, 5000)\norder by thousand, tenthous;\n",
+   "\nselect thousand, tenthous from tenk1\nwhere (thousand, tenthous) >= (997, 5000)\norder by thousand, tenthous;\n",
+   "\nexplain (costs off)\nselect thousand, tenthous, four from tenk1\nwhere (thousand, tenthous, four) > (998, 5000, 3)\norder by thousand, tenthous;\n",
+   "\nselect thousand, tenthous, four from tenk1\nwhere (thousand, tenthous, four) > (998, 5000, 3)\norder by thousand, tenthous;\n",
+   "\nexplain (costs off)\nselect thousand, tenthous from tenk1\nwhere (998, 5000) < (thousand, tenthous)\norder by thousand, tenthous;\n",
+   "\nselect thousand, tenthous from tenk1\nwhere (998, 5000) < (thousand, tenthous)\norder by thousand, tenthous;\n",
+   "\nexplain (costs off)\nselect thousand, hundred from tenk1\nwhere (998, 5000) < (thousand, hundred)\norder by thousand, hundred;\n",
+   "\nselect thousand, hundred from tenk1\nwhere (998, 5000) < (thousand, hundred)\norder by thousand, hundred;\n",
+   "\n-- Test case for bug #14010: indexed row comparisons fail with nulls\ncreate temp table test_table (a text, b text);\n",
+   "insert into test_table values ('a', 'b');\n",
+   "insert into test_table select 'a', null from generate_series(1,1000);\n",
+   "insert into test_table values ('b', 'a');\n",
+   "create index on test_table (a,b);\n",
+   "set enable_sort = off;\n",
+   "\nexplain (costs off)\nselect a,b from test_table where (a,b) > ('a','a') order by a,b;\n",
+   "\nselect a,b from test_table where (a,b) > ('a','a') order by a,b;\n",
+   "\nreset enable_sort;\n",
+   "\n-- Check row comparisons with IN\nselect * from int8_tbl i8 where i8 in (row(123,456));  -- fail, type mismatch\n",
+   "\nexplain (costs off)\nselect * from int8_tbl i8\nwhere i8 in (row(123,456)::int8_tbl, '(4567890123456789,123)');\n",
+   "\nselect * from int8_tbl i8\nwhere i8 in (row(123,456)::int8_tbl, '(4567890123456789,123)');\n",
+   "\n-- Check ability to select columns from an anonymous rowtype\nselect (row(1, 2.0)).f1;\n",
+   "select (row(1, 2.0)).f2;\n",
+   "select (row(1, 2.0)).nosuch;  -- fail\n",
+   "select (row(1, 2.0)).*;\n",
+   "select (r).f1 from (select row(1, 2.0) as r) ss;\n",
+   "select (r).f3 from (select row(1, 2.0) as r) ss;  -- fail\n",
+   "select (r).* from (select row(1, 2.0) as r) ss;\n",
+   "\n-- Check some corner cases involving empty rowtypes\nselect ROW();\n",
+   "select ROW() IS NULL;\n",
+   "select ROW() = ROW();\n",
+   "\n-- Check ability to create arrays of anonymous rowtypes\nselect array[ row(1,2), row(3,4), row(5,6) ];\n",
+   "\n-- Check ability to compare an anonymous row to elements of an array\nselect row(1,1.1) = any (array[ row(7,7.7), row(1,1.1), row(0,0.0) ]);\n",
+   "select row(1,1.1) = any (array[ row(7,7.7), row(1,1.0), row(0,0.0) ]);\n",
+   "\n-- Check behavior with a non-comparable rowtype\ncreate type cantcompare as (p point, r float8);\n",
+   "create temp table cc (f1 cantcompare);\n",
+   "insert into cc values('(\"(1,2)\",3)');\n",
+   "insert into cc values('(\"(4,5)\",6)');\n",
+   "select * from cc order by f1; -- fail, but should complain about cantcompare\n",
+   "\n--\n-- Tests for record_{eq,cmp}\n--\n\ncreate type testtype1 as (a int, b int);\n",
+   "\n-- all true\nselect row(1, 2)::testtype1 < row(1, 3)::testtype1;\n",
+   "select row(1, 2)::testtype1 <= row(1, 3)::testtype1;\n",
+   "select row(1, 2)::testtype1 = row(1, 2)::testtype1;\n",
+   "select row(1, 2)::testtype1 <> row(1, 3)::testtype1;\n",
+   "select row(1, 3)::testtype1 >= row(1, 2)::testtype1;\n",
+   "select row(1, 3)::testtype1 > row(1, 2)::testtype1;\n",
+   "\n-- all false\nselect row(1, -2)::testtype1 < row(1, -3)::testtype1;\n",
+   "select row(1, -2)::testtype1 <= row(1, -3)::testtype1;\n",
+   "select row(1, -2)::testtype1 = row(1, -3)::testtype1;\n",
+   "select row(1, -2)::testtype1 <> row(1, -2)::testtype1;\n",
+   "select row(1, -3)::testtype1 >= row(1, -2)::testtype1;\n",
+   "select row(1, -3)::testtype1 > row(1, -2)::testtype1;\n",
+   "\n-- true, but see *< below\nselect row(1, -2)::testtype1 < row(1, 3)::testtype1;\n",
+   "\n-- mismatches\ncreate type testtype3 as (a int, b text);\n",
+   "select row(1, 2)::testtype1 < row(1, 'abc')::testtype3;\n",
+   "select row(1, 2)::testtype1 <> row(1, 'abc')::testtype3;\n",
+   "create type testtype5 as (a int);\n",
+   "select row(1, 2)::testtype1 < row(1)::testtype5;\n",
+   "select row(1, 2)::testtype1 <> row(1)::testtype5;\n",
+   "\n-- non-comparable types\ncreate type testtype6 as (a int, b point);\n",
+   "select row(1, '(1,2)')::testtype6 < row(1, '(1,3)')::testtype6;\n",
+   "select row(1, '(1,2)')::testtype6 <> row(1, '(1,3)')::testtype6;\n",
+   "\ndrop type testtype1, testtype3, testtype5, testtype6;\n",
+   "\n--\n-- Tests for record_image_{eq,cmp}\n--\n\ncreate type testtype1 as (a int, b int);\n",
+   "\n-- all true\nselect row(1, 2)::testtype1 *< row(1, 3)::testtype1;\n",
+   "select row(1, 2)::testtype1 *<= row(1, 3)::testtype1;\n",
+   "select row(1, 2)::testtype1 *= row(1, 2)::testtype1;\n",
+   "select row(1, 2)::testtype1 *<> row(1, 3)::testtype1;\n",
+   "select row(1, 3)::testtype1 *>= row(1, 2)::testtype1;\n",
+   "select row(1, 3)::testtype1 *> row(1, 2)::testtype1;\n",
+   "\n-- all false\nselect row(1, -2)::testtype1 *< row(1, -3)::testtype1;\n",
+   "select row(1, -2)::testtype1 *<= row(1, -3)::testtype1;\n",
+   "select row(1, -2)::testtype1 *= row(1, -3)::testtype1;\n",
+   "select row(1, -2)::testtype1 *<> row(1, -2)::testtype1;\n",
+   "select row(1, -3)::testtype1 *>= row(1, -2)::testtype1;\n",
+   "select row(1, -3)::testtype1 *> row(1, -2)::testtype1;\n",
+   "\n-- This returns the \"wrong\" order because record_image_cmp works on\n-- unsigned datums without knowing about the actual data type.\nselect row(1, -2)::testtype1 *< row(1, 3)::testtype1;\n",
+   "\n-- other types\ncreate type testtype2 as (a smallint, b bool);  -- byval different sizes\n",
+   "select row(1, true)::testtype2 *< row(2, true)::testtype2;\n",
+   "select row(-2, true)::testtype2 *< row(-1, true)::testtype2;\n",
+   "select row(0, false)::testtype2 *< row(0, true)::testtype2;\n",
+   "select row(0, false)::testtype2 *<> row(0, true)::testtype2;\n",
+   "\ncreate type testtype3 as (a int, b text);  -- variable length\n",
+   "select row(1, 'abc')::testtype3 *< row(1, 'abd')::testtype3;\n",
+   "select row(1, 'abc')::testtype3 *< row(1, 'abcd')::testtype3;\n",
+   "select row(1, 'abc')::testtype3 *> row(1, 'abd')::testtype3;\n",
+   "select row(1, 'abc')::testtype3 *<> row(1, 'abd')::testtype3;\n",
+   "\ncreate type testtype4 as (a int, b point);  -- by ref, fixed length\n",
+   "select row(1, '(1,2)')::testtype4 *< row(1, '(1,3)')::testtype4;\n",
+   "select row(1, '(1,2)')::testtype4 *<> row(1, '(1,3)')::testtype4;\n",
+   "\n-- mismatches\nselect row(1, 2)::testtype1 *< row(1, 'abc')::testtype3;\n",
+   "select row(1, 2)::testtype1 *<> row(1, 'abc')::testtype3;\n",
+   "create type testtype5 as (a int);\n",
+   "select row(1, 2)::testtype1 *< row(1)::testtype5;\n",
+   "select row(1, 2)::testtype1 *<> row(1)::testtype5;\n",
+   "\n-- non-comparable types\ncreate type testtype6 as (a int, b point);\n",
+   "select row(1, '(1,2)')::testtype6 *< row(1, '(1,3)')::testtype6;\n",
+   "select row(1, '(1,2)')::testtype6 *>= row(1, '(1,3)')::testtype6;\n",
+   "select row(1, '(1,2)')::testtype6 *<> row(1, '(1,3)')::testtype6;\n",
+   "\n-- anonymous rowtypes in coldeflists\nselect q.a, q.b = row(2), q.c = array[row(3)], q.d = row(row(4)) from\n    unnest(array[row(1, row(2), array[row(3)], row(row(4))),\n                 row(2, row(3), array[row(4)], row(row(5)))])\n      as q(a int, b record, c record[], d record);\n",
+   "\ndrop type testtype1, testtype2, testtype3, testtype4, testtype5, testtype6;\n",
+   "\n\n--\n-- Test case derived from bug #5716: check multiple uses of a rowtype result\n--\n\nBEGIN;\n",
+   "\nCREATE TABLE price (\n    id SERIAL PRIMARY KEY,\n    active BOOLEAN NOT NULL,\n    price NUMERIC\n);\n",
+   "\nCREATE TYPE price_input AS (\n    id INTEGER,\n    price NUMERIC\n);\n",
+   "\nCREATE TYPE price_key AS (\n    id INTEGER\n);\n",
+   "\nCREATE FUNCTION price_key_from_table(price) RETURNS price_key AS $$\n    SELECT $1.id\n$$ LANGUAGE SQL;\n",
+   "\nCREATE FUNCTION price_key_from_input(price_input) RETURNS price_key AS $$\n    SELECT $1.id\n$$ LANGUAGE SQL;\n",
+   "\ninsert into price values (1,false,42), (10,false,100), (11,true,17.99);\n",
+   "\nUPDATE price\n    SET active = true, price = input_prices.price\n    FROM unnest(ARRAY[(10, 123.00), (11, 99.99)]::price_input[]) input_prices\n    WHERE price_key_from_table(price.*) = price_key_from_input(input_prices.*);\n",
+   "\nselect * from price;\n",
+   "\nrollback;\n",
+   "\n--\n-- Test case derived from bug #9085: check * qualification of composite\n-- parameters for SQL functions\n--\n\ncreate temp table compos (f1 int, f2 text);\n",
+   "\ncreate function fcompos1(v compos) returns void as $$\ninsert into compos values (v);  -- fail\n$$ language sql;\n",
+   "\ncreate function fcompos1(v compos) returns void as $$\ninsert into compos values (v.*);\n$$ language sql;\n",
+   "\ncreate function fcompos2(v compos) returns void as $$\nselect fcompos1(v);\n$$ language sql;\n",
+   "\ncreate function fcompos3(v compos) returns void as $$\nselect fcompos1(fcompos3.v.*);\n$$ language sql;\n",
+   "\nselect fcompos1(row(1,'one'));\n",
+   "select fcompos2(row(2,'two'));\n",
+   "select fcompos3(row(3,'three'));\n",
+   "select * from compos;\n",
+   "\n--\n-- We allow I/O conversion casts from composite types to strings to be\n-- invoked via cast syntax, but not functional syntax.  This is because\n-- the latter is too prone to be invoked unintentionally.\n--\nselect cast (fullname as text) from fullname;\n",
+   "select fullname::text from fullname;\n",
+   "select text(fullname) from fullname;  -- error\n",
+   "select fullname.text from fullname;  -- error\n",
+   "-- same, but RECORD instead of named composite type:\nselect cast (row('Jim', 'Beam') as text);\n",
+   "select (row('Jim', 'Beam'))::text;\n",
+   "select text(row('Jim', 'Beam'));  -- error\n",
+   "select (row('Jim', 'Beam')).text;  -- error\n",
+   "\n--\n-- Check the equivalence of functional and column notation\n--\ninsert into fullname values ('Joe', 'Blow');\n",
+   "\nselect f.last from fullname f;\n",
+   "select last(f) from fullname f;\n",
+   "\ncreate function longname(fullname) returns text language sql\nas $$select $1.first || ' ' || $1.last$$;\n",
+   "\nselect f.longname from fullname f;\n",
+   "select longname(f) from fullname f;\n",
+   "\n-- Starting in v11, the notational form does matter if there's ambiguity\nalter table fullname add column longname text;\n",
+   "\nselect f.longname from fullname f;\n",
+   "select longname(f) from fullname f;\n",
+   "\n--\n-- Test that composite values are seen to have the correct column names\n-- (bug #11210 and other reports)\n--\n\nselect row_to_json(i) from int8_tbl i;\n",
+   "-- since \"i\" is of type \"int8_tbl\", attaching aliases doesn't change anything:\nselect row_to_json(i) from int8_tbl i(x,y);\n",
+   "\n-- in these examples, we'll report the exposed column names of the subselect:\nselect row_to_json(ss) from\n  (select q1, q2 from int8_tbl) as ss;\n",
+   "select row_to_json(ss) from\n  (select q1, q2 from int8_tbl offset 0) as ss;\n",
+   "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl) as ss;\n",
+   "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl offset 0) as ss;\n",
+   "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl) as ss(x,y);\n",
+   "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl offset 0) as ss(x,y);\n",
+   "\nexplain (costs off)\nselect row_to_json(q) from\n  (select thousand, tenthous from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q;\n",
+   "select row_to_json(q) from\n  (select thousand, tenthous from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q;\n",
+   "select row_to_json(q) from\n  (select thousand as x, tenthous as y from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q;\n",
+   "select row_to_json(q) from\n  (select thousand as x, tenthous as y from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q(a,b);\n",
+   "\ncreate temp table tt1 as select * from int8_tbl limit 2;\n",
+   "create temp table tt2 () inherits(tt1);\n",
+   "insert into tt2 values(0,0);\n",
+   "select row_to_json(r) from (select q2,q1 from tt1 offset 0) r;\n",
+   "\n-- check no-op rowtype conversions\ncreate temp table tt3 () inherits(tt2);\n",
+   "insert into tt3 values(33,44);\n",
+   "select row_to_json(tt3::tt2::tt1) from tt3;\n",
+   "\n--\n-- IS [NOT] NULL should not recurse into nested composites (bug #14235)\n--\n\nexplain (verbose, costs off)\nselect r, r is null as isnull, r is not null as isnotnull\nfrom (values (1,row(1,2)), (1,row(null,null)), (1,null),\n             (null,row(1,2)), (null,row(null,null)), (null,null) ) r(a,b);\n",
+   "\nselect r, r is null as isnull, r is not null as isnotnull\nfrom (values (1,row(1,2)), (1,row(null,null)), (1,null),\n             (null,row(1,2)), (null,row(null,null)), (null,null) ) r(a,b);\n",
+   "\nexplain (verbose, costs off)\nwith r(a,b) as materialized\n  (values (1,row(1,2)), (1,row(null,null)), (1,null),\n          (null,row(1,2)), (null,row(null,null)), (null,null) )\nselect r, r is null as isnull, r is not null as isnotnull from r;\n",
+   "\nwith r(a,b) as materialized\n  (values (1,row(1,2)), (1,row(null,null)), (1,null),\n          (null,row(1,2)), (null,row(null,null)), (null,null) )\nselect r, r is null as isnull, r is not null as isnotnull from r;\n",
+   "\n--\n-- Check parsing of indirect references to composite values (bug #18077)\n--\nexplain (verbose, costs off)\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect * from cte2 as t\nwhere (select * from (select c as c1) s\n       where (select (c1).f1 > 0)) is not null;\n",
+   "\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect * from cte2 as t\nwhere (select * from (select c as c1) s\n       where (select (c1).f1 > 0)) is not null;\n",
+   "\n-- Also check deparsing of such cases\ncreate view composite_v as\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect 1 as one from cte2 as t\nwhere (select * from (select c as c1) s\n       where (select (c1).f1 > 0)) is not null;\n",
+   "select pg_get_viewdef('composite_v', true);\n",
+   "drop view composite_v;\n",
+   "\n--\n-- Check cases where the composite comes from a proven-dummy rel (bug #18576)\n--\nexplain (verbose, costs off)\nselect (ss.a).x, (ss.a).n from\n  (select information_schema._pg_expandarray(array[1,2]) AS a) ss;\n",
+   "explain (verbose, costs off)\nselect (ss.a).x, (ss.a).n from\n  (select information_schema._pg_expandarray(array[1,2]) AS a) ss\nwhere false;\n",
+   "\nexplain (verbose, costs off)\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect (c).f1 from cte2 as t;\n",
+   "explain (verbose, costs off)\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect (c).f1 from cte2 as t\nwhere false;\n",
+   "\n--\n-- Tests for component access / FieldSelect\n--\nCREATE TABLE compositetable(a text, b text);\n",
+   "INSERT INTO compositetable(a, b) VALUES('fa', 'fb');\n",
+   "\n-- composite type columns can't directly be accessed (error)\nSELECT d.a FROM (SELECT compositetable AS d FROM compositetable) s;\n",
+   "-- but can be accessed with proper parens\nSELECT (d).a, (d).b FROM (SELECT compositetable AS d FROM compositetable) s;\n",
+   "-- system columns can't be accessed in composite types (error)\nSELECT (d).ctid FROM (SELECT compositetable AS d FROM compositetable) s;\n",
+   "\n-- accessing non-existing column in NULL datum errors out\nSELECT (NULL::compositetable).nonexistent;\n",
+   "-- existing column in a NULL composite yield NULL\nSELECT (NULL::compositetable).a;\n",
+   "-- oids can't be accessed in composite types (error)\nSELECT (NULL::compositetable).oid;\n",
+   "\nDROP TABLE compositetable;\n",
+   "\n--\n-- Test for mutating the composite type while it's used in a FieldStore\n--\n\n-- Table, which we'll mutate concurrently with a updating an existing value\n-- of that type. We'll add BIGINT columns, which are unlikely to crash but\n-- could leak some data, and then TEXT columns, which are more likely to\n-- cause crashes.\nCREATE TABLE compositetable_type (a int);\n",
+   "CREATE TABLE compositetable_holder (id int, c compositetable_type);\n",
+   "INSERT INTO compositetable_holder VALUES (1, ROW(1)::compositetable_type);\n",
+   "\nCREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN x%s bigint', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "\nUPDATE compositetable_holder SET c.a = abs(compositetable_grow());\n",
+   "\nSELECT c::text FROM compositetable_holder;\n",
+   "\nCREATE OR REPLACE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "\nUPDATE compositetable_holder SET c.a = abs(compositetable_grow());\n",
+   "\nSELECT c::text FROM compositetable_holder;\n",
+   "\nDROP FUNCTION compositetable_grow();\n",
+   "DROP TABLE compositetable_holder;\n",
+   "DROP TABLE compositetable_type;\n",
+   "\n-- Similar pattern, but we'll have an array of the composite type, so that\n-- we reach the code through SubscriptingRef.\nCREATE TABLE compositetable_type (a int);\n",
+   "CREATE TABLE compositetable_holder (id int, c compositetable_type[]);\n",
+   "INSERT INTO compositetable_holder VALUES (1, ARRAY[ROW(1)]::compositetable_type[]);\n",
+   "\nCREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "\nUPDATE compositetable_holder SET c[1].a = abs(compositetable_grow());\n",
+   "\nSELECT c::text FROM compositetable_holder;\n",
+   "\nDROP FUNCTION compositetable_grow();\n",
+   "DROP TABLE compositetable_holder;\n",
+   "DROP TABLE compositetable_type;\n",
+   "\n-- This time we start with a NULL value, and call the function from a WHERE\n-- condition, to trigger the NULL case in ExecEvalFieldStoreDeForm.\nCREATE TABLE compositetable_type (a int);\n",
+   "CREATE TABLE compositetable_holder (id int, c compositetable_type);\n",
+   "INSERT INTO compositetable_holder VALUES (1, NULL);\n",
+   "\nCREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "\n-- This time we start with a NULL value to trigger the NULL case in\n-- ExecEvalFieldStoreDeForm. Mutate the type from the WHERE clause,\n-- because the new value won't be evaluated when starting from a NULL.\nUPDATE compositetable_holder SET c.a = 1 WHERE abs(compositetable_grow()) > 5;\n",
+   "\nSELECT c::text FROM compositetable_holder;\n",
+   "\nDROP FUNCTION compositetable_grow();\n",
+   "DROP TABLE compositetable_holder;\n",
+   "DROP TABLE compositetable_type;\n",
+   "\n-- Two nested composite types.\nCREATE TABLE compositetable_type_1 (a int);\n",
+   "CREATE TABLE compositetable_type_2 (id int, b compositetable_type_1);\n",
+   "CREATE TABLE compositetable_holder (id int, c compositetable_type_2);\n",
+   "INSERT INTO compositetable_holder VALUES (1, ROW(1, ROW(1)::compositetable_type_1)::compositetable_type_2);\n",
+   "\nCREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type_1 ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "\nUPDATE compositetable_holder SET c.b.a = abs(compositetable_grow());\n",
+   "\nSELECT c::text FROM compositetable_holder;\n",
+   "\nDROP FUNCTION compositetable_grow();\n",
+   "DROP TABLE compositetable_holder;\n",
+   "DROP TABLE compositetable_type_2;\n",
+   "DROP TABLE compositetable_type_1;\n",
+   "\n-- removing an attribute from a composite type\nCREATE TABLE compositetable_type_1 (a int, b int);\n",
+   "CREATE TABLE compositetable_holder (v compositetable_type_1);\n",
+   "INSERT INTO compositetable_holder VALUES (ROW(1, 2)::compositetable_type_1);\n",
+   "\nCREATE FUNCTION compositetable_drop() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  EXECUTE 'ALTER TABLE compositetable_type_1 DROP COLUMN b';\n  RETURN 12345;\nEND $$;\n",
+   "\n-- assign to v.b while b is dropped - the value disappears\nUPDATE compositetable_holder SET v.b = compositetable_drop();\n",
+   "\n-- 12345 is nowhere to be found\nSELECT v::text AS stored_value FROM compositetable_holder;\n",
+   "\nDROP FUNCTION compositetable_drop();\n",
+   "DROP TABLE compositetable_holder;\n",
+   "DROP TABLE compositetable_type_1;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "rowtypes"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- ROWTYPES\n--\n-- Make both a standalone composite type and a table rowtype\ncreate type complex as (r float8, i float8);\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "create temp table fullname (first text, last text);\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "-- Nested composite\ncreate type quad as (c1 complex, c2 complex);\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- Some simple tests of I/O conversions and row construction\nselect (1.1,2.2)::complex, row((3.3,4.4),(5.5,null))::quad;\n    row    |          row           \n-----------+------------------------\n (1.1,2.2) | (\"(3.3,4.4)\",\"(5.5,)\")\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "select row('Joe', 'Blow')::fullname, '(Joe,Blow)'::fullname;\n    row     |  fullname  \n------------+------------\n (Joe,Blow) | (Joe,Blow)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "select '(Joe,von Blow)'::fullname, '(Joe,d''Blow)'::fullname;\n     fullname     |   fullname   \n------------------+--------------\n (Joe,\"von Blow\") | (Joe,d'Blow)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "select '(Joe,\"von\"\"Blow\")'::fullname, E'(Joe,d\\\\\\\\Blow)'::fullname;\n     fullname      |    fullname     \n-------------------+-----------------\n (Joe,\"von\"\"Blow\") | (Joe,\"d\\\\Blow\")\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "select '(Joe,\"Blow,Jr\")'::fullname;\n    fullname     \n-----------------\n (Joe,\"Blow,Jr\")\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "select '(Joe,)'::fullname;\t-- ok, null 2nd column\n fullname \n----------\n (Joe,)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "select '(Joe)'::fullname;\t-- bad\nERROR:  malformed record literal: \"(Joe)\"\nLINE 1: select '(Joe)'::fullname;\n               ^\nDETAIL:  Too few columns.\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "select '(Joe,,)'::fullname;\t-- bad\nERROR:  malformed record literal: \"(Joe,,)\"\nLINE 1: select '(Joe,,)'::fullname;\n               ^\nDETAIL:  Too many columns.\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "select '[]'::fullname;          -- bad\nERROR:  malformed record literal: \"[]\"\nLINE 1: select '[]'::fullname;\n               ^\nDETAIL:  Missing left parenthesis.\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "select ' (Joe,Blow)  '::fullname;  -- ok, extra whitespace\n  fullname  \n------------\n (Joe,Blow)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "select '(Joe,Blow) /'::fullname;  -- bad\nERROR:  malformed record literal: \"(Joe,Blow) /\"\nLINE 1: select '(Joe,Blow) /'::fullname;\n               ^\nDETAIL:  Junk after right parenthesis.\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "-- test non-error-throwing API\nSELECT pg_input_is_valid('(1,2)', 'complex');\n pg_input_is_valid \n-------------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "SELECT pg_input_is_valid('(1,2', 'complex');\n pg_input_is_valid \n-------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "SELECT pg_input_is_valid('(1,zed)', 'complex');\n pg_input_is_valid \n-------------------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "SELECT * FROM pg_input_error_info('(1,zed)', 'complex');\n                        message                        | detail | hint | sql_error_code \n-------------------------------------------------------+--------+------+----------------\n invalid input syntax for type double precision: \"zed\" |        |      | 22P02\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "SELECT * FROM pg_input_error_info('(1,1e400)', 'complex');\n                      message                      | detail | hint | sql_error_code \n---------------------------------------------------+--------+------+----------------\n \"1e400\" is out of range for type double precision |        |      | 22003\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "create temp table quadtable(f1 int, q quad);\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "insert into quadtable values (1, ((3.3,4.4),(5.5,6.6)));\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "insert into quadtable values (2, ((null,4.4),(5.5,6.6)));\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "select * from quadtable;\n f1 |             q             \n----+---------------------------\n  1 | (\"(3.3,4.4)\",\"(5.5,6.6)\")\n  2 | (\"(,4.4)\",\"(5.5,6.6)\")\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "select f1, q.c1 from quadtable;\t\t-- fails, q is a table reference\nERROR:  missing FROM-clause entry for table \"q\"\nLINE 1: select f1, q.c1 from quadtable;\n                   ^\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "select f1, (q).c1, (qq.q).c1.i from quadtable qq;\n f1 |    c1     |  i  \n----+-----------+-----\n  1 | (3.3,4.4) | 4.4\n  2 | (,4.4)    | 4.4\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "create temp table people (fn fullname, bd date);\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "insert into people values ('(Joe,Blow)', '1984-01-10');\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "select * from people;\n     fn     |     bd     \n------------+------------\n (Joe,Blow) | 01-10-1984\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "-- at the moment this will not work due to ALTER TABLE inadequacy:\nalter table fullname add column suffix text default '';\nERROR:  cannot alter table \"fullname\" because column \"people.fn\" uses its row type\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- but this should work:\nalter table fullname add column suffix text default null;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "select * from people;\n     fn      |     bd     \n-------------+------------\n (Joe,Blow,) | 01-10-1984\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "-- test insertion/updating of subfields\nupdate people set fn.suffix = 'Jr';\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "select * from people;\n      fn       |     bd     \n---------------+------------\n (Joe,Blow,Jr) | 01-10-1984\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "insert into quadtable (f1, q.c1.r, q.c2.i) values(44,55,66);\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "update quadtable set q.c1.r = 12 where f1 = 2;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "update quadtable set q.c1 = 12;  -- error, type mismatch\nERROR:  subfield \"c1\" is of type complex but expression is of type integer\nLINE 1: update quadtable set q.c1 = 12;\n                             ^\nHINT:  You will need to rewrite or cast the expression.\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "select * from quadtable;\n f1 |             q             \n----+---------------------------\n  1 | (\"(3.3,4.4)\",\"(5.5,6.6)\")\n 44 | (\"(55,)\",\"(,66)\")\n  2 | (\"(12,4.4)\",\"(5.5,6.6)\")\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "-- The object here is to ensure that toasted references inside\n-- composite values don't cause problems.  The large f1 value will\n-- be toasted inside pp, it must still work after being copied to people.\ncreate temp table pp (f1 text);\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "insert into pp values (repeat('abcdefghijkl', 100000));\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "insert into people select ('Jim', f1, null)::fullname, current_date from pp;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "select (fn).first, substr((fn).last, 1, 20), length((fn).last) from people;\n first |        substr        | length  \n-------+----------------------+---------\n Joe   | Blow                 |       4\n Jim   | abcdefghijklabcdefgh | 1200000\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "-- try an update on a toasted composite value, too\nupdate people set fn.first = 'Jack';\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "select (fn).first, substr((fn).last, 1, 20), length((fn).last) from people;\n first |        substr        | length  \n-------+----------------------+---------\n Jack  | Blow                 |       4\n Jack  | abcdefghijklabcdefgh | 1200000\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "-- Test row comparison semantics.  Prior to PG 8.2 we did this in a totally\n-- non-spec-compliant way.\nselect ROW(1,2) < ROW(1,3) as true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "select ROW(1,2) < ROW(1,1) as false;\n false \n-------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "select ROW(1,2) < ROW(1,NULL) as null;\n null \n------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "select ROW(1,2,3) < ROW(1,3,NULL) as true; -- the NULL is not examined\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "select ROW(11,'ABC') < ROW(11,'DEF') as true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "select ROW(11,'ABC') > ROW(11,'DEF') as false;\n false \n-------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "select ROW(12,'ABC') > ROW(11,'DEF') as true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- = and <> have different NULL-behavior than < etc\nselect ROW(1,2,3) < ROW(1,NULL,4) as null;\n null \n------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "select ROW(1,2,3) = ROW(1,NULL,4) as false;\n false \n-------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "select ROW(1,2,3) <> ROW(1,NULL,4) as true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "-- We allow operators beyond the six standard ones, if they have btree\n-- operator classes.\nselect ROW('ABC','DEF') ~<=~ ROW('DEF','ABC') as true;\n true \n------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "select ROW('ABC','DEF') ~>=~ ROW('DEF','ABC') as false;\n false \n-------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "select ROW('ABC','DEF') ~~ ROW('DEF','ABC') as fail;\nERROR:  could not determine interpretation of row comparison operator ~~\nLINE 1: select ROW('ABC','DEF') ~~ ROW('DEF','ABC') as fail;\n                                ^\nHINT:  Row comparison operators must be associated with btree operator families.\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "-- Comparisons of ROW() expressions can cope with some type mismatches\nselect ROW(1,2) = ROW(1,2::int8);\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "select ROW(1,2) in (ROW(3,4), ROW(1,2));\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "select ROW(1,2) in (ROW(3,4), ROW(1,2::int8));\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "-- Check row comparison with a subselect\nselect unique1, unique2 from tenk1\nwhere (unique1, unique2) < any (select ten, ten from tenk1 where hundred < 3)\n      and unique1 <= 20\norder by 1;\n unique1 | unique2 \n---------+---------\n       0 |    9998\n       1 |    2838\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- Also check row comparison with an indexable condition\nexplain (costs off)\nselect thousand, tenthous from tenk1\nwhere (thousand, tenthous) >= (997, 5000)\norder by thousand, tenthous;\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Index Only Scan using tenk1_thous_tenthous on tenk1\n   Index Cond: (ROW(thousand, tenthous) >= ROW(997, 5000))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "select thousand, tenthous from tenk1\nwhere (thousand, tenthous) >= (997, 5000)\norder by thousand, tenthous;\n thousand | tenthous \n----------+----------\n      997 |     5997\n      997 |     6997\n      997 |     7997\n      997 |     8997\n      997 |     9997\n      998 |      998\n      998 |     1998\n      998 |     2998\n      998 |     3998\n      998 |     4998\n      998 |     5998\n      998 |     6998\n      998 |     7998\n      998 |     8998\n      998 |     9998\n      999 |      999\n      999 |     1999\n      999 |     2999\n      999 |     3999\n      999 |     4999\n      999 |     5999\n      999 |     6999\n      999 |     7999\n      999 |     8999\n      999 |     9999\n(25 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "explain (costs off)\nselect thousand, tenthous, four from tenk1\nwhere (thousand, tenthous, four) > (998, 5000, 3)\norder by thousand, tenthous;\n                              QUERY PLAN                               \n-----------------------------------------------------------------------\n Sort\n   Sort Key: thousand, tenthous\n   ->  Bitmap Heap Scan on tenk1\n         Filter: (ROW(thousand, tenthous, four) > ROW(998, 5000, 3))\n         ->  Bitmap Index Scan on tenk1_thous_tenthous\n               Index Cond: (ROW(thousand, tenthous) >= ROW(998, 5000))\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "select thousand, tenthous, four from tenk1\nwhere (thousand, tenthous, four) > (998, 5000, 3)\norder by thousand, tenthous;\n thousand | tenthous | four \n----------+----------+------\n      998 |     5998 |    2\n      998 |     6998 |    2\n      998 |     7998 |    2\n      998 |     8998 |    2\n      998 |     9998 |    2\n      999 |      999 |    3\n      999 |     1999 |    3\n      999 |     2999 |    3\n      999 |     3999 |    3\n      999 |     4999 |    3\n      999 |     5999 |    3\n      999 |     6999 |    3\n      999 |     7999 |    3\n      999 |     8999 |    3\n      999 |     9999 |    3\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "explain (costs off)\nselect thousand, tenthous from tenk1\nwhere (998, 5000) < (thousand, tenthous)\norder by thousand, tenthous;\n                        QUERY PLAN                        \n----------------------------------------------------------\n Index Only Scan using tenk1_thous_tenthous on tenk1\n   Index Cond: (ROW(thousand, tenthous) > ROW(998, 5000))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "select thousand, tenthous from tenk1\nwhere (998, 5000) < (thousand, tenthous)\norder by thousand, tenthous;\n thousand | tenthous \n----------+----------\n      998 |     5998\n      998 |     6998\n      998 |     7998\n      998 |     8998\n      998 |     9998\n      999 |      999\n      999 |     1999\n      999 |     2999\n      999 |     3999\n      999 |     4999\n      999 |     5999\n      999 |     6999\n      999 |     7999\n      999 |     8999\n      999 |     9999\n(15 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "explain (costs off)\nselect thousand, hundred from tenk1\nwhere (998, 5000) < (thousand, hundred)\norder by thousand, hundred;\n                        QUERY PLAN                         \n-----------------------------------------------------------\n Sort\n   Sort Key: thousand, hundred\n   ->  Bitmap Heap Scan on tenk1\n         Filter: (ROW(998, 5000) < ROW(thousand, hundred))\n         ->  Bitmap Index Scan on tenk1_thous_tenthous\n               Index Cond: (thousand >= 998)\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "select thousand, hundred from tenk1\nwhere (998, 5000) < (thousand, hundred)\norder by thousand, hundred;\n thousand | hundred \n----------+---------\n      999 |      99\n      999 |      99\n      999 |      99\n      999 |      99\n      999 |      99\n      999 |      99\n      999 |      99\n      999 |      99\n      999 |      99\n      999 |      99\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "-- Test case for bug #14010: indexed row comparisons fail with nulls\ncreate temp table test_table (a text, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "insert into test_table values ('a', 'b');\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "insert into test_table select 'a', null from generate_series(1,1000);\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "insert into test_table values ('b', 'a');\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "create index on test_table (a,b);\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "set enable_sort = off;\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "explain (costs off)\nselect a,b from test_table where (a,b) > ('a','a') order by a,b;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Index Only Scan using test_table_a_b_idx on test_table\n   Index Cond: (ROW(a, b) > ROW('a'::text, 'a'::text))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "select a,b from test_table where (a,b) > ('a','a') order by a,b;\n a | b \n---+---\n a | b\n b | a\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "reset enable_sort;\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "-- Check row comparisons with IN\nselect * from int8_tbl i8 where i8 in (row(123,456));  -- fail, type mismatch\nERROR:  cannot compare dissimilar column types bigint and integer at record column 1\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "explain (costs off)\nselect * from int8_tbl i8\nwhere i8 in (row(123,456)::int8_tbl, '(4567890123456789,123)');\n                                  QUERY PLAN                                   \n-------------------------------------------------------------------------------\n Seq Scan on int8_tbl i8\n   Filter: (i8.* = ANY ('{\"(123,456)\",\"(4567890123456789,123)\"}'::int8_tbl[]))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "select * from int8_tbl i8\nwhere i8 in (row(123,456)::int8_tbl, '(4567890123456789,123)');\n        q1        | q2  \n------------------+-----\n              123 | 456\n 4567890123456789 | 123\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "-- Check ability to select columns from an anonymous rowtype\nselect (row(1, 2.0)).f1;\n f1 \n----\n  1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "select (row(1, 2.0)).f2;\n f2  \n-----\n 2.0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "select (row(1, 2.0)).nosuch;  -- fail\nERROR:  could not identify column \"nosuch\" in record data type\nLINE 1: select (row(1, 2.0)).nosuch;\n                ^\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "select (row(1, 2.0)).*;\n f1 | f2  \n----+-----\n  1 | 2.0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "select (r).f1 from (select row(1, 2.0) as r) ss;\n f1 \n----\n  1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "select (r).f3 from (select row(1, 2.0) as r) ss;  -- fail\nERROR:  could not identify column \"f3\" in record data type\nLINE 1: select (r).f3 from (select row(1, 2.0) as r) ss;\n                ^\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "select (r).* from (select row(1, 2.0) as r) ss;\n f1 | f2  \n----+-----\n  1 | 2.0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "-- Check some corner cases involving empty rowtypes\nselect ROW();\n row \n-----\n ()\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "select ROW() IS NULL;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "select ROW() = ROW();\nERROR:  cannot compare rows of zero length\nLINE 1: select ROW() = ROW();\n                     ^\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "-- Check ability to create arrays of anonymous rowtypes\nselect array[ row(1,2), row(3,4), row(5,6) ];\n           array           \n---------------------------\n {\"(1,2)\",\"(3,4)\",\"(5,6)\"}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "-- Check ability to compare an anonymous row to elements of an array\nselect row(1,1.1) = any (array[ row(7,7.7), row(1,1.1), row(0,0.0) ]);\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "select row(1,1.1) = any (array[ row(7,7.7), row(1,1.0), row(0,0.0) ]);\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "-- Check behavior with a non-comparable rowtype\ncreate type cantcompare as (p point, r float8);\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "create temp table cc (f1 cantcompare);\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "insert into cc values('(\"(1,2)\",3)');\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "insert into cc values('(\"(4,5)\",6)');\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "select * from cc order by f1; -- fail, but should complain about cantcompare\nERROR:  could not identify an ordering operator for type cantcompare\nLINE 1: select * from cc order by f1;\n                                  ^\nHINT:  Use an explicit ordering operator or modify the query.\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "--\n-- Tests for record_{eq,cmp}\n--\ncreate type testtype1 as (a int, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "-- all true\nselect row(1, 2)::testtype1 < row(1, 3)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "select row(1, 2)::testtype1 <= row(1, 3)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "select row(1, 2)::testtype1 = row(1, 2)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "select row(1, 2)::testtype1 <> row(1, 3)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "select row(1, 3)::testtype1 >= row(1, 2)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "select row(1, 3)::testtype1 > row(1, 2)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "-- all false\nselect row(1, -2)::testtype1 < row(1, -3)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "select row(1, -2)::testtype1 <= row(1, -3)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "select row(1, -2)::testtype1 = row(1, -3)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "select row(1, -2)::testtype1 <> row(1, -2)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "select row(1, -3)::testtype1 >= row(1, -2)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "select row(1, -3)::testtype1 > row(1, -2)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "-- true, but see *< below\nselect row(1, -2)::testtype1 < row(1, 3)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "-- mismatches\ncreate type testtype3 as (a int, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "select row(1, 2)::testtype1 < row(1, 'abc')::testtype3;\nERROR:  cannot compare dissimilar column types integer and text at record column 2\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "select row(1, 2)::testtype1 <> row(1, 'abc')::testtype3;\nERROR:  cannot compare dissimilar column types integer and text at record column 2\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "create type testtype5 as (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "select row(1, 2)::testtype1 < row(1)::testtype5;\nERROR:  cannot compare record types with different numbers of columns\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "select row(1, 2)::testtype1 <> row(1)::testtype5;\nERROR:  cannot compare record types with different numbers of columns\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "-- non-comparable types\ncreate type testtype6 as (a int, b point);\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "select row(1, '(1,2)')::testtype6 < row(1, '(1,3)')::testtype6;\nERROR:  could not identify a comparison function for type point\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "select row(1, '(1,2)')::testtype6 <> row(1, '(1,3)')::testtype6;\nERROR:  could not identify an equality operator for type point\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "drop type testtype1, testtype3, testtype5, testtype6;\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "--\n-- Tests for record_image_{eq,cmp}\n--\ncreate type testtype1 as (a int, b int);\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "-- all true\nselect row(1, 2)::testtype1 *< row(1, 3)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "select row(1, 2)::testtype1 *<= row(1, 3)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "select row(1, 2)::testtype1 *= row(1, 2)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "select row(1, 2)::testtype1 *<> row(1, 3)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "select row(1, 3)::testtype1 *>= row(1, 2)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "select row(1, 3)::testtype1 *> row(1, 2)::testtype1;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "-- all false\nselect row(1, -2)::testtype1 *< row(1, -3)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "select row(1, -2)::testtype1 *<= row(1, -3)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "select row(1, -2)::testtype1 *= row(1, -3)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "select row(1, -2)::testtype1 *<> row(1, -2)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "select row(1, -3)::testtype1 *>= row(1, -2)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "select row(1, -3)::testtype1 *> row(1, -2)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "-- This returns the \"wrong\" order because record_image_cmp works on\n-- unsigned datums without knowing about the actual data type.\nselect row(1, -2)::testtype1 *< row(1, 3)::testtype1;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "-- other types\ncreate type testtype2 as (a smallint, b bool);  -- byval different sizes\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "select row(1, true)::testtype2 *< row(2, true)::testtype2;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "select row(-2, true)::testtype2 *< row(-1, true)::testtype2;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "select row(0, false)::testtype2 *< row(0, true)::testtype2;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "select row(0, false)::testtype2 *<> row(0, true)::testtype2;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "create type testtype3 as (a int, b text);  -- variable length\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "select row(1, 'abc')::testtype3 *< row(1, 'abd')::testtype3;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "select row(1, 'abc')::testtype3 *< row(1, 'abcd')::testtype3;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "select row(1, 'abc')::testtype3 *> row(1, 'abd')::testtype3;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "select row(1, 'abc')::testtype3 *<> row(1, 'abd')::testtype3;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "create type testtype4 as (a int, b point);  -- by ref, fixed length\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "select row(1, '(1,2)')::testtype4 *< row(1, '(1,3)')::testtype4;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "select row(1, '(1,2)')::testtype4 *<> row(1, '(1,3)')::testtype4;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "-- mismatches\nselect row(1, 2)::testtype1 *< row(1, 'abc')::testtype3;\nERROR:  cannot compare dissimilar column types integer and text at record column 2\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "select row(1, 2)::testtype1 *<> row(1, 'abc')::testtype3;\nERROR:  cannot compare dissimilar column types integer and text at record column 2\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "create type testtype5 as (a int);\n",
+    "judged": false
+   },
+   {
+    "step": 152,
+    "expected": "select row(1, 2)::testtype1 *< row(1)::testtype5;\nERROR:  cannot compare record types with different numbers of columns\n",
+    "judged": false
+   },
+   {
+    "step": 153,
+    "expected": "select row(1, 2)::testtype1 *<> row(1)::testtype5;\nERROR:  cannot compare record types with different numbers of columns\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "-- non-comparable types\ncreate type testtype6 as (a int, b point);\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "select row(1, '(1,2)')::testtype6 *< row(1, '(1,3)')::testtype6;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "select row(1, '(1,2)')::testtype6 *>= row(1, '(1,3)')::testtype6;\n ?column? \n----------\n f\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 157,
+    "expected": "select row(1, '(1,2)')::testtype6 *<> row(1, '(1,3)')::testtype6;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 158,
+    "expected": "-- anonymous rowtypes in coldeflists\nselect q.a, q.b = row(2), q.c = array[row(3)], q.d = row(row(4)) from\n    unnest(array[row(1, row(2), array[row(3)], row(row(4))),\n                 row(2, row(3), array[row(4)], row(row(5)))])\n      as q(a int, b record, c record[], d record);\n a | ?column? | ?column? | ?column? \n---+----------+----------+----------\n 1 | t        | t        | t\n 2 | f        | f        | f\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 159,
+    "expected": "drop type testtype1, testtype2, testtype3, testtype4, testtype5, testtype6;\n",
+    "judged": false
+   },
+   {
+    "step": 160,
+    "expected": "--\n-- Test case derived from bug #5716: check multiple uses of a rowtype result\n--\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 161,
+    "expected": "CREATE TABLE price (\n    id SERIAL PRIMARY KEY,\n    active BOOLEAN NOT NULL,\n    price NUMERIC\n);\n",
+    "judged": false
+   },
+   {
+    "step": 162,
+    "expected": "CREATE TYPE price_input AS (\n    id INTEGER,\n    price NUMERIC\n);\n",
+    "judged": false
+   },
+   {
+    "step": 163,
+    "expected": "CREATE TYPE price_key AS (\n    id INTEGER\n);\n",
+    "judged": false
+   },
+   {
+    "step": 164,
+    "expected": "CREATE FUNCTION price_key_from_table(price) RETURNS price_key AS $$\n    SELECT $1.id\n$$ LANGUAGE SQL;\n",
+    "judged": false
+   },
+   {
+    "step": 165,
+    "expected": "CREATE FUNCTION price_key_from_input(price_input) RETURNS price_key AS $$\n    SELECT $1.id\n$$ LANGUAGE SQL;\n",
+    "judged": false
+   },
+   {
+    "step": 166,
+    "expected": "insert into price values (1,false,42), (10,false,100), (11,true,17.99);\n",
+    "judged": false
+   },
+   {
+    "step": 167,
+    "expected": "UPDATE price\n    SET active = true, price = input_prices.price\n    FROM unnest(ARRAY[(10, 123.00), (11, 99.99)]::price_input[]) input_prices\n    WHERE price_key_from_table(price.*) = price_key_from_input(input_prices.*);\n",
+    "judged": false
+   },
+   {
+    "step": 168,
+    "expected": "select * from price;\n id | active | price  \n----+--------+--------\n  1 | f      |     42\n 10 | t      | 123.00\n 11 | t      |  99.99\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 169,
+    "expected": "rollback;\n",
+    "judged": false
+   },
+   {
+    "step": 170,
+    "expected": "--\n-- Test case derived from bug #9085: check * qualification of composite\n-- parameters for SQL functions\n--\ncreate temp table compos (f1 int, f2 text);\n",
+    "judged": false
+   },
+   {
+    "step": 171,
+    "expected": "create function fcompos1(v compos) returns void as $$\ninsert into compos values (v);  -- fail\n$$ language sql;\nNOTICE:  function \"fcompos1\" will be effectively temporary\nDETAIL:  It depends on temporary type compos.\nERROR:  column \"f1\" is of type integer but expression is of type compos\nLINE 2: insert into compos values (v);  -- fail\n                                   ^\nHINT:  You will need to rewrite or cast the expression.\n",
+    "judged": false
+   },
+   {
+    "step": 172,
+    "expected": "create function fcompos1(v compos) returns void as $$\ninsert into compos values (v.*);\n$$ language sql;\nNOTICE:  function \"fcompos1\" will be effectively temporary\nDETAIL:  It depends on temporary type compos.\n",
+    "judged": false
+   },
+   {
+    "step": 173,
+    "expected": "create function fcompos2(v compos) returns void as $$\nselect fcompos1(v);\n$$ language sql;\nNOTICE:  function \"fcompos2\" will be effectively temporary\nDETAIL:  It depends on temporary type compos.\n",
+    "judged": false
+   },
+   {
+    "step": 174,
+    "expected": "create function fcompos3(v compos) returns void as $$\nselect fcompos1(fcompos3.v.*);\n$$ language sql;\nNOTICE:  function \"fcompos3\" will be effectively temporary\nDETAIL:  It depends on temporary type compos.\n",
+    "judged": false
+   },
+   {
+    "step": 175,
+    "expected": "select fcompos1(row(1,'one'));\n fcompos1 \n----------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 176,
+    "expected": "select fcompos2(row(2,'two'));\n fcompos2 \n----------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 177,
+    "expected": "select fcompos3(row(3,'three'));\n fcompos3 \n----------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 178,
+    "expected": "select * from compos;\n f1 |  f2   \n----+-------\n  1 | one\n  2 | two\n  3 | three\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 179,
+    "expected": "--\n-- We allow I/O conversion casts from composite types to strings to be\n-- invoked via cast syntax, but not functional syntax.  This is because\n-- the latter is too prone to be invoked unintentionally.\n--\nselect cast (fullname as text) from fullname;\n fullname \n----------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 180,
+    "expected": "select fullname::text from fullname;\n fullname \n----------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 181,
+    "expected": "select text(fullname) from fullname;  -- error\nERROR:  function text(fullname) does not exist\nLINE 1: select text(fullname) from fullname;\n               ^\nDETAIL:  No function of that name accepts the given argument types.\nHINT:  You might need to add explicit type casts.\n",
+    "judged": false
+   },
+   {
+    "step": 182,
+    "expected": "select fullname.text from fullname;  -- error\nERROR:  column fullname.text does not exist\nLINE 1: select fullname.text from fullname;\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 183,
+    "expected": "-- same, but RECORD instead of named composite type:\nselect cast (row('Jim', 'Beam') as text);\n    row     \n------------\n (Jim,Beam)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 184,
+    "expected": "select (row('Jim', 'Beam'))::text;\n    row     \n------------\n (Jim,Beam)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 185,
+    "expected": "select text(row('Jim', 'Beam'));  -- error\nERROR:  function text(record) does not exist\nLINE 1: select text(row('Jim', 'Beam'));\n               ^\nDETAIL:  No function of that name accepts the given argument types.\nHINT:  You might need to add explicit type casts.\n",
+    "judged": false
+   },
+   {
+    "step": 186,
+    "expected": "select (row('Jim', 'Beam')).text;  -- error\nERROR:  could not identify column \"text\" in record data type\nLINE 1: select (row('Jim', 'Beam')).text;\n                ^\n",
+    "judged": false
+   },
+   {
+    "step": 187,
+    "expected": "--\n-- Check the equivalence of functional and column notation\n--\ninsert into fullname values ('Joe', 'Blow');\n",
+    "judged": false
+   },
+   {
+    "step": 188,
+    "expected": "select f.last from fullname f;\n last \n------\n Blow\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 189,
+    "expected": "select last(f) from fullname f;\n last \n------\n Blow\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 190,
+    "expected": "create function longname(fullname) returns text language sql\nas $$select $1.first || ' ' || $1.last$$;\nNOTICE:  function \"longname\" will be effectively temporary\nDETAIL:  It depends on temporary type fullname.\n",
+    "judged": false
+   },
+   {
+    "step": 191,
+    "expected": "select f.longname from fullname f;\n longname \n----------\n Joe Blow\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 192,
+    "expected": "select longname(f) from fullname f;\n longname \n----------\n Joe Blow\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 193,
+    "expected": "-- Starting in v11, the notational form does matter if there's ambiguity\nalter table fullname add column longname text;\n",
+    "judged": false
+   },
+   {
+    "step": 194,
+    "expected": "select f.longname from fullname f;\n longname \n----------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 195,
+    "expected": "select longname(f) from fullname f;\n longname \n----------\n Joe Blow\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 196,
+    "expected": "--\n-- Test that composite values are seen to have the correct column names\n-- (bug #11210 and other reports)\n--\nselect row_to_json(i) from int8_tbl i;\n                  row_to_json                   \n------------------------------------------------\n {\"q1\":123,\"q2\":456}\n {\"q1\":123,\"q2\":4567890123456789}\n {\"q1\":4567890123456789,\"q2\":123}\n {\"q1\":4567890123456789,\"q2\":4567890123456789}\n {\"q1\":4567890123456789,\"q2\":-4567890123456789}\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 197,
+    "expected": "-- since \"i\" is of type \"int8_tbl\", attaching aliases doesn't change anything:\nselect row_to_json(i) from int8_tbl i(x,y);\n                  row_to_json                   \n------------------------------------------------\n {\"q1\":123,\"q2\":456}\n {\"q1\":123,\"q2\":4567890123456789}\n {\"q1\":4567890123456789,\"q2\":123}\n {\"q1\":4567890123456789,\"q2\":4567890123456789}\n {\"q1\":4567890123456789,\"q2\":-4567890123456789}\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 198,
+    "expected": "-- in these examples, we'll report the exposed column names of the subselect:\nselect row_to_json(ss) from\n  (select q1, q2 from int8_tbl) as ss;\n                  row_to_json                   \n------------------------------------------------\n {\"q1\":123,\"q2\":456}\n {\"q1\":123,\"q2\":4567890123456789}\n {\"q1\":4567890123456789,\"q2\":123}\n {\"q1\":4567890123456789,\"q2\":4567890123456789}\n {\"q1\":4567890123456789,\"q2\":-4567890123456789}\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 199,
+    "expected": "select row_to_json(ss) from\n  (select q1, q2 from int8_tbl offset 0) as ss;\n                  row_to_json                   \n------------------------------------------------\n {\"q1\":123,\"q2\":456}\n {\"q1\":123,\"q2\":4567890123456789}\n {\"q1\":4567890123456789,\"q2\":123}\n {\"q1\":4567890123456789,\"q2\":4567890123456789}\n {\"q1\":4567890123456789,\"q2\":-4567890123456789}\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 200,
+    "expected": "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl) as ss;\n                 row_to_json                  \n----------------------------------------------\n {\"a\":123,\"b\":456}\n {\"a\":123,\"b\":4567890123456789}\n {\"a\":4567890123456789,\"b\":123}\n {\"a\":4567890123456789,\"b\":4567890123456789}\n {\"a\":4567890123456789,\"b\":-4567890123456789}\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 201,
+    "expected": "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl offset 0) as ss;\n                 row_to_json                  \n----------------------------------------------\n {\"a\":123,\"b\":456}\n {\"a\":123,\"b\":4567890123456789}\n {\"a\":4567890123456789,\"b\":123}\n {\"a\":4567890123456789,\"b\":4567890123456789}\n {\"a\":4567890123456789,\"b\":-4567890123456789}\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 202,
+    "expected": "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl) as ss(x,y);\n                 row_to_json                  \n----------------------------------------------\n {\"x\":123,\"y\":456}\n {\"x\":123,\"y\":4567890123456789}\n {\"x\":4567890123456789,\"y\":123}\n {\"x\":4567890123456789,\"y\":4567890123456789}\n {\"x\":4567890123456789,\"y\":-4567890123456789}\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 203,
+    "expected": "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl offset 0) as ss(x,y);\n                 row_to_json                  \n----------------------------------------------\n {\"x\":123,\"y\":456}\n {\"x\":123,\"y\":4567890123456789}\n {\"x\":4567890123456789,\"y\":123}\n {\"x\":4567890123456789,\"y\":4567890123456789}\n {\"x\":4567890123456789,\"y\":-4567890123456789}\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 204,
+    "expected": "explain (costs off)\nselect row_to_json(q) from\n  (select thousand, tenthous from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q;\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Subquery Scan on q\n   ->  Index Only Scan using tenk1_thous_tenthous on tenk1\n         Index Cond: ((thousand = 42) AND (tenthous < 2000))\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 205,
+    "expected": "select row_to_json(q) from\n  (select thousand, tenthous from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q;\n           row_to_json           \n---------------------------------\n {\"thousand\":42,\"tenthous\":42}\n {\"thousand\":42,\"tenthous\":1042}\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 206,
+    "expected": "select row_to_json(q) from\n  (select thousand as x, tenthous as y from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q;\n    row_to_json    \n-------------------\n {\"x\":42,\"y\":42}\n {\"x\":42,\"y\":1042}\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 207,
+    "expected": "select row_to_json(q) from\n  (select thousand as x, tenthous as y from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q(a,b);\n    row_to_json    \n-------------------\n {\"a\":42,\"b\":42}\n {\"a\":42,\"b\":1042}\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 208,
+    "expected": "create temp table tt1 as select * from int8_tbl limit 2;\n",
+    "judged": false
+   },
+   {
+    "step": 209,
+    "expected": "create temp table tt2 () inherits(tt1);\n",
+    "judged": false
+   },
+   {
+    "step": 210,
+    "expected": "insert into tt2 values(0,0);\n",
+    "judged": false
+   },
+   {
+    "step": 211,
+    "expected": "select row_to_json(r) from (select q2,q1 from tt1 offset 0) r;\n           row_to_json            \n----------------------------------\n {\"q2\":456,\"q1\":123}\n {\"q2\":4567890123456789,\"q1\":123}\n {\"q2\":0,\"q1\":0}\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 212,
+    "expected": "-- check no-op rowtype conversions\ncreate temp table tt3 () inherits(tt2);\n",
+    "judged": false
+   },
+   {
+    "step": 213,
+    "expected": "insert into tt3 values(33,44);\n",
+    "judged": false
+   },
+   {
+    "step": 214,
+    "expected": "select row_to_json(tt3::tt2::tt1) from tt3;\n    row_to_json    \n-------------------\n {\"q1\":33,\"q2\":44}\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 215,
+    "expected": "--\n-- IS [NOT] NULL should not recurse into nested composites (bug #14235)\n--\nexplain (verbose, costs off)\nselect r, r is null as isnull, r is not null as isnotnull\nfrom (values (1,row(1,2)), (1,row(null,null)), (1,null),\n             (null,row(1,2)), (null,row(null,null)), (null,null) ) r(a,b);\n                                                                                                         QUERY PLAN                                                                                                          \n-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n Values Scan on \"*VALUES*\"\n   Output: ROW(\"*VALUES*\".column1, \"*VALUES*\".column2), ((\"*VALUES*\".column1 IS NULL) AND (\"*VALUES*\".column2 IS NOT DISTINCT FROM NULL)), ((\"*VALUES*\".column1 IS NOT NULL) AND (\"*VALUES*\".column2 IS DISTINCT FROM NULL))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 216,
+    "expected": "select r, r is null as isnull, r is not null as isnotnull\nfrom (values (1,row(1,2)), (1,row(null,null)), (1,null),\n             (null,row(1,2)), (null,row(null,null)), (null,null) ) r(a,b);\n      r      | isnull | isnotnull \n-------------+--------+-----------\n (1,\"(1,2)\") | f      | t\n (1,\"(,)\")   | f      | t\n (1,)        | f      | f\n (,\"(1,2)\")  | f      | f\n (,\"(,)\")    | f      | f\n (,)         | t      | f\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 217,
+    "expected": "explain (verbose, costs off)\nwith r(a,b) as materialized\n  (values (1,row(1,2)), (1,row(null,null)), (1,null),\n          (null,row(1,2)), (null,row(null,null)), (null,null) )\nselect r, r is null as isnull, r is not null as isnotnull from r;\n                        QUERY PLAN                        \n----------------------------------------------------------\n CTE Scan on r\n   Output: r.*, (r.* IS NULL), (r.* IS NOT NULL)\n   CTE r\n     ->  Values Scan on \"*VALUES*\"\n           Output: \"*VALUES*\".column1, \"*VALUES*\".column2\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 218,
+    "expected": "with r(a,b) as materialized\n  (values (1,row(1,2)), (1,row(null,null)), (1,null),\n          (null,row(1,2)), (null,row(null,null)), (null,null) )\nselect r, r is null as isnull, r is not null as isnotnull from r;\n      r      | isnull | isnotnull \n-------------+--------+-----------\n (1,\"(1,2)\") | f      | t\n (1,\"(,)\")   | f      | t\n (1,)        | f      | f\n (,\"(1,2)\")  | f      | f\n (,\"(,)\")    | f      | f\n (,)         | t      | f\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 219,
+    "expected": "--\n-- Check parsing of indirect references to composite values (bug #18077)\n--\nexplain (verbose, costs off)\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect * from cte2 as t\nwhere (select * from (select c as c1) s\n       where (select (c1).f1 > 0)) is not null;\n                    QUERY PLAN                     \n---------------------------------------------------\n CTE Scan on cte\n   Output: cte.c\n   Filter: ((SubPlan expr_1) IS NOT NULL)\n   CTE cte\n     ->  Result\n           Output: '(1,2)'::record\n   SubPlan expr_1\n     ->  Result\n           Output: cte.c\n           One-Time Filter: (InitPlan expr_2).col1\n           InitPlan expr_2\n             ->  Result\n                   Output: ((cte.c).f1 > 0)\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 220,
+    "expected": "with cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect * from cte2 as t\nwhere (select * from (select c as c1) s\n       where (select (c1).f1 > 0)) is not null;\n   c   \n-------\n (1,2)\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 221,
+    "expected": "-- Also check deparsing of such cases\ncreate view composite_v as\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect 1 as one from cte2 as t\nwhere (select * from (select c as c1) s\n       where (select (c1).f1 > 0)) is not null;\n",
+    "judged": false
+   },
+   {
+    "step": 222,
+    "expected": "select pg_get_viewdef('composite_v', true);\n                     pg_get_viewdef                     \n--------------------------------------------------------\n  WITH cte(c) AS MATERIALIZED (                        +\n          SELECT ROW(1, 2) AS \"row\"                    +\n         ), cte2(c) AS (                               +\n          SELECT cte.c                                 +\n            FROM cte                                   +\n         )                                             +\n  SELECT 1 AS one                                      +\n    FROM cte2 t                                        +\n   WHERE (( SELECT s.c1                                +\n            FROM ( SELECT t.c AS c1) s                 +\n           WHERE ( SELECT (s.c1).f1 > 0))) IS NOT NULL;\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 223,
+    "expected": "drop view composite_v;\n",
+    "judged": false
+   },
+   {
+    "step": 224,
+    "expected": "--\n-- Check cases where the composite comes from a proven-dummy rel (bug #18576)\n--\nexplain (verbose, costs off)\nselect (ss.a).x, (ss.a).n from\n  (select information_schema._pg_expandarray(array[1,2]) AS a) ss;\n                               QUERY PLAN                               \n------------------------------------------------------------------------\n Subquery Scan on ss\n   Output: (ss.a).x, (ss.a).n\n   ->  ProjectSet\n         Output: information_schema._pg_expandarray('{1,2}'::integer[])\n         ->  Result\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 225,
+    "expected": "explain (verbose, costs off)\nselect (ss.a).x, (ss.a).n from\n  (select information_schema._pg_expandarray(array[1,2]) AS a) ss\nwhere false;\n        QUERY PLAN        \n--------------------------\n Result\n   Output: (a).f1, (a).f2\n   Replaces: Scan on ss\n   One-Time Filter: false\n(4 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 226,
+    "expected": "explain (verbose, costs off)\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect (c).f1 from cte2 as t;\n            QUERY PLAN             \n-----------------------------------\n CTE Scan on cte\n   Output: (cte.c).f1\n   CTE cte\n     ->  Result\n           Output: '(1,2)'::record\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 227,
+    "expected": "explain (verbose, costs off)\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect (c).f1 from cte2 as t\nwhere false;\n            QUERY PLAN             \n-----------------------------------\n Result\n   Output: (cte.c).f1\n   Replaces: Scan on cte\n   One-Time Filter: false\n   CTE cte\n     ->  Result\n           Output: '(1,2)'::record\n(7 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 228,
+    "expected": "--\n-- Tests for component access / FieldSelect\n--\nCREATE TABLE compositetable(a text, b text);\n",
+    "judged": false
+   },
+   {
+    "step": 229,
+    "expected": "INSERT INTO compositetable(a, b) VALUES('fa', 'fb');\n",
+    "judged": false
+   },
+   {
+    "step": 230,
+    "expected": "-- composite type columns can't directly be accessed (error)\nSELECT d.a FROM (SELECT compositetable AS d FROM compositetable) s;\nERROR:  missing FROM-clause entry for table \"d\"\nLINE 1: SELECT d.a FROM (SELECT compositetable AS d FROM compositeta...\n               ^\n",
+    "judged": false
+   },
+   {
+    "step": 231,
+    "expected": "-- but can be accessed with proper parens\nSELECT (d).a, (d).b FROM (SELECT compositetable AS d FROM compositetable) s;\n a  | b  \n----+----\n fa | fb\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 232,
+    "expected": "-- system columns can't be accessed in composite types (error)\nSELECT (d).ctid FROM (SELECT compositetable AS d FROM compositetable) s;\nERROR:  column \"ctid\" not found in data type compositetable\nLINE 1: SELECT (d).ctid FROM (SELECT compositetable AS d FROM compos...\n                ^\n",
+    "judged": false
+   },
+   {
+    "step": 233,
+    "expected": "-- accessing non-existing column in NULL datum errors out\nSELECT (NULL::compositetable).nonexistent;\nERROR:  column \"nonexistent\" not found in data type compositetable\nLINE 1: SELECT (NULL::compositetable).nonexistent;\n                ^\n",
+    "judged": false
+   },
+   {
+    "step": 234,
+    "expected": "-- existing column in a NULL composite yield NULL\nSELECT (NULL::compositetable).a;\n a \n---\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 235,
+    "expected": "-- oids can't be accessed in composite types (error)\nSELECT (NULL::compositetable).oid;\nERROR:  column \"oid\" not found in data type compositetable\nLINE 1: SELECT (NULL::compositetable).oid;\n                ^\n",
+    "judged": false
+   },
+   {
+    "step": 236,
+    "expected": "DROP TABLE compositetable;\n",
+    "judged": false
+   },
+   {
+    "step": 237,
+    "expected": "--\n-- Test for mutating the composite type while it's used in a FieldStore\n--\n-- Table, which we'll mutate concurrently with a updating an existing value\n-- of that type. We'll add BIGINT columns, which are unlikely to crash but\n-- could leak some data, and then TEXT columns, which are more likely to\n-- cause crashes.\nCREATE TABLE compositetable_type (a int);\n",
+    "judged": true
+   },
+   {
+    "step": 238,
+    "expected": "CREATE TABLE compositetable_holder (id int, c compositetable_type);\n",
+    "judged": true
+   },
+   {
+    "step": 239,
+    "expected": "INSERT INTO compositetable_holder VALUES (1, ROW(1)::compositetable_type);\n",
+    "judged": true
+   },
+   {
+    "step": 240,
+    "expected": "CREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN x%s bigint', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+    "judged": true
+   },
+   {
+    "step": 241,
+    "expected": "UPDATE compositetable_holder SET c.a = abs(compositetable_grow());\n",
+    "judged": true
+   },
+   {
+    "step": 242,
+    "expected": "SELECT c::text FROM compositetable_holder;\n                                                    c                                                    \n---------------------------------------------------------------------------------------------------------\n (7,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 243,
+    "expected": "CREATE OR REPLACE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+    "judged": true
+   },
+   {
+    "step": 244,
+    "expected": "UPDATE compositetable_holder SET c.a = abs(compositetable_grow());\n",
+    "judged": true
+   },
+   {
+    "step": 245,
+    "expected": "SELECT c::text FROM compositetable_holder;\n                                                                                                      c                                                                                                      \n-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n (7,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 246,
+    "expected": "DROP FUNCTION compositetable_grow();\n",
+    "judged": true
+   },
+   {
+    "step": 247,
+    "expected": "DROP TABLE compositetable_holder;\n",
+    "judged": true
+   },
+   {
+    "step": 248,
+    "expected": "DROP TABLE compositetable_type;\n",
+    "judged": true
+   },
+   {
+    "step": 249,
+    "expected": "-- Similar pattern, but we'll have an array of the composite type, so that\n-- we reach the code through SubscriptingRef.\nCREATE TABLE compositetable_type (a int);\n",
+    "judged": true
+   },
+   {
+    "step": 250,
+    "expected": "CREATE TABLE compositetable_holder (id int, c compositetable_type[]);\n",
+    "judged": true
+   },
+   {
+    "step": 251,
+    "expected": "INSERT INTO compositetable_holder VALUES (1, ARRAY[ROW(1)]::compositetable_type[]);\n",
+    "judged": true
+   },
+   {
+    "step": 252,
+    "expected": "CREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+    "judged": true
+   },
+   {
+    "step": 253,
+    "expected": "UPDATE compositetable_holder SET c[1].a = abs(compositetable_grow());\n",
+    "judged": true
+   },
+   {
+    "step": 254,
+    "expected": "SELECT c::text FROM compositetable_holder;\n                                                      c                                                      \n-------------------------------------------------------------------------------------------------------------\n {\"(7,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)\"}\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 255,
+    "expected": "DROP FUNCTION compositetable_grow();\n",
+    "judged": true
+   },
+   {
+    "step": 256,
+    "expected": "DROP TABLE compositetable_holder;\n",
+    "judged": true
+   },
+   {
+    "step": 257,
+    "expected": "DROP TABLE compositetable_type;\n",
+    "judged": true
+   },
+   {
+    "step": 258,
+    "expected": "-- This time we start with a NULL value, and call the function from a WHERE\n-- condition, to trigger the NULL case in ExecEvalFieldStoreDeForm.\nCREATE TABLE compositetable_type (a int);\n",
+    "judged": true
+   },
+   {
+    "step": 259,
+    "expected": "CREATE TABLE compositetable_holder (id int, c compositetable_type);\n",
+    "judged": true
+   },
+   {
+    "step": 260,
+    "expected": "INSERT INTO compositetable_holder VALUES (1, NULL);\n",
+    "judged": true
+   },
+   {
+    "step": 261,
+    "expected": "CREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+    "judged": true
+   },
+   {
+    "step": 262,
+    "expected": "-- This time we start with a NULL value to trigger the NULL case in\n-- ExecEvalFieldStoreDeForm. Mutate the type from the WHERE clause,\n-- because the new value won't be evaluated when starting from a NULL.\nUPDATE compositetable_holder SET c.a = 1 WHERE abs(compositetable_grow()) > 5;\n",
+    "judged": true
+   },
+   {
+    "step": 263,
+    "expected": "SELECT c::text FROM compositetable_holder;\n                                                    c                                                    \n---------------------------------------------------------------------------------------------------------\n (1,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 264,
+    "expected": "DROP FUNCTION compositetable_grow();\n",
+    "judged": true
+   },
+   {
+    "step": 265,
+    "expected": "DROP TABLE compositetable_holder;\n",
+    "judged": true
+   },
+   {
+    "step": 266,
+    "expected": "DROP TABLE compositetable_type;\n",
+    "judged": true
+   },
+   {
+    "step": 267,
+    "expected": "-- Two nested composite types.\nCREATE TABLE compositetable_type_1 (a int);\n",
+    "judged": true
+   },
+   {
+    "step": 268,
+    "expected": "CREATE TABLE compositetable_type_2 (id int, b compositetable_type_1);\n",
+    "judged": true
+   },
+   {
+    "step": 269,
+    "expected": "CREATE TABLE compositetable_holder (id int, c compositetable_type_2);\n",
+    "judged": true
+   },
+   {
+    "step": 270,
+    "expected": "INSERT INTO compositetable_holder VALUES (1, ROW(1, ROW(1)::compositetable_type_1)::compositetable_type_2);\n",
+    "judged": true
+   },
+   {
+    "step": 271,
+    "expected": "CREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type_1 ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+    "judged": true
+   },
+   {
+    "step": 272,
+    "expected": "UPDATE compositetable_holder SET c.b.a = abs(compositetable_grow());\n",
+    "judged": true
+   },
+   {
+    "step": 273,
+    "expected": "SELECT c::text FROM compositetable_holder;\n                                                       c                                                       \n---------------------------------------------------------------------------------------------------------------\n (1,\"(7,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)\")\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 274,
+    "expected": "DROP FUNCTION compositetable_grow();\n",
+    "judged": true
+   },
+   {
+    "step": 275,
+    "expected": "DROP TABLE compositetable_holder;\n",
+    "judged": true
+   },
+   {
+    "step": 276,
+    "expected": "DROP TABLE compositetable_type_2;\n",
+    "judged": true
+   },
+   {
+    "step": 277,
+    "expected": "DROP TABLE compositetable_type_1;\n",
+    "judged": true
+   },
+   {
+    "step": 278,
+    "expected": "-- removing an attribute from a composite type\nCREATE TABLE compositetable_type_1 (a int, b int);\n",
+    "judged": true
+   },
+   {
+    "step": 279,
+    "expected": "CREATE TABLE compositetable_holder (v compositetable_type_1);\n",
+    "judged": true
+   },
+   {
+    "step": 280,
+    "expected": "INSERT INTO compositetable_holder VALUES (ROW(1, 2)::compositetable_type_1);\n",
+    "judged": true
+   },
+   {
+    "step": 281,
+    "expected": "CREATE FUNCTION compositetable_drop() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  EXECUTE 'ALTER TABLE compositetable_type_1 DROP COLUMN b';\n  RETURN 12345;\nEND $$;\n",
+    "judged": true
+   },
+   {
+    "step": 282,
+    "expected": "-- assign to v.b while b is dropped - the value disappears\nUPDATE compositetable_holder SET v.b = compositetable_drop();\n",
+    "judged": true
+   },
+   {
+    "step": 283,
+    "expected": "-- 12345 is nowhere to be found\nSELECT v::text AS stored_value FROM compositetable_holder;\n stored_value \n--------------\n (1)\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 284,
+    "expected": "DROP FUNCTION compositetable_drop();\n",
+    "judged": true
+   },
+   {
+    "step": 285,
+    "expected": "DROP TABLE compositetable_holder;\n",
+    "judged": true
+   },
+   {
+    "step": 286,
+    "expected": "DROP TABLE compositetable_type_1;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "3beee6e77c8f7df9c1b8b94199d92d0dbba68063",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- ROWTYPES\n--\n\n-- Make both a standalone composite type and a table rowtype\n\ncreate type complex as (r float8, i float8);\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\ncreate temp table fullname (first text, last text);\n",
+   "offset": 8
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "\n-- Nested composite\n\ncreate type quad as (c1 complex, c2 complex);\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "\n-- Some simple tests of I/O conversions and row construction\n\nselect (1.1,2.2)::complex, row((3.3,4.4),(5.5,null))::quad;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\nselect row('Joe', 'Blow')::fullname, '(Joe,Blow)'::fullname;\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\nselect '(Joe,von Blow)'::fullname, '(Joe,d''Blow)'::fullname;\n",
+   "offset": 20
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\nselect '(Joe,\"von\"\"Blow\")'::fullname, E'(Joe,d\\\\\\\\Blow)'::fullname;\n",
+   "offset": 22
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "\nselect '(Joe,\"Blow,Jr\")'::fullname;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\nselect '(Joe,)'::fullname;\t-- ok, null 2nd column\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "select '(Joe)'::fullname;\t-- bad\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "select '(Joe,,)'::fullname;\t-- bad\n",
+   "offset": 29
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "select '[]'::fullname;          -- bad\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "select ' (Joe,Blow)  '::fullname;  -- ok, extra whitespace\n",
+   "offset": 31
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "select '(Joe,Blow) /'::fullname;  -- bad\n",
+   "offset": 32
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "\n-- test non-error-throwing API\nSELECT pg_input_is_valid('(1,2)', 'complex');\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "SELECT pg_input_is_valid('(1,2', 'complex');\n",
+   "offset": 36
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "SELECT pg_input_is_valid('(1,zed)', 'complex');\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "SELECT * FROM pg_input_error_info('(1,zed)', 'complex');\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "SELECT * FROM pg_input_error_info('(1,1e400)', 'complex');\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\ncreate temp table quadtable(f1 int, q quad);\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "\ninsert into quadtable values (1, ((3.3,4.4),(5.5,6.6)));\n",
+   "offset": 42
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "insert into quadtable values (2, ((null,4.4),(5.5,6.6)));\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "\nselect * from quadtable;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "\nselect f1, q.c1 from quadtable;\t\t-- fails, q is a table reference\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nselect f1, (q).c1, (qq.q).c1.i from quadtable qq;\n",
+   "offset": 49
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "\ncreate temp table people (fn fullname, bd date);\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "\ninsert into people values ('(Joe,Blow)', '1984-01-10');\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\nselect * from people;\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "\n-- at the moment this will not work due to ALTER TABLE inadequacy:\nalter table fullname add column suffix text default '';\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- but this should work:\nalter table fullname add column suffix text default null;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "\nselect * from people;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "\n-- test insertion/updating of subfields\nupdate people set fn.suffix = 'Jr';\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\nselect * from people;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "\ninsert into quadtable (f1, q.c1.r, q.c2.i) values(44,55,66);\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\nupdate quadtable set q.c1.r = 12 where f1 = 2;\n",
+   "offset": 72
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "\nupdate quadtable set q.c1 = 12;  -- error, type mismatch\n",
+   "offset": 74
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "\nselect * from quadtable;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "\n-- The object here is to ensure that toasted references inside\n-- composite values don't cause problems.  The large f1 value will\n-- be toasted inside pp, it must still work after being copied to people.\n\ncreate temp table pp (f1 text);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "insert into pp values (repeat('abcdefghijkl', 100000));\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "\ninsert into people select ('Jim', f1, null)::fullname, current_date from pp;\n",
+   "offset": 85
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "\nselect (fn).first, substr((fn).last, 1, 20), length((fn).last) from people;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "\n-- try an update on a toasted composite value, too\nupdate people set fn.first = 'Jack';\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "\nselect (fn).first, substr((fn).last, 1, 20), length((fn).last) from people;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\n-- Test row comparison semantics.  Prior to PG 8.2 we did this in a totally\n-- non-spec-compliant way.\n\nselect ROW(1,2) < ROW(1,3) as true;\n",
+   "offset": 94
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "select ROW(1,2) < ROW(1,1) as false;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "select ROW(1,2) < ROW(1,NULL) as null;\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "select ROW(1,2,3) < ROW(1,3,NULL) as true; -- the NULL is not examined\n",
+   "offset": 101
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "select ROW(11,'ABC') < ROW(11,'DEF') as true;\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "select ROW(11,'ABC') > ROW(11,'DEF') as false;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "select ROW(12,'ABC') > ROW(11,'DEF') as true;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- = and <> have different NULL-behavior than < etc\nselect ROW(1,2,3) < ROW(1,NULL,4) as null;\n",
+   "offset": 105
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "select ROW(1,2,3) = ROW(1,NULL,4) as false;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "select ROW(1,2,3) <> ROW(1,NULL,4) as true;\n",
+   "offset": 109
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\n-- We allow operators beyond the six standard ones, if they have btree\n-- operator classes.\nselect ROW('ABC','DEF') ~<=~ ROW('DEF','ABC') as true;\n",
+   "offset": 110
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "select ROW('ABC','DEF') ~>=~ ROW('DEF','ABC') as false;\n",
+   "offset": 114
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "select ROW('ABC','DEF') ~~ ROW('DEF','ABC') as fail;\n",
+   "offset": 115
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\n-- Comparisons of ROW() expressions can cope with some type mismatches\nselect ROW(1,2) = ROW(1,2::int8);\n",
+   "offset": 116
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "select ROW(1,2) in (ROW(3,4), ROW(1,2));\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "select ROW(1,2) in (ROW(3,4), ROW(1,2::int8));\n",
+   "offset": 120
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- Check row comparison with a subselect\nselect unique1, unique2 from tenk1\nwhere (unique1, unique2) < any (select ten, ten from tenk1 where hundred < 3)\n      and unique1 <= 20\norder by 1;\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- Also check row comparison with an indexable condition\nexplain (costs off)\nselect thousand, tenthous from tenk1\nwhere (thousand, tenthous) >= (997, 5000)\norder by thousand, tenthous;\n",
+   "offset": 127
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nselect thousand, tenthous from tenk1\nwhere (thousand, tenthous) >= (997, 5000)\norder by thousand, tenthous;\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nexplain (costs off)\nselect thousand, tenthous, four from tenk1\nwhere (thousand, tenthous, four) > (998, 5000, 3)\norder by thousand, tenthous;\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nselect thousand, tenthous, four from tenk1\nwhere (thousand, tenthous, four) > (998, 5000, 3)\norder by thousand, tenthous;\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nexplain (costs off)\nselect thousand, tenthous from tenk1\nwhere (998, 5000) < (thousand, tenthous)\norder by thousand, tenthous;\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\nselect thousand, tenthous from tenk1\nwhere (998, 5000) < (thousand, tenthous)\norder by thousand, tenthous;\n",
+   "offset": 151
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\nexplain (costs off)\nselect thousand, hundred from tenk1\nwhere (998, 5000) < (thousand, hundred)\norder by thousand, hundred;\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\nselect thousand, hundred from tenk1\nwhere (998, 5000) < (thousand, hundred)\norder by thousand, hundred;\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\n-- Test case for bug #14010: indexed row comparisons fail with nulls\ncreate temp table test_table (a text, b text);\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "insert into test_table values ('a', 'b');\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "insert into test_table select 'a', null from generate_series(1,1000);\n",
+   "offset": 168
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "insert into test_table values ('b', 'a');\n",
+   "offset": 169
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "create index on test_table (a,b);\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "set enable_sort = off;\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\nexplain (costs off)\nselect a,b from test_table where (a,b) > ('a','a') order by a,b;\n",
+   "offset": 172
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\nselect a,b from test_table where (a,b) > ('a','a') order by a,b;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\nreset enable_sort;\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "\n-- Check row comparisons with IN\nselect * from int8_tbl i8 where i8 in (row(123,456));  -- fail, type mismatch\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "\nexplain (costs off)\nselect * from int8_tbl i8\nwhere i8 in (row(123,456)::int8_tbl, '(4567890123456789,123)');\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\nselect * from int8_tbl i8\nwhere i8 in (row(123,456)::int8_tbl, '(4567890123456789,123)');\n",
+   "offset": 186
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n-- Check ability to select columns from an anonymous rowtype\nselect (row(1, 2.0)).f1;\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "select (row(1, 2.0)).f2;\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "select (row(1, 2.0)).nosuch;  -- fail\n",
+   "offset": 193
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "select (row(1, 2.0)).*;\n",
+   "offset": 194
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "select (r).f1 from (select row(1, 2.0) as r) ss;\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "select (r).f3 from (select row(1, 2.0) as r) ss;  -- fail\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "select (r).* from (select row(1, 2.0) as r) ss;\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "\n-- Check some corner cases involving empty rowtypes\nselect ROW();\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "select ROW() IS NULL;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "select ROW() = ROW();\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "\n-- Check ability to create arrays of anonymous rowtypes\nselect array[ row(1,2), row(3,4), row(5,6) ];\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\n-- Check ability to compare an anonymous row to elements of an array\nselect row(1,1.1) = any (array[ row(7,7.7), row(1,1.1), row(0,0.0) ]);\n",
+   "offset": 206
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "select row(1,1.1) = any (array[ row(7,7.7), row(1,1.0), row(0,0.0) ]);\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "\n-- Check behavior with a non-comparable rowtype\ncreate type cantcompare as (p point, r float8);\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "create temp table cc (f1 cantcompare);\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "insert into cc values('(\"(1,2)\",3)');\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "insert into cc values('(\"(4,5)\",6)');\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "select * from cc order by f1; -- fail, but should complain about cantcompare\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "\n--\n-- Tests for record_{eq,cmp}\n--\n\ncreate type testtype1 as (a int, b int);\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "\n-- all true\nselect row(1, 2)::testtype1 < row(1, 3)::testtype1;\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "select row(1, 2)::testtype1 <= row(1, 3)::testtype1;\n",
+   "offset": 226
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "select row(1, 2)::testtype1 = row(1, 2)::testtype1;\n",
+   "offset": 227
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "select row(1, 2)::testtype1 <> row(1, 3)::testtype1;\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "select row(1, 3)::testtype1 >= row(1, 2)::testtype1;\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "select row(1, 3)::testtype1 > row(1, 2)::testtype1;\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "\n-- all false\nselect row(1, -2)::testtype1 < row(1, -3)::testtype1;\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "select row(1, -2)::testtype1 <= row(1, -3)::testtype1;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "select row(1, -2)::testtype1 = row(1, -3)::testtype1;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "select row(1, -2)::testtype1 <> row(1, -2)::testtype1;\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "select row(1, -3)::testtype1 >= row(1, -2)::testtype1;\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "select row(1, -3)::testtype1 > row(1, -2)::testtype1;\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "\n-- true, but see *< below\nselect row(1, -2)::testtype1 < row(1, 3)::testtype1;\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "\n-- mismatches\ncreate type testtype3 as (a int, b text);\n",
+   "offset": 242
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "select row(1, 2)::testtype1 < row(1, 'abc')::testtype3;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "select row(1, 2)::testtype1 <> row(1, 'abc')::testtype3;\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "create type testtype5 as (a int);\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "select row(1, 2)::testtype1 < row(1)::testtype5;\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "select row(1, 2)::testtype1 <> row(1)::testtype5;\n",
+   "offset": 249
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "\n-- non-comparable types\ncreate type testtype6 as (a int, b point);\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "select row(1, '(1,2)')::testtype6 < row(1, '(1,3)')::testtype6;\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "select row(1, '(1,2)')::testtype6 <> row(1, '(1,3)')::testtype6;\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "\ndrop type testtype1, testtype3, testtype5, testtype6;\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "\n--\n-- Tests for record_image_{eq,cmp}\n--\n\ncreate type testtype1 as (a int, b int);\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "\n-- all true\nselect row(1, 2)::testtype1 *< row(1, 3)::testtype1;\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "select row(1, 2)::testtype1 *<= row(1, 3)::testtype1;\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "select row(1, 2)::testtype1 *= row(1, 2)::testtype1;\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "select row(1, 2)::testtype1 *<> row(1, 3)::testtype1;\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "select row(1, 3)::testtype1 *>= row(1, 2)::testtype1;\n",
+   "offset": 269
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "select row(1, 3)::testtype1 *> row(1, 2)::testtype1;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "\n-- all false\nselect row(1, -2)::testtype1 *< row(1, -3)::testtype1;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "select row(1, -2)::testtype1 *<= row(1, -3)::testtype1;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "select row(1, -2)::testtype1 *= row(1, -3)::testtype1;\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "select row(1, -2)::testtype1 *<> row(1, -2)::testtype1;\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "select row(1, -3)::testtype1 *>= row(1, -2)::testtype1;\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "select row(1, -3)::testtype1 *> row(1, -2)::testtype1;\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "\n-- This returns the \"wrong\" order because record_image_cmp works on\n-- unsigned datums without knowing about the actual data type.\nselect row(1, -2)::testtype1 *< row(1, 3)::testtype1;\n",
+   "offset": 279
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "\n-- other types\ncreate type testtype2 as (a smallint, b bool);  -- byval different sizes\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "select row(1, true)::testtype2 *< row(2, true)::testtype2;\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "select row(-2, true)::testtype2 *< row(-1, true)::testtype2;\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "select row(0, false)::testtype2 *< row(0, true)::testtype2;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "select row(0, false)::testtype2 *<> row(0, true)::testtype2;\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "\ncreate type testtype3 as (a int, b text);  -- variable length\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "select row(1, 'abc')::testtype3 *< row(1, 'abd')::testtype3;\n",
+   "offset": 292
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "select row(1, 'abc')::testtype3 *< row(1, 'abcd')::testtype3;\n",
+   "offset": 293
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "select row(1, 'abc')::testtype3 *> row(1, 'abd')::testtype3;\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "select row(1, 'abc')::testtype3 *<> row(1, 'abd')::testtype3;\n",
+   "offset": 295
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "\ncreate type testtype4 as (a int, b point);  -- by ref, fixed length\n",
+   "offset": 296
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "select row(1, '(1,2)')::testtype4 *< row(1, '(1,3)')::testtype4;\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "select row(1, '(1,2)')::testtype4 *<> row(1, '(1,3)')::testtype4;\n",
+   "offset": 299
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "\n-- mismatches\nselect row(1, 2)::testtype1 *< row(1, 'abc')::testtype3;\n",
+   "offset": 300
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "select row(1, 2)::testtype1 *<> row(1, 'abc')::testtype3;\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "create type testtype5 as (a int);\n",
+   "offset": 304
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "select row(1, 2)::testtype1 *< row(1)::testtype5;\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "select row(1, 2)::testtype1 *<> row(1)::testtype5;\n",
+   "offset": 306
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "\n-- non-comparable types\ncreate type testtype6 as (a int, b point);\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "select row(1, '(1,2)')::testtype6 *< row(1, '(1,3)')::testtype6;\n",
+   "offset": 310
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "select row(1, '(1,2)')::testtype6 *>= row(1, '(1,3)')::testtype6;\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "select row(1, '(1,2)')::testtype6 *<> row(1, '(1,3)')::testtype6;\n",
+   "offset": 312
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "\n-- anonymous rowtypes in coldeflists\nselect q.a, q.b = row(2), q.c = array[row(3)], q.d = row(row(4)) from\n    unnest(array[row(1, row(2), array[row(3)], row(row(4))),\n                 row(2, row(3), array[row(4)], row(row(5)))])\n      as q(a int, b record, c record[], d record);\n",
+   "offset": 313
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "\ndrop type testtype1, testtype2, testtype3, testtype4, testtype5, testtype6;\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "\n\n--\n-- Test case derived from bug #5716: check multiple uses of a rowtype result\n--\n\nBEGIN;\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "\nCREATE TABLE price (\n    id SERIAL PRIMARY KEY,\n    active BOOLEAN NOT NULL,\n    price NUMERIC\n);\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "\nCREATE TYPE price_input AS (\n    id INTEGER,\n    price NUMERIC\n);\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "\nCREATE TYPE price_key AS (\n    id INTEGER\n);\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "\nCREATE FUNCTION price_key_from_table(price) RETURNS price_key AS $$\n    SELECT $1.id\n$$ LANGUAGE SQL;\n",
+   "offset": 343
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "\nCREATE FUNCTION price_key_from_input(price_input) RETURNS price_key AS $$\n    SELECT $1.id\n$$ LANGUAGE SQL;\n",
+   "offset": 347
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "\ninsert into price values (1,false,42), (10,false,100), (11,true,17.99);\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "\nUPDATE price\n    SET active = true, price = input_prices.price\n    FROM unnest(ARRAY[(10, 123.00), (11, 99.99)]::price_input[]) input_prices\n    WHERE price_key_from_table(price.*) = price_key_from_input(input_prices.*);\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "\nselect * from price;\n",
+   "offset": 358
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "\nrollback;\n",
+   "offset": 360
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "\n--\n-- Test case derived from bug #9085: check * qualification of composite\n-- parameters for SQL functions\n--\n\ncreate temp table compos (f1 int, f2 text);\n",
+   "offset": 362
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "\ncreate function fcompos1(v compos) returns void as $$\ninsert into compos values (v);  -- fail\n$$ language sql;\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "\ncreate function fcompos1(v compos) returns void as $$\ninsert into compos values (v.*);\n$$ language sql;\n",
+   "offset": 373
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "\ncreate function fcompos2(v compos) returns void as $$\nselect fcompos1(v);\n$$ language sql;\n",
+   "offset": 377
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "\ncreate function fcompos3(v compos) returns void as $$\nselect fcompos1(fcompos3.v.*);\n$$ language sql;\n",
+   "offset": 381
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "\nselect fcompos1(row(1,'one'));\n",
+   "offset": 385
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "select fcompos2(row(2,'two'));\n",
+   "offset": 387
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "select fcompos3(row(3,'three'));\n",
+   "offset": 388
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "select * from compos;\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "\n--\n-- We allow I/O conversion casts from composite types to strings to be\n-- invoked via cast syntax, but not functional syntax.  This is because\n-- the latter is too prone to be invoked unintentionally.\n--\nselect cast (fullname as text) from fullname;\n",
+   "offset": 390
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "select fullname::text from fullname;\n",
+   "offset": 397
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "select text(fullname) from fullname;  -- error\n",
+   "offset": 398
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "select fullname.text from fullname;  -- error\n",
+   "offset": 399
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "-- same, but RECORD instead of named composite type:\nselect cast (row('Jim', 'Beam') as text);\n",
+   "offset": 400
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "select (row('Jim', 'Beam'))::text;\n",
+   "offset": 402
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "select text(row('Jim', 'Beam'));  -- error\n",
+   "offset": 403
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "select (row('Jim', 'Beam')).text;  -- error\n",
+   "offset": 404
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "\n--\n-- Check the equivalence of functional and column notation\n--\ninsert into fullname values ('Joe', 'Blow');\n",
+   "offset": 405
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "\nselect f.last from fullname f;\n",
+   "offset": 410
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "select last(f) from fullname f;\n",
+   "offset": 412
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "\ncreate function longname(fullname) returns text language sql\nas $$select $1.first || ' ' || $1.last$$;\n",
+   "offset": 413
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "\nselect f.longname from fullname f;\n",
+   "offset": 416
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "select longname(f) from fullname f;\n",
+   "offset": 418
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "\n-- Starting in v11, the notational form does matter if there's ambiguity\nalter table fullname add column longname text;\n",
+   "offset": 419
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "\nselect f.longname from fullname f;\n",
+   "offset": 422
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "select longname(f) from fullname f;\n",
+   "offset": 424
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "\n--\n-- Test that composite values are seen to have the correct column names\n-- (bug #11210 and other reports)\n--\n\nselect row_to_json(i) from int8_tbl i;\n",
+   "offset": 425
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "-- since \"i\" is of type \"int8_tbl\", attaching aliases doesn't change anything:\nselect row_to_json(i) from int8_tbl i(x,y);\n",
+   "offset": 432
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "\n-- in these examples, we'll report the exposed column names of the subselect:\nselect row_to_json(ss) from\n  (select q1, q2 from int8_tbl) as ss;\n",
+   "offset": 434
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "select row_to_json(ss) from\n  (select q1, q2 from int8_tbl offset 0) as ss;\n",
+   "offset": 438
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl) as ss;\n",
+   "offset": 440
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl offset 0) as ss;\n",
+   "offset": 442
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl) as ss(x,y);\n",
+   "offset": 444
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "select row_to_json(ss) from\n  (select q1 as a, q2 as b from int8_tbl offset 0) as ss(x,y);\n",
+   "offset": 446
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "\nexplain (costs off)\nselect row_to_json(q) from\n  (select thousand, tenthous from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q;\n",
+   "offset": 448
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "select row_to_json(q) from\n  (select thousand, tenthous from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q;\n",
+   "offset": 453
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "select row_to_json(q) from\n  (select thousand as x, tenthous as y from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q;\n",
+   "offset": 456
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "select row_to_json(q) from\n  (select thousand as x, tenthous as y from tenk1\n   where thousand = 42 and tenthous < 2000 offset 0) q(a,b);\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "\ncreate temp table tt1 as select * from int8_tbl limit 2;\n",
+   "offset": 462
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "create temp table tt2 () inherits(tt1);\n",
+   "offset": 464
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "insert into tt2 values(0,0);\n",
+   "offset": 465
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "select row_to_json(r) from (select q2,q1 from tt1 offset 0) r;\n",
+   "offset": 466
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "\n-- check no-op rowtype conversions\ncreate temp table tt3 () inherits(tt2);\n",
+   "offset": 467
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "insert into tt3 values(33,44);\n",
+   "offset": 470
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "select row_to_json(tt3::tt2::tt1) from tt3;\n",
+   "offset": 471
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "\n--\n-- IS [NOT] NULL should not recurse into nested composites (bug #14235)\n--\n\nexplain (verbose, costs off)\nselect r, r is null as isnull, r is not null as isnotnull\nfrom (values (1,row(1,2)), (1,row(null,null)), (1,null),\n             (null,row(1,2)), (null,row(null,null)), (null,null) ) r(a,b);\n",
+   "offset": 472
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "\nselect r, r is null as isnull, r is not null as isnotnull\nfrom (values (1,row(1,2)), (1,row(null,null)), (1,null),\n             (null,row(1,2)), (null,row(null,null)), (null,null) ) r(a,b);\n",
+   "offset": 481
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "\nexplain (verbose, costs off)\nwith r(a,b) as materialized\n  (values (1,row(1,2)), (1,row(null,null)), (1,null),\n          (null,row(1,2)), (null,row(null,null)), (null,null) )\nselect r, r is null as isnull, r is not null as isnotnull from r;\n",
+   "offset": 485
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "\nwith r(a,b) as materialized\n  (values (1,row(1,2)), (1,row(null,null)), (1,null),\n          (null,row(1,2)), (null,row(null,null)), (null,null) )\nselect r, r is null as isnull, r is not null as isnotnull from r;\n",
+   "offset": 491
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "\n--\n-- Check parsing of indirect references to composite values (bug #18077)\n--\nexplain (verbose, costs off)\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect * from cte2 as t\nwhere (select * from (select c as c1) s\n       where (select (c1).f1 > 0)) is not null;\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect * from cte2 as t\nwhere (select * from (select c as c1) s\n       where (select (c1).f1 > 0)) is not null;\n",
+   "offset": 506
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "\n-- Also check deparsing of such cases\ncreate view composite_v as\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect 1 as one from cte2 as t\nwhere (select * from (select c as c1) s\n       where (select (c1).f1 > 0)) is not null;\n",
+   "offset": 512
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "select pg_get_viewdef('composite_v', true);\n",
+   "offset": 520
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "drop view composite_v;\n",
+   "offset": 521
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "\n--\n-- Check cases where the composite comes from a proven-dummy rel (bug #18576)\n--\nexplain (verbose, costs off)\nselect (ss.a).x, (ss.a).n from\n  (select information_schema._pg_expandarray(array[1,2]) AS a) ss;\n",
+   "offset": 522
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "explain (verbose, costs off)\nselect (ss.a).x, (ss.a).n from\n  (select information_schema._pg_expandarray(array[1,2]) AS a) ss\nwhere false;\n",
+   "offset": 529
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "\nexplain (verbose, costs off)\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect (c).f1 from cte2 as t;\n",
+   "offset": 533
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "explain (verbose, costs off)\nwith cte(c) as materialized (select row(1, 2)),\n     cte2(c) as (select * from cte)\nselect (c).f1 from cte2 as t\nwhere false;\n",
+   "offset": 538
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "\n--\n-- Tests for component access / FieldSelect\n--\nCREATE TABLE compositetable(a text, b text);\n",
+   "offset": 543
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "INSERT INTO compositetable(a, b) VALUES('fa', 'fb');\n",
+   "offset": 548
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "\n-- composite type columns can't directly be accessed (error)\nSELECT d.a FROM (SELECT compositetable AS d FROM compositetable) s;\n",
+   "offset": 549
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "-- but can be accessed with proper parens\nSELECT (d).a, (d).b FROM (SELECT compositetable AS d FROM compositetable) s;\n",
+   "offset": 552
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "-- system columns can't be accessed in composite types (error)\nSELECT (d).ctid FROM (SELECT compositetable AS d FROM compositetable) s;\n",
+   "offset": 554
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "\n-- accessing non-existing column in NULL datum errors out\nSELECT (NULL::compositetable).nonexistent;\n",
+   "offset": 556
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "-- existing column in a NULL composite yield NULL\nSELECT (NULL::compositetable).a;\n",
+   "offset": 559
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "-- oids can't be accessed in composite types (error)\nSELECT (NULL::compositetable).oid;\n",
+   "offset": 561
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "\nDROP TABLE compositetable;\n",
+   "offset": 563
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "\n--\n-- Test for mutating the composite type while it's used in a FieldStore\n--\n\n-- Table, which we'll mutate concurrently with a updating an existing value\n-- of that type. We'll add BIGINT columns, which are unlikely to crash but\n-- could leak some data, and then TEXT columns, which are more likely to\n-- cause crashes.\nCREATE TABLE compositetable_type (a int);\n",
+   "offset": 565
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "CREATE TABLE compositetable_holder (id int, c compositetable_type);\n",
+   "offset": 575
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "INSERT INTO compositetable_holder VALUES (1, ROW(1)::compositetable_type);\n",
+   "offset": 576
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "\nCREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN x%s bigint', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "offset": 577
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "\nUPDATE compositetable_holder SET c.a = abs(compositetable_grow());\n",
+   "offset": 585
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "\nSELECT c::text FROM compositetable_holder;\n",
+   "offset": 587
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "\nCREATE OR REPLACE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "offset": 589
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "\nUPDATE compositetable_holder SET c.a = abs(compositetable_grow());\n",
+   "offset": 597
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "\nSELECT c::text FROM compositetable_holder;\n",
+   "offset": 599
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "\nDROP FUNCTION compositetable_grow();\n",
+   "offset": 601
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "DROP TABLE compositetable_holder;\n",
+   "offset": 603
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "DROP TABLE compositetable_type;\n",
+   "offset": 604
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "\n-- Similar pattern, but we'll have an array of the composite type, so that\n-- we reach the code through SubscriptingRef.\nCREATE TABLE compositetable_type (a int);\n",
+   "offset": 605
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "CREATE TABLE compositetable_holder (id int, c compositetable_type[]);\n",
+   "offset": 609
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "INSERT INTO compositetable_holder VALUES (1, ARRAY[ROW(1)]::compositetable_type[]);\n",
+   "offset": 610
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "\nCREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "offset": 611
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "\nUPDATE compositetable_holder SET c[1].a = abs(compositetable_grow());\n",
+   "offset": 619
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "\nSELECT c::text FROM compositetable_holder;\n",
+   "offset": 621
+  },
+  {
+   "part": "steps",
+   "index": 255,
+   "span": "\nDROP FUNCTION compositetable_grow();\n",
+   "offset": 623
+  },
+  {
+   "part": "steps",
+   "index": 256,
+   "span": "DROP TABLE compositetable_holder;\n",
+   "offset": 625
+  },
+  {
+   "part": "steps",
+   "index": 257,
+   "span": "DROP TABLE compositetable_type;\n",
+   "offset": 626
+  },
+  {
+   "part": "steps",
+   "index": 258,
+   "span": "\n-- This time we start with a NULL value, and call the function from a WHERE\n-- condition, to trigger the NULL case in ExecEvalFieldStoreDeForm.\nCREATE TABLE compositetable_type (a int);\n",
+   "offset": 627
+  },
+  {
+   "part": "steps",
+   "index": 259,
+   "span": "CREATE TABLE compositetable_holder (id int, c compositetable_type);\n",
+   "offset": 631
+  },
+  {
+   "part": "steps",
+   "index": 260,
+   "span": "INSERT INTO compositetable_holder VALUES (1, NULL);\n",
+   "offset": 632
+  },
+  {
+   "part": "steps",
+   "index": 261,
+   "span": "\nCREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "offset": 633
+  },
+  {
+   "part": "steps",
+   "index": 262,
+   "span": "\n-- This time we start with a NULL value to trigger the NULL case in\n-- ExecEvalFieldStoreDeForm. Mutate the type from the WHERE clause,\n-- because the new value won't be evaluated when starting from a NULL.\nUPDATE compositetable_holder SET c.a = 1 WHERE abs(compositetable_grow()) > 5;\n",
+   "offset": 641
+  },
+  {
+   "part": "steps",
+   "index": 263,
+   "span": "\nSELECT c::text FROM compositetable_holder;\n",
+   "offset": 646
+  },
+  {
+   "part": "steps",
+   "index": 264,
+   "span": "\nDROP FUNCTION compositetable_grow();\n",
+   "offset": 648
+  },
+  {
+   "part": "steps",
+   "index": 265,
+   "span": "DROP TABLE compositetable_holder;\n",
+   "offset": 650
+  },
+  {
+   "part": "steps",
+   "index": 266,
+   "span": "DROP TABLE compositetable_type;\n",
+   "offset": 651
+  },
+  {
+   "part": "steps",
+   "index": 267,
+   "span": "\n-- Two nested composite types.\nCREATE TABLE compositetable_type_1 (a int);\n",
+   "offset": 652
+  },
+  {
+   "part": "steps",
+   "index": 268,
+   "span": "CREATE TABLE compositetable_type_2 (id int, b compositetable_type_1);\n",
+   "offset": 655
+  },
+  {
+   "part": "steps",
+   "index": 269,
+   "span": "CREATE TABLE compositetable_holder (id int, c compositetable_type_2);\n",
+   "offset": 656
+  },
+  {
+   "part": "steps",
+   "index": 270,
+   "span": "INSERT INTO compositetable_holder VALUES (1, ROW(1, ROW(1)::compositetable_type_1)::compositetable_type_2);\n",
+   "offset": 657
+  },
+  {
+   "part": "steps",
+   "index": 271,
+   "span": "\nCREATE FUNCTION compositetable_grow() RETURNS int VOLATILE LANGUAGE plpgsql AS $$\nBEGIN\n  FOR i IN 1..100 LOOP\n    EXECUTE format('ALTER TABLE compositetable_type_1 ADD COLUMN y%s text', i);\n  END LOOP;\n  RETURN 7;\nEND $$;\n",
+   "offset": 658
+  },
+  {
+   "part": "steps",
+   "index": 272,
+   "span": "\nUPDATE compositetable_holder SET c.b.a = abs(compositetable_grow());\n",
+   "offset": 666
+  },
+  {
+   "part": "steps",
+   "index": 273,
+   "span": "\nSELECT c::text FROM compositetable_holder;\n",
+   "offset": 668
+  },
+  {
+   "part": "steps",
+   "index": 274,
+   "span": "\nDROP FUNCTION compositetable_grow();\n",
+   "offset": 670
+  },
+  {
+   "part": "steps",
+   "index": 275,
+   "span": "DROP TABLE compositetable_holder;\n",
+   "offset": 672
+  },
+  {
+   "part": "steps",
+   "index": 276,
+   "span": "DROP TABLE compositetable_type_2;\n",
+   "offset": 673
+  },
+  {
+   "part": "steps",
+   "index": 277,
+   "span": "DROP TABLE compositetable_type_1;\n",
+   "offset": 674
+  },
+  {
+   "part": "steps",
+   "index": 278,
+   "span": "\n-- removing an attribute from a composite type\nCREATE TABLE compositetable_type_1 (a int, b int);\n",
+   "offset": 675
+  },
+  {
+   "part": "steps",
+   "index": 279,
+   "span": "CREATE TABLE compositetable_holder (v compositetable_type_1);\n",
+   "offset": 678
+  },
+  {
+   "part": "steps",
+   "index": 280,
+   "span": "INSERT INTO compositetable_holder VALUES (ROW(1, 2)::compositetable_type_1);\n",
+   "offset": 679
+  },
+  {
+   "part": "steps",
+   "index": 281,
+   "span": "\nCREATE FUNCTION compositetable_drop() RETURNS int LANGUAGE plpgsql AS $$\nBEGIN\n  EXECUTE 'ALTER TABLE compositetable_type_1 DROP COLUMN b';\n  RETURN 12345;\nEND $$;\n",
+   "offset": 680
+  },
+  {
+   "part": "steps",
+   "index": 282,
+   "span": "\n-- assign to v.b while b is dropped - the value disappears\nUPDATE compositetable_holder SET v.b = compositetable_drop();\n",
+   "offset": 686
+  },
+  {
+   "part": "steps",
+   "index": 283,
+   "span": "\n-- 12345 is nowhere to be found\nSELECT v::text AS stored_value FROM compositetable_holder;\n",
+   "offset": 689
+  },
+  {
+   "part": "steps",
+   "index": 284,
+   "span": "\nDROP FUNCTION compositetable_drop();\n",
+   "offset": 692
+  },
+  {
+   "part": "steps",
+   "index": 285,
+   "span": "DROP TABLE compositetable_holder;\n",
+   "offset": 694
+  },
+  {
+   "part": "steps",
+   "index": 286,
+   "span": "DROP TABLE compositetable_type_1;\n",
+   "offset": 695
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/rowtypes.out\", \"first_judged_line\": 565, \"judged_steps\": [237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 695], \"test_file\": \"src/test/regress/sql/rowtypes.sql\", \"unechoed_steps\": []}"
+}

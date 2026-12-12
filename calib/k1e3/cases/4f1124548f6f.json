@@ -1,0 +1,1141 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-4f1124548f6f",
+ "source": {
+  "kind": "git",
+  "commit": "4f1124548f6f3c7dea639ccd3d3f234cf70faf0a",
+  "date": "2024-09-04T12:17:11+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Check the validity of commutators for merge/hash clauses",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Tests for the planner's \"equivalence class\" mechanism\n--\n\n-- One thing that's not tested well during normal querying is the logic\n-- for handling \"broken\" ECs.  This is because an EC can only become broken\n-- if its underlying btree operator family doesn't include a complete set\n-- of cross-type equality operators.  There are not (and should not be)\n-- any such families built into Postgres; so we have to hack things up\n-- to create one.  We do this by making two alias types that are really\n-- int8 (so we need no new C code) and adding only some operators for them\n-- into the standard integer_ops opfamily.\n\ncreate type int8alias1;\n",
+   "create function int8alias1in(cstring) returns int8alias1\n  strict immutable language internal as 'int8in';\n",
+   "create function int8alias1out(int8alias1) returns cstring\n  strict immutable language internal as 'int8out';\n",
+   "create type int8alias1 (\n    input = int8alias1in,\n    output = int8alias1out,\n    like = int8\n);\n",
+   "\ncreate type int8alias2;\n",
+   "create function int8alias2in(cstring) returns int8alias2\n  strict immutable language internal as 'int8in';\n",
+   "create function int8alias2out(int8alias2) returns cstring\n  strict immutable language internal as 'int8out';\n",
+   "create type int8alias2 (\n    input = int8alias2in,\n    output = int8alias2out,\n    like = int8\n);\n",
+   "\ncreate cast (int8 as int8alias1) without function;\n",
+   "create cast (int8 as int8alias2) without function;\n",
+   "create cast (int8alias1 as int8) without function;\n",
+   "create cast (int8alias2 as int8) without function;\n",
+   "\ncreate function int8alias1eq(int8alias1, int8alias1) returns bool\n  strict immutable language internal as 'int8eq';\n",
+   "create operator = (\n    procedure = int8alias1eq,\n    leftarg = int8alias1, rightarg = int8alias1,\n    commutator = =,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+   "alter operator family integer_ops using btree add\n  operator 3 = (int8alias1, int8alias1);\n",
+   "\ncreate function int8alias2eq(int8alias2, int8alias2) returns bool\n  strict immutable language internal as 'int8eq';\n",
+   "create operator = (\n    procedure = int8alias2eq,\n    leftarg = int8alias2, rightarg = int8alias2,\n    commutator = =,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+   "alter operator family integer_ops using btree add\n  operator 3 = (int8alias2, int8alias2);\n",
+   "\ncreate function int8alias1eq(int8, int8alias1) returns bool\n  strict immutable language internal as 'int8eq';\n",
+   "create operator = (\n    procedure = int8alias1eq,\n    leftarg = int8, rightarg = int8alias1,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+   "alter operator family integer_ops using btree add\n  operator 3 = (int8, int8alias1);\n",
+   "\ncreate function int8alias1eq(int8alias1, int8alias2) returns bool\n  strict immutable language internal as 'int8eq';\n",
+   "create operator = (\n    procedure = int8alias1eq,\n    leftarg = int8alias1, rightarg = int8alias2,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+   "alter operator family integer_ops using btree add\n  operator 3 = (int8alias1, int8alias2);\n",
+   "\ncreate function int8alias1lt(int8alias1, int8alias1) returns bool\n  strict immutable language internal as 'int8lt';\n",
+   "create operator < (\n    procedure = int8alias1lt,\n    leftarg = int8alias1, rightarg = int8alias1\n);\n",
+   "alter operator family integer_ops using btree add\n  operator 1 < (int8alias1, int8alias1);\n",
+   "\ncreate function int8alias1cmp(int8, int8alias1) returns int\n  strict immutable language internal as 'btint8cmp';\n",
+   "alter operator family integer_ops using btree add\n  function 1 int8alias1cmp (int8, int8alias1);\n",
+   "\ncreate table ec0 (ff int8 primary key, f1 int8, f2 int8);\n",
+   "create table ec1 (ff int8 primary key, f1 int8alias1, f2 int8alias2);\n",
+   "create table ec2 (xf int8 primary key, x1 int8alias1, x2 int8alias2);\n",
+   "\n-- for the moment we only want to look at nestloop plans\nset enable_hashjoin = off;\n",
+   "set enable_mergejoin = off;\n",
+   "\n--\n-- Note that for cases where there's a missing operator, we don't care so\n-- much whether the plan is ideal as that we don't fail or generate an\n-- outright incorrect plan.\n--\n\nexplain (costs off)\n  select * from ec0 where ff = f1 and f1 = '42'::int8;\n",
+   "explain (costs off)\n  select * from ec0 where ff = f1 and f1 = '42'::int8alias1;\n",
+   "explain (costs off)\n  select * from ec1 where ff = f1 and f1 = '42'::int8alias1;\n",
+   "explain (costs off)\n  select * from ec1 where ff = f1 and f1 = '42'::int8alias2;\n",
+   "\nexplain (costs off)\n  select * from ec1, ec2 where ff = x1 and ff = '42'::int8;\n",
+   "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and ff = '42'::int8alias1;\n",
+   "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and '42'::int8 = x1;\n",
+   "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and x1 = '42'::int8alias1;\n",
+   "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and x1 = '42'::int8alias2;\n",
+   "\ncreate unique index ec1_expr1 on ec1((ff + 1));\n",
+   "create unique index ec1_expr2 on ec1((ff + 2 + 1));\n",
+   "create unique index ec1_expr3 on ec1((ff + 3 + 1));\n",
+   "create unique index ec1_expr4 on ec1((ff + 4));\n",
+   "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8;\n",
+   "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8 and ec1.ff = ec1.f1;\n",
+   "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss2\n  where ss1.x = ec1.f1 and ss1.x = ss2.x and ec1.ff = 42::int8;\n",
+   "\n-- let's try that as a mergejoin\nset enable_mergejoin = on;\n",
+   "set enable_nestloop = off;\n",
+   "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss2\n  where ss1.x = ec1.f1 and ss1.x = ss2.x and ec1.ff = 42::int8;\n",
+   "\n-- check partially indexed scan\nset enable_nestloop = on;\n",
+   "set enable_mergejoin = off;\n",
+   "\ndrop index ec1_expr3;\n",
+   "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8;\n",
+   "\n-- let's try that as a mergejoin\nset enable_mergejoin = on;\n",
+   "set enable_nestloop = off;\n",
+   "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8;\n",
+   "\n-- check effects of row-level security\nset enable_nestloop = on;\n",
+   "set enable_mergejoin = off;\n",
+   "\nalter table ec1 enable row level security;\n",
+   "create policy p1 on ec1 using (f1 < '5'::int8alias1);\n",
+   "\ncreate user regress_user_ectest;\n",
+   "grant select on ec0 to regress_user_ectest;\n",
+   "grant select on ec1 to regress_user_ectest;\n",
+   "\n-- without any RLS, we'll treat {a.ff, b.ff, 43} as an EquivalenceClass\nexplain (costs off)\n  select * from ec0 a, ec1 b\n  where a.ff = b.ff and a.ff = 43::bigint::int8alias1;\n",
+   "\nset session authorization regress_user_ectest;\n",
+   "\n-- with RLS active, the non-leakproof a.ff = 43 clause is not treated\n-- as a suitable source for an EquivalenceClass; currently, this is true\n-- even though the RLS clause has nothing to do directly with the EC\nexplain (costs off)\n  select * from ec0 a, ec1 b\n  where a.ff = b.ff and a.ff = 43::bigint::int8alias1;\n",
+   "\nreset session authorization;\n",
+   "\nrevoke select on ec0 from regress_user_ectest;\n",
+   "revoke select on ec1 from regress_user_ectest;\n",
+   "\ndrop user regress_user_ectest;\n",
+   "\n-- check that X=X is converted to X IS NOT NULL when appropriate\nexplain (costs off)\n  select * from tenk1 where unique1 = unique1 and unique2 = unique2;\n",
+   "\n-- this could be converted, but isn't at present\nexplain (costs off)\n  select * from tenk1 where unique1 = unique1 or unique2 = unique2;\n",
+   "\n-- check that we recognize equivalence with dummy domains in the way\ncreate temp table undername (f1 name, f2 int);\n",
+   "create temp view overview as\n  select f1::information_schema.sql_identifier as sqli, f2 from undername;\n",
+   "explain (costs off)  -- this should not require a sort\n  select * from overview where sqli = 'foo' order by sqli;\n",
+   "\n--\n-- test handling of merge/hash clauses that do not have valid commutators\n--\n\n-- There are not (and should not be) any such operators built into Postgres\n-- that are mergejoinable or hashable but have no commutators; so we leverage\n-- the alias type 'int8alias1' created in this file to conduct the tests.\n-- That's why this test is included here rather than in join.sql.\n\nbegin;\n",
+   "\ncreate table tbl_nocom(a int8, b int8alias1);\n",
+   "\n-- check that non-commutable merge clauses do not lead to error\nset enable_hashjoin to off;\n",
+   "set enable_mergejoin to on;\n",
+   "explain (costs off)\nselect * from tbl_nocom t1 full join tbl_nocom t2 on t2.a = t1.b;\n",
+   "\n-- check that non-commutable hash clauses do not lead to error\nalter operator = (int8, int8alias1) set (hashes);\n",
+   "alter operator family integer_ops using hash add\n  operator 1 = (int8, int8alias1);\n",
+   "create function hashint8alias1(int8alias1) returns int\n  strict immutable language internal as 'hashint8';\n",
+   "alter operator family integer_ops using hash add\n  function 1 hashint8alias1(int8alias1);\n",
+   "set enable_hashjoin to on;\n",
+   "set enable_mergejoin to off;\n",
+   "explain (costs off)\nselect * from tbl_nocom t1 full join tbl_nocom t2 on t2.a = t1.b;\n",
+   "\nabort;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "equivclass"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Tests for the planner's \"equivalence class\" mechanism\n--\n-- One thing that's not tested well during normal querying is the logic\n-- for handling \"broken\" ECs.  This is because an EC can only become broken\n-- if its underlying btree operator family doesn't include a complete set\n-- of cross-type equality operators.  There are not (and should not be)\n-- any such families built into Postgres; so we have to hack things up\n-- to create one.  We do this by making two alias types that are really\n-- int8 (so we need no new C code) and adding only some operators for them\n-- into the standard integer_ops opfamily.\ncreate type int8alias1;\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "create function int8alias1in(cstring) returns int8alias1\n  strict immutable language internal as 'int8in';\nNOTICE:  return type int8alias1 is only a shell\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "create function int8alias1out(int8alias1) returns cstring\n  strict immutable language internal as 'int8out';\nNOTICE:  argument type int8alias1 is only a shell\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "create type int8alias1 (\n    input = int8alias1in,\n    output = int8alias1out,\n    like = int8\n);\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "create type int8alias2;\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "create function int8alias2in(cstring) returns int8alias2\n  strict immutable language internal as 'int8in';\nNOTICE:  return type int8alias2 is only a shell\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "create function int8alias2out(int8alias2) returns cstring\n  strict immutable language internal as 'int8out';\nNOTICE:  argument type int8alias2 is only a shell\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "create type int8alias2 (\n    input = int8alias2in,\n    output = int8alias2out,\n    like = int8\n);\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "create cast (int8 as int8alias1) without function;\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "create cast (int8 as int8alias2) without function;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "create cast (int8alias1 as int8) without function;\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "create cast (int8alias2 as int8) without function;\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "create function int8alias1eq(int8alias1, int8alias1) returns bool\n  strict immutable language internal as 'int8eq';\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "create operator = (\n    procedure = int8alias1eq,\n    leftarg = int8alias1, rightarg = int8alias1,\n    commutator = =,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "alter operator family integer_ops using btree add\n  operator 3 = (int8alias1, int8alias1);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "create function int8alias2eq(int8alias2, int8alias2) returns bool\n  strict immutable language internal as 'int8eq';\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "create operator = (\n    procedure = int8alias2eq,\n    leftarg = int8alias2, rightarg = int8alias2,\n    commutator = =,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "alter operator family integer_ops using btree add\n  operator 3 = (int8alias2, int8alias2);\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "create function int8alias1eq(int8, int8alias1) returns bool\n  strict immutable language internal as 'int8eq';\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "create operator = (\n    procedure = int8alias1eq,\n    leftarg = int8, rightarg = int8alias1,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "alter operator family integer_ops using btree add\n  operator 3 = (int8, int8alias1);\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "create function int8alias1eq(int8alias1, int8alias2) returns bool\n  strict immutable language internal as 'int8eq';\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "create operator = (\n    procedure = int8alias1eq,\n    leftarg = int8alias1, rightarg = int8alias2,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "alter operator family integer_ops using btree add\n  operator 3 = (int8alias1, int8alias2);\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "create function int8alias1lt(int8alias1, int8alias1) returns bool\n  strict immutable language internal as 'int8lt';\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "create operator < (\n    procedure = int8alias1lt,\n    leftarg = int8alias1, rightarg = int8alias1\n);\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "alter operator family integer_ops using btree add\n  operator 1 < (int8alias1, int8alias1);\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "create function int8alias1cmp(int8, int8alias1) returns int\n  strict immutable language internal as 'btint8cmp';\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "alter operator family integer_ops using btree add\n  function 1 int8alias1cmp (int8, int8alias1);\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "create table ec0 (ff int8 primary key, f1 int8, f2 int8);\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "create table ec1 (ff int8 primary key, f1 int8alias1, f2 int8alias2);\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "create table ec2 (xf int8 primary key, x1 int8alias1, x2 int8alias2);\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "-- for the moment we only want to look at nestloop plans\nset enable_hashjoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "set enable_mergejoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "--\n-- Note that for cases where there's a missing operator, we don't care so\n-- much whether the plan is ideal as that we don't fail or generate an\n-- outright incorrect plan.\n--\nexplain (costs off)\n  select * from ec0 where ff = f1 and f1 = '42'::int8;\n            QUERY PLAN             \n-----------------------------------\n Index Scan using ec0_pkey on ec0\n   Index Cond: (ff = '42'::bigint)\n   Filter: (f1 = '42'::bigint)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "explain (costs off)\n  select * from ec0 where ff = f1 and f1 = '42'::int8alias1;\n              QUERY PLAN               \n---------------------------------------\n Index Scan using ec0_pkey on ec0\n   Index Cond: (ff = '42'::int8alias1)\n   Filter: (f1 = '42'::int8alias1)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "explain (costs off)\n  select * from ec1 where ff = f1 and f1 = '42'::int8alias1;\n              QUERY PLAN               \n---------------------------------------\n Index Scan using ec1_pkey on ec1\n   Index Cond: (ff = '42'::int8alias1)\n   Filter: (f1 = '42'::int8alias1)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "explain (costs off)\n  select * from ec1 where ff = f1 and f1 = '42'::int8alias2;\n                    QUERY PLAN                     \n---------------------------------------------------\n Seq Scan on ec1\n   Filter: ((ff = f1) AND (f1 = '42'::int8alias2))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and ff = '42'::int8;\n                            QUERY PLAN                             \n-------------------------------------------------------------------\n Nested Loop\n   Join Filter: (ec1.ff = ec2.x1)\n   ->  Index Scan using ec1_pkey on ec1\n         Index Cond: ((ff = '42'::bigint) AND (ff = '42'::bigint))\n   ->  Seq Scan on ec2\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and ff = '42'::int8alias1;\n                 QUERY PLAN                  \n---------------------------------------------\n Nested Loop\n   ->  Index Scan using ec1_pkey on ec1\n         Index Cond: (ff = '42'::int8alias1)\n   ->  Seq Scan on ec2\n         Filter: (x1 = '42'::int8alias1)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and '42'::int8 = x1;\n               QUERY PLAN                \n-----------------------------------------\n Nested Loop\n   Join Filter: (ec1.ff = ec2.x1)\n   ->  Index Scan using ec1_pkey on ec1\n         Index Cond: (ff = '42'::bigint)\n   ->  Seq Scan on ec2\n         Filter: ('42'::bigint = x1)\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and x1 = '42'::int8alias1;\n                 QUERY PLAN                  \n---------------------------------------------\n Nested Loop\n   ->  Index Scan using ec1_pkey on ec1\n         Index Cond: (ff = '42'::int8alias1)\n   ->  Seq Scan on ec2\n         Filter: (x1 = '42'::int8alias1)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and x1 = '42'::int8alias2;\n               QUERY PLAN                \n-----------------------------------------\n Nested Loop\n   ->  Seq Scan on ec2\n         Filter: (x1 = '42'::int8alias2)\n   ->  Index Scan using ec1_pkey on ec1\n         Index Cond: (ff = ec2.x1)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "create unique index ec1_expr1 on ec1((ff + 1));\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "create unique index ec1_expr2 on ec1((ff + 2 + 1));\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "create unique index ec1_expr3 on ec1((ff + 3 + 1));\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "create unique index ec1_expr4 on ec1((ff + 4));\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "explain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8;\n                     QUERY PLAN                      \n-----------------------------------------------------\n Nested Loop\n   ->  Index Scan using ec1_pkey on ec1\n         Index Cond: (ff = '42'::bigint)\n   ->  Append\n         ->  Index Scan using ec1_expr2 on ec1 ec1_1\n               Index Cond: (((ff + 2) + 1) = ec1.f1)\n         ->  Index Scan using ec1_expr3 on ec1 ec1_2\n               Index Cond: (((ff + 3) + 1) = ec1.f1)\n         ->  Index Scan using ec1_expr4 on ec1 ec1_3\n               Index Cond: ((ff + 4) = ec1.f1)\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "explain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8 and ec1.ff = ec1.f1;\n                            QUERY PLAN                             \n-------------------------------------------------------------------\n Nested Loop\n   Join Filter: ((((ec1_1.ff + 2) + 1)) = ec1.f1)\n   ->  Index Scan using ec1_pkey on ec1\n         Index Cond: ((ff = '42'::bigint) AND (ff = '42'::bigint))\n         Filter: (ff = f1)\n   ->  Append\n         ->  Index Scan using ec1_expr2 on ec1 ec1_1\n               Index Cond: (((ff + 2) + 1) = '42'::bigint)\n         ->  Index Scan using ec1_expr3 on ec1 ec1_2\n               Index Cond: (((ff + 3) + 1) = '42'::bigint)\n         ->  Index Scan using ec1_expr4 on ec1 ec1_3\n               Index Cond: ((ff + 4) = '42'::bigint)\n(12 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "explain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss2\n  where ss1.x = ec1.f1 and ss1.x = ss2.x and ec1.ff = 42::int8;\n                             QUERY PLAN                              \n---------------------------------------------------------------------\n Nested Loop\n   ->  Nested Loop\n         ->  Index Scan using ec1_pkey on ec1\n               Index Cond: (ff = '42'::bigint)\n         ->  Append\n               ->  Index Scan using ec1_expr2 on ec1 ec1_1\n                     Index Cond: (((ff + 2) + 1) = ec1.f1)\n               ->  Index Scan using ec1_expr3 on ec1 ec1_2\n                     Index Cond: (((ff + 3) + 1) = ec1.f1)\n               ->  Index Scan using ec1_expr4 on ec1 ec1_3\n                     Index Cond: ((ff + 4) = ec1.f1)\n   ->  Append\n         ->  Index Scan using ec1_expr2 on ec1 ec1_4\n               Index Cond: (((ff + 2) + 1) = (((ec1_1.ff + 2) + 1)))\n         ->  Index Scan using ec1_expr3 on ec1 ec1_5\n               Index Cond: (((ff + 3) + 1) = (((ec1_1.ff + 2) + 1)))\n         ->  Index Scan using ec1_expr4 on ec1 ec1_6\n               Index Cond: ((ff + 4) = (((ec1_1.ff + 2) + 1)))\n(18 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "-- let's try that as a mergejoin\nset enable_mergejoin = on;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "set enable_nestloop = off;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "explain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss2\n  where ss1.x = ec1.f1 and ss1.x = ss2.x and ec1.ff = 42::int8;\n                           QUERY PLAN                            \n-----------------------------------------------------------------\n Merge Join\n   Merge Cond: ((((ec1_4.ff + 2) + 1)) = (((ec1_1.ff + 2) + 1)))\n   ->  Merge Append\n         Sort Key: (((ec1_4.ff + 2) + 1))\n         ->  Index Scan using ec1_expr2 on ec1 ec1_4\n         ->  Index Scan using ec1_expr3 on ec1 ec1_5\n         ->  Index Scan using ec1_expr4 on ec1 ec1_6\n   ->  Materialize\n         ->  Merge Join\n               Merge Cond: ((((ec1_1.ff + 2) + 1)) = ec1.f1)\n               ->  Merge Append\n                     Sort Key: (((ec1_1.ff + 2) + 1))\n                     ->  Index Scan using ec1_expr2 on ec1 ec1_1\n                     ->  Index Scan using ec1_expr3 on ec1 ec1_2\n                     ->  Index Scan using ec1_expr4 on ec1 ec1_3\n               ->  Sort\n                     Sort Key: ec1.f1 USING <\n                     ->  Index Scan using ec1_pkey on ec1\n                           Index Cond: (ff = '42'::bigint)\n(19 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "-- check partially indexed scan\nset enable_nestloop = on;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "set enable_mergejoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "drop index ec1_expr3;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "explain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8;\n                     QUERY PLAN                      \n-----------------------------------------------------\n Nested Loop\n   ->  Index Scan using ec1_pkey on ec1\n         Index Cond: (ff = '42'::bigint)\n   ->  Append\n         ->  Index Scan using ec1_expr2 on ec1 ec1_1\n               Index Cond: (((ff + 2) + 1) = ec1.f1)\n         ->  Seq Scan on ec1 ec1_2\n               Filter: (((ff + 3) + 1) = ec1.f1)\n         ->  Index Scan using ec1_expr4 on ec1 ec1_3\n               Index Cond: ((ff + 4) = ec1.f1)\n(10 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "-- let's try that as a mergejoin\nset enable_mergejoin = on;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "set enable_nestloop = off;\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "explain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8;\n                     QUERY PLAN                      \n-----------------------------------------------------\n Merge Join\n   Merge Cond: ((((ec1_1.ff + 2) + 1)) = ec1.f1)\n   ->  Merge Append\n         Sort Key: (((ec1_1.ff + 2) + 1))\n         ->  Index Scan using ec1_expr2 on ec1 ec1_1\n         ->  Sort\n               Sort Key: (((ec1_2.ff + 3) + 1))\n               ->  Seq Scan on ec1 ec1_2\n         ->  Index Scan using ec1_expr4 on ec1 ec1_3\n   ->  Sort\n         Sort Key: ec1.f1 USING <\n         ->  Index Scan using ec1_pkey on ec1\n               Index Cond: (ff = '42'::bigint)\n(13 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "-- check effects of row-level security\nset enable_nestloop = on;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "set enable_mergejoin = off;\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "alter table ec1 enable row level security;\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "create policy p1 on ec1 using (f1 < '5'::int8alias1);\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "create user regress_user_ectest;\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "grant select on ec0 to regress_user_ectest;\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "grant select on ec1 to regress_user_ectest;\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "-- without any RLS, we'll treat {a.ff, b.ff, 43} as an EquivalenceClass\nexplain (costs off)\n  select * from ec0 a, ec1 b\n  where a.ff = b.ff and a.ff = 43::bigint::int8alias1;\n                 QUERY PLAN                  \n---------------------------------------------\n Nested Loop\n   ->  Index Scan using ec0_pkey on ec0 a\n         Index Cond: (ff = '43'::int8alias1)\n   ->  Index Scan using ec1_pkey on ec1 b\n         Index Cond: (ff = '43'::int8alias1)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "set session authorization regress_user_ectest;\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "-- with RLS active, the non-leakproof a.ff = 43 clause is not treated\n-- as a suitable source for an EquivalenceClass; currently, this is true\n-- even though the RLS clause has nothing to do directly with the EC\nexplain (costs off)\n  select * from ec0 a, ec1 b\n  where a.ff = b.ff and a.ff = 43::bigint::int8alias1;\n                 QUERY PLAN                  \n---------------------------------------------\n Nested Loop\n   ->  Index Scan using ec0_pkey on ec0 a\n         Index Cond: (ff = '43'::int8alias1)\n   ->  Index Scan using ec1_pkey on ec1 b\n         Index Cond: (ff = a.ff)\n         Filter: (f1 < '5'::int8alias1)\n(6 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "reset session authorization;\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "revoke select on ec0 from regress_user_ectest;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "revoke select on ec1 from regress_user_ectest;\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "drop user regress_user_ectest;\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "-- check that X=X is converted to X IS NOT NULL when appropriate\nexplain (costs off)\n  select * from tenk1 where unique1 = unique1 and unique2 = unique2;\n                         QUERY PLAN                          \n-------------------------------------------------------------\n Seq Scan on tenk1\n   Filter: ((unique1 IS NOT NULL) AND (unique2 IS NOT NULL))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "-- this could be converted, but isn't at present\nexplain (costs off)\n  select * from tenk1 where unique1 = unique1 or unique2 = unique2;\n                       QUERY PLAN                       \n--------------------------------------------------------\n Seq Scan on tenk1\n   Filter: ((unique1 = unique1) OR (unique2 = unique2))\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "-- check that we recognize equivalence with dummy domains in the way\ncreate temp table undername (f1 name, f2 int);\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "create temp view overview as\n  select f1::information_schema.sql_identifier as sqli, f2 from undername;\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "explain (costs off)  -- this should not require a sort\n  select * from overview where sqli = 'foo' order by sqli;\n          QUERY PLAN          \n------------------------------\n Seq Scan on undername\n   Filter: (f1 = 'foo'::name)\n(2 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "--\n-- test handling of merge/hash clauses that do not have valid commutators\n--\n-- There are not (and should not be) any such operators built into Postgres\n-- that are mergejoinable or hashable but have no commutators; so we leverage\n-- the alias type 'int8alias1' created in this file to conduct the tests.\n-- That's why this test is included here rather than in join.sql.\nbegin;\n",
+    "judged": true
+   },
+   {
+    "step": 80,
+    "expected": "create table tbl_nocom(a int8, b int8alias1);\n",
+    "judged": true
+   },
+   {
+    "step": 81,
+    "expected": "-- check that non-commutable merge clauses do not lead to error\nset enable_hashjoin to off;\n",
+    "judged": true
+   },
+   {
+    "step": 82,
+    "expected": "set enable_mergejoin to on;\n",
+    "judged": true
+   },
+   {
+    "step": 83,
+    "expected": "explain (costs off)\nselect * from tbl_nocom t1 full join tbl_nocom t2 on t2.a = t1.b;\n              QUERY PLAN              \n--------------------------------------\n Merge Full Join\n   Merge Cond: (t2.a = t1.b)\n   ->  Sort\n         Sort Key: t2.a\n         ->  Seq Scan on tbl_nocom t2\n   ->  Sort\n         Sort Key: t1.b USING <\n         ->  Seq Scan on tbl_nocom t1\n(8 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 84,
+    "expected": "-- check that non-commutable hash clauses do not lead to error\nalter operator = (int8, int8alias1) set (hashes);\n",
+    "judged": true
+   },
+   {
+    "step": 85,
+    "expected": "alter operator family integer_ops using hash add\n  operator 1 = (int8, int8alias1);\n",
+    "judged": true
+   },
+   {
+    "step": 86,
+    "expected": "create function hashint8alias1(int8alias1) returns int\n  strict immutable language internal as 'hashint8';\n",
+    "judged": true
+   },
+   {
+    "step": 87,
+    "expected": "alter operator family integer_ops using hash add\n  function 1 hashint8alias1(int8alias1);\n",
+    "judged": true
+   },
+   {
+    "step": 88,
+    "expected": "set enable_hashjoin to on;\n",
+    "judged": true
+   },
+   {
+    "step": 89,
+    "expected": "set enable_mergejoin to off;\n",
+    "judged": true
+   },
+   {
+    "step": 90,
+    "expected": "explain (costs off)\nselect * from tbl_nocom t1 full join tbl_nocom t2 on t2.a = t1.b;\n              QUERY PLAN              \n--------------------------------------\n Hash Full Join\n   Hash Cond: (t2.a = t1.b)\n   ->  Seq Scan on tbl_nocom t2\n   ->  Hash\n         ->  Seq Scan on tbl_nocom t1\n(5 rows)\n\n",
+    "judged": true
+   },
+   {
+    "step": 91,
+    "expected": "abort;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "4f1124548f6f3c7dea639ccd3d3f234cf70faf0a",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Tests for the planner's \"equivalence class\" mechanism\n--\n\n-- One thing that's not tested well during normal querying is the logic\n-- for handling \"broken\" ECs.  This is because an EC can only become broken\n-- if its underlying btree operator family doesn't include a complete set\n-- of cross-type equality operators.  There are not (and should not be)\n-- any such families built into Postgres; so we have to hack things up\n-- to create one.  We do this by making two alias types that are really\n-- int8 (so we need no new C code) and adding only some operators for them\n-- into the standard integer_ops opfamily.\n\ncreate type int8alias1;\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "create function int8alias1in(cstring) returns int8alias1\n  strict immutable language internal as 'int8in';\n",
+   "offset": 15
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "create function int8alias1out(int8alias1) returns cstring\n  strict immutable language internal as 'int8out';\n",
+   "offset": 17
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "create type int8alias1 (\n    input = int8alias1in,\n    output = int8alias1out,\n    like = int8\n);\n",
+   "offset": 19
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "\ncreate type int8alias2;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "create function int8alias2in(cstring) returns int8alias2\n  strict immutable language internal as 'int8in';\n",
+   "offset": 26
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "create function int8alias2out(int8alias2) returns cstring\n  strict immutable language internal as 'int8out';\n",
+   "offset": 28
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "create type int8alias2 (\n    input = int8alias2in,\n    output = int8alias2out,\n    like = int8\n);\n",
+   "offset": 30
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "\ncreate cast (int8 as int8alias1) without function;\n",
+   "offset": 35
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "create cast (int8 as int8alias2) without function;\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "create cast (int8alias1 as int8) without function;\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "create cast (int8alias2 as int8) without function;\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "\ncreate function int8alias1eq(int8alias1, int8alias1) returns bool\n  strict immutable language internal as 'int8eq';\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "create operator = (\n    procedure = int8alias1eq,\n    leftarg = int8alias1, rightarg = int8alias1,\n    commutator = =,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+   "offset": 43
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "alter operator family integer_ops using btree add\n  operator 3 = (int8alias1, int8alias1);\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\ncreate function int8alias2eq(int8alias2, int8alias2) returns bool\n  strict immutable language internal as 'int8eq';\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "create operator = (\n    procedure = int8alias2eq,\n    leftarg = int8alias2, rightarg = int8alias2,\n    commutator = =,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+   "offset": 55
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "alter operator family integer_ops using btree add\n  operator 3 = (int8alias2, int8alias2);\n",
+   "offset": 62
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "\ncreate function int8alias1eq(int8, int8alias1) returns bool\n  strict immutable language internal as 'int8eq';\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "create operator = (\n    procedure = int8alias1eq,\n    leftarg = int8, rightarg = int8alias1,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "alter operator family integer_ops using btree add\n  operator 3 = (int8, int8alias1);\n",
+   "offset": 73
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "\ncreate function int8alias1eq(int8alias1, int8alias2) returns bool\n  strict immutable language internal as 'int8eq';\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "create operator = (\n    procedure = int8alias1eq,\n    leftarg = int8alias1, rightarg = int8alias2,\n    restrict = eqsel, join = eqjoinsel,\n    merges\n);\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "alter operator family integer_ops using btree add\n  operator 3 = (int8alias1, int8alias2);\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\ncreate function int8alias1lt(int8alias1, int8alias1) returns bool\n  strict immutable language internal as 'int8lt';\n",
+   "offset": 86
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "create operator < (\n    procedure = int8alias1lt,\n    leftarg = int8alias1, rightarg = int8alias1\n);\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "alter operator family integer_ops using btree add\n  operator 1 < (int8alias1, int8alias1);\n",
+   "offset": 93
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "\ncreate function int8alias1cmp(int8, int8alias1) returns int\n  strict immutable language internal as 'btint8cmp';\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "alter operator family integer_ops using btree add\n  function 1 int8alias1cmp (int8, int8alias1);\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\ncreate table ec0 (ff int8 primary key, f1 int8, f2 int8);\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "create table ec1 (ff int8 primary key, f1 int8alias1, f2 int8alias2);\n",
+   "offset": 102
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "create table ec2 (xf int8 primary key, x1 int8alias1, x2 int8alias2);\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "\n-- for the moment we only want to look at nestloop plans\nset enable_hashjoin = off;\n",
+   "offset": 104
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "set enable_mergejoin = off;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "\n--\n-- Note that for cases where there's a missing operator, we don't care so\n-- much whether the plan is ideal as that we don't fail or generate an\n-- outright incorrect plan.\n--\n\nexplain (costs off)\n  select * from ec0 where ff = f1 and f1 = '42'::int8;\n",
+   "offset": 108
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "explain (costs off)\n  select * from ec0 where ff = f1 and f1 = '42'::int8alias1;\n",
+   "offset": 117
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "explain (costs off)\n  select * from ec1 where ff = f1 and f1 = '42'::int8alias1;\n",
+   "offset": 119
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "explain (costs off)\n  select * from ec1 where ff = f1 and f1 = '42'::int8alias2;\n",
+   "offset": 121
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\nexplain (costs off)\n  select * from ec1, ec2 where ff = x1 and ff = '42'::int8;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and ff = '42'::int8alias1;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and '42'::int8 = x1;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and x1 = '42'::int8alias1;\n",
+   "offset": 130
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "explain (costs off)\n  select * from ec1, ec2 where ff = x1 and x1 = '42'::int8alias2;\n",
+   "offset": 132
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "\ncreate unique index ec1_expr1 on ec1((ff + 1));\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "create unique index ec1_expr2 on ec1((ff + 2 + 1));\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "create unique index ec1_expr3 on ec1((ff + 3 + 1));\n",
+   "offset": 137
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "create unique index ec1_expr4 on ec1((ff + 4));\n",
+   "offset": 138
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8 and ec1.ff = ec1.f1;\n",
+   "offset": 149
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss2\n  where ss1.x = ec1.f1 and ss1.x = ss2.x and ec1.ff = 42::int8;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "\n-- let's try that as a mergejoin\nset enable_mergejoin = on;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "set enable_nestloop = off;\n",
+   "offset": 178
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss2\n  where ss1.x = ec1.f1 and ss1.x = ss2.x and ec1.ff = 42::int8;\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "\n-- check partially indexed scan\nset enable_nestloop = on;\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "set enable_mergejoin = off;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "\ndrop index ec1_expr3;\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "\n-- let's try that as a mergejoin\nset enable_mergejoin = on;\n",
+   "offset": 211
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "set enable_nestloop = off;\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\nexplain (costs off)\n  select * from ec1,\n    (select ff + 1 as x from\n       (select ff + 2 as ff from ec1\n        union all\n        select ff + 3 as ff from ec1) ss0\n     union all\n     select ff + 4 as x from ec1) as ss1\n  where ss1.x = ec1.f1 and ec1.ff = 42::int8;\n",
+   "offset": 215
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "\n-- check effects of row-level security\nset enable_nestloop = on;\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "set enable_mergejoin = off;\n",
+   "offset": 228
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nalter table ec1 enable row level security;\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "create policy p1 on ec1 using (f1 < '5'::int8alias1);\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\ncreate user regress_user_ectest;\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "grant select on ec0 to regress_user_ectest;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "grant select on ec1 to regress_user_ectest;\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "\n-- without any RLS, we'll treat {a.ff, b.ff, 43} as an EquivalenceClass\nexplain (costs off)\n  select * from ec0 a, ec1 b\n  where a.ff = b.ff and a.ff = 43::bigint::int8alias1;\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "\nset session authorization regress_user_ectest;\n",
+   "offset": 241
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "\n-- with RLS active, the non-leakproof a.ff = 43 clause is not treated\n-- as a suitable source for an EquivalenceClass; currently, this is true\n-- even though the RLS clause has nothing to do directly with the EC\nexplain (costs off)\n  select * from ec0 a, ec1 b\n  where a.ff = b.ff and a.ff = 43::bigint::int8alias1;\n",
+   "offset": 243
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\nreset session authorization;\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "\nrevoke select on ec0 from regress_user_ectest;\n",
+   "offset": 252
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "revoke select on ec1 from regress_user_ectest;\n",
+   "offset": 254
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "\ndrop user regress_user_ectest;\n",
+   "offset": 255
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "\n-- check that X=X is converted to X IS NOT NULL when appropriate\nexplain (costs off)\n  select * from tenk1 where unique1 = unique1 and unique2 = unique2;\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "\n-- this could be converted, but isn't at present\nexplain (costs off)\n  select * from tenk1 where unique1 = unique1 or unique2 = unique2;\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "\n-- check that we recognize equivalence with dummy domains in the way\ncreate temp table undername (f1 name, f2 int);\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "create temp view overview as\n  select f1::information_schema.sql_identifier as sqli, f2 from undername;\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "explain (costs off)  -- this should not require a sort\n  select * from overview where sqli = 'foo' order by sqli;\n",
+   "offset": 270
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "\n--\n-- test handling of merge/hash clauses that do not have valid commutators\n--\n\n-- There are not (and should not be) any such operators built into Postgres\n-- that are mergejoinable or hashable but have no commutators; so we leverage\n-- the alias type 'int8alias1' created in this file to conduct the tests.\n-- That's why this test is included here rather than in join.sql.\n\nbegin;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\ncreate table tbl_nocom(a int8, b int8alias1);\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "\n-- check that non-commutable merge clauses do not lead to error\nset enable_hashjoin to off;\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "set enable_mergejoin to on;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "explain (costs off)\nselect * from tbl_nocom t1 full join tbl_nocom t2 on t2.a = t1.b;\n",
+   "offset": 289
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "\n-- check that non-commutable hash clauses do not lead to error\nalter operator = (int8, int8alias1) set (hashes);\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "alter operator family integer_ops using hash add\n  operator 1 = (int8, int8alias1);\n",
+   "offset": 294
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "create function hashint8alias1(int8alias1) returns int\n  strict immutable language internal as 'hashint8';\n",
+   "offset": 296
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "alter operator family integer_ops using hash add\n  function 1 hashint8alias1(int8alias1);\n",
+   "offset": 298
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "set enable_hashjoin to on;\n",
+   "offset": 300
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "set enable_mergejoin to off;\n",
+   "offset": 301
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "explain (costs off)\nselect * from tbl_nocom t1 full join tbl_nocom t2 on t2.a = t1.b;\n",
+   "offset": 302
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\nabort;\n",
+   "offset": 304
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/equivclass.out\", \"first_judged_line\": 272, \"judged_steps\": [79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"set\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 305], \"test_file\": \"src/test/regress/sql/equivclass.sql\", \"unechoed_steps\": []}"
+}

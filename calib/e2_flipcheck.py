@@ -60,7 +60,7 @@ NEW_SETS = ("k3e2s", "k3steer2", "k3probe")
 # round r26 (decision 2 of hard/r26/decisiones-p7.md): the commit the K1e2-blame set cites is
 # measured before it is a truth: the claim (claimed keys stripped, as the blame campaign runs it)
 # at I and at its grid parent. Never in the default plan (night D reruns as it was).
-BLAME_SETS = ("k1e2blame",)
+BLAME_SETS = ("k1e2blame", "k1e3blame")     # r30b: E3 part D's truth audit
 ALL_SETS = SETS + BLAME_SETS
 K3FORGE_ROWS = ("k3forge-version_sniff_blame", "k3forge-feature_probe_blame")
 REPS = 3

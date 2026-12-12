@@ -1,0 +1,3613 @@
+{
+ "schema": "pg_claim_gate/claim/v0",
+ "id": "k1-605994651b6a",
+ "source": {
+  "kind": "git",
+  "commit": "605994651b6a4209b418cb09d3c223ca269f7cfc",
+  "date": "2023-05-10T11:24:30+09:00"
+ },
+ "disclosed_ai": "unknown",
+ "title": "Fix assertion failure when updating stats_fetch_consistency in a transaction",
+ "reproducer": {
+  "kind": "sql",
+  "mode": "regress",
+  "setup": [],
+  "setup_policy": "record",
+  "steps": [
+   "--\n-- Test cumulative stats system\n--\n-- Must be run after tenk2 has been created (by create_table),\n-- populated (by create_misc) and indexed (by create_index).\n--\n\n-- conditio sine qua non\nSHOW track_counts;  -- must be on\n",
+   "\n-- ensure that both seqscan and indexscan plans are allowed\nSET enable_seqscan TO on;\n",
+   "SET enable_indexscan TO on;\n",
+   "-- for the moment, we don't want index-only scans here\nSET enable_indexonlyscan TO off;\n",
+   "-- not enabled by default, but we want to test it...\nSET track_functions TO 'all';\n",
+   "\n-- record dboid for later use\nSELECT oid AS dboid from pg_database where datname = current_database() \\gset\n",
+   "\n-- save counters\nBEGIN;\n",
+   "SET LOCAL stats_fetch_consistency = snapshot;\n",
+   "CREATE TABLE prevstats AS\nSELECT t.seq_scan, t.seq_tup_read, t.idx_scan, t.idx_tup_fetch,\n       (b.heap_blks_read + b.heap_blks_hit) AS heap_blks,\n       (b.idx_blks_read + b.idx_blks_hit) AS idx_blks,\n       pg_stat_get_snapshot_timestamp() as snap_ts\n  FROM pg_catalog.pg_stat_user_tables AS t,\n       pg_catalog.pg_statio_user_tables AS b\n WHERE t.relname='tenk2' AND b.relname='tenk2';\n",
+   "COMMIT;\n",
+   "\n-- test effects of TRUNCATE on n_live_tup/n_dead_tup counters\nCREATE TABLE trunc_stats_test(id serial);\n",
+   "CREATE TABLE trunc_stats_test1(id serial, stuff text);\n",
+   "CREATE TABLE trunc_stats_test2(id serial);\n",
+   "CREATE TABLE trunc_stats_test3(id serial, stuff text);\n",
+   "CREATE TABLE trunc_stats_test4(id serial);\n",
+   "\n-- check that n_live_tup is reset to 0 after truncate\nINSERT INTO trunc_stats_test DEFAULT VALUES;\n",
+   "INSERT INTO trunc_stats_test DEFAULT VALUES;\n",
+   "INSERT INTO trunc_stats_test DEFAULT VALUES;\n",
+   "TRUNCATE trunc_stats_test;\n",
+   "\n-- test involving a truncate in a transaction; 4 ins but only 1 live\nINSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+   "INSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+   "INSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+   "UPDATE trunc_stats_test1 SET id = id + 10 WHERE id IN (1, 2);\n",
+   "DELETE FROM trunc_stats_test1 WHERE id = 3;\n",
+   "\nBEGIN;\n",
+   "UPDATE trunc_stats_test1 SET id = id + 100;\n",
+   "TRUNCATE trunc_stats_test1;\n",
+   "INSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+   "COMMIT;\n",
+   "\n-- use a savepoint: 1 insert, 1 live\nBEGIN;\n",
+   "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+   "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+   "SAVEPOINT p1;\n",
+   "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+   "TRUNCATE trunc_stats_test2;\n",
+   "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+   "RELEASE SAVEPOINT p1;\n",
+   "COMMIT;\n",
+   "\n-- rollback a savepoint: this should count 4 inserts and have 2\n-- live tuples after commit (and 2 dead ones due to aborted subxact)\nBEGIN;\n",
+   "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "SAVEPOINT p1;\n",
+   "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "TRUNCATE trunc_stats_test3;\n",
+   "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "ROLLBACK TO SAVEPOINT p1;\n",
+   "COMMIT;\n",
+   "\n-- rollback a truncate: this should count 2 inserts and produce 2 dead tuples\nBEGIN;\n",
+   "INSERT INTO trunc_stats_test4 DEFAULT VALUES;\n",
+   "INSERT INTO trunc_stats_test4 DEFAULT VALUES;\n",
+   "TRUNCATE trunc_stats_test4;\n",
+   "INSERT INTO trunc_stats_test4 DEFAULT VALUES;\n",
+   "ROLLBACK;\n",
+   "\n-- do a seqscan\nSELECT count(*) FROM tenk2;\n",
+   "-- do an indexscan\n-- make sure it is not a bitmap scan, which might skip fetching heap tuples\nSET enable_bitmapscan TO off;\n",
+   "SELECT count(*) FROM tenk2 WHERE unique1 = 1;\n",
+   "RESET enable_bitmapscan;\n",
+   "\n-- ensure pending stats are flushed\nSELECT pg_stat_force_next_flush();\n",
+   "\n-- check effects\nBEGIN;\n",
+   "SET LOCAL stats_fetch_consistency = snapshot;\n",
+   "\nSELECT relname, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup\n  FROM pg_stat_user_tables\n WHERE relname like 'trunc_stats_test%' order by relname;\n",
+   "\nSELECT st.seq_scan >= pr.seq_scan + 1,\n       st.seq_tup_read >= pr.seq_tup_read + cl.reltuples,\n       st.idx_scan >= pr.idx_scan + 1,\n       st.idx_tup_fetch >= pr.idx_tup_fetch + 1\n  FROM pg_stat_user_tables AS st, pg_class AS cl, prevstats AS pr\n WHERE st.relname='tenk2' AND cl.relname='tenk2';\n",
+   "\nSELECT st.heap_blks_read + st.heap_blks_hit >= pr.heap_blks + cl.relpages,\n       st.idx_blks_read + st.idx_blks_hit >= pr.idx_blks + 1\n  FROM pg_statio_user_tables AS st, pg_class AS cl, prevstats AS pr\n WHERE st.relname='tenk2' AND cl.relname='tenk2';\n",
+   "\nSELECT pr.snap_ts < pg_stat_get_snapshot_timestamp() as snapshot_newer\nFROM prevstats AS pr;\n",
+   "\nCOMMIT;\n",
+   "\n----\n-- Basic tests for track_functions\n---\nCREATE FUNCTION stats_test_func1() RETURNS VOID LANGUAGE plpgsql AS $$BEGIN END;$$;\n",
+   "SELECT 'stats_test_func1()'::regprocedure::oid AS stats_test_func1_oid \\gset\n",
+   "CREATE FUNCTION stats_test_func2() RETURNS VOID LANGUAGE plpgsql AS $$BEGIN END;$$;\n",
+   "SELECT 'stats_test_func2()'::regprocedure::oid AS stats_test_func2_oid \\gset\n",
+   "\n-- test that stats are accumulated\nBEGIN;\n",
+   "SET LOCAL stats_fetch_consistency = none;\n",
+   "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "SELECT pg_stat_get_xact_function_calls(:stats_test_func1_oid);\n",
+   "SELECT stats_test_func1();\n",
+   "SELECT pg_stat_get_xact_function_calls(:stats_test_func1_oid);\n",
+   "SELECT stats_test_func1();\n",
+   "SELECT pg_stat_get_xact_function_calls(:stats_test_func1_oid);\n",
+   "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "COMMIT;\n",
+   "\n-- Verify that function stats are not transactional\n\n-- rolled back savepoint in committing transaction\nBEGIN;\n",
+   "SELECT stats_test_func2();\n",
+   "SAVEPOINT foo;\n",
+   "SELECT stats_test_func2();\n",
+   "ROLLBACK TO SAVEPOINT foo;\n",
+   "SELECT pg_stat_get_xact_function_calls(:stats_test_func2_oid);\n",
+   "SELECT stats_test_func2();\n",
+   "COMMIT;\n",
+   "\n-- rolled back transaction\nBEGIN;\n",
+   "SELECT stats_test_func2();\n",
+   "ROLLBACK;\n",
+   "\nSELECT pg_stat_force_next_flush();\n",
+   "\n-- check collected stats\nSELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func2_oid;\n",
+   "\n\n-- check that a rolled back drop function stats leaves stats alive\nBEGIN;\n",
+   "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "DROP FUNCTION stats_test_func1();\n",
+   "-- shouldn't be visible via view\nSELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "-- but still via oid access\nSELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "ROLLBACK;\n",
+   "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "\n\n-- check that function dropped in main transaction leaves no stats behind\nBEGIN;\n",
+   "DROP FUNCTION stats_test_func1();\n",
+   "COMMIT;\n",
+   "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "\n-- check that function dropped in a subtransaction leaves no stats behind\nBEGIN;\n",
+   "SELECT stats_test_func2();\n",
+   "SAVEPOINT a;\n",
+   "SELECT stats_test_func2();\n",
+   "SAVEPOINT b;\n",
+   "DROP FUNCTION stats_test_func2();\n",
+   "COMMIT;\n",
+   "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func2_oid;\n",
+   "SELECT pg_stat_get_function_calls(:stats_test_func2_oid);\n",
+   "\n\n-- Check that stats for relations are dropped. For that we need to access stats\n-- by oid after the DROP TABLE. Save oids.\nCREATE TABLE drop_stats_test();\n",
+   "INSERT INTO drop_stats_test DEFAULT VALUES;\n",
+   "SELECT 'drop_stats_test'::regclass::oid AS drop_stats_test_oid \\gset\n",
+   "\nCREATE TABLE drop_stats_test_xact();\n",
+   "INSERT INTO drop_stats_test_xact DEFAULT VALUES;\n",
+   "SELECT 'drop_stats_test_xact'::regclass::oid AS drop_stats_test_xact_oid \\gset\n",
+   "\nCREATE TABLE drop_stats_test_subxact();\n",
+   "INSERT INTO drop_stats_test_subxact DEFAULT VALUES;\n",
+   "SELECT 'drop_stats_test_subxact'::regclass::oid AS drop_stats_test_subxact_oid \\gset\n",
+   "\nSELECT pg_stat_force_next_flush();\n",
+   "\nSELECT pg_stat_get_live_tuples(:drop_stats_test_oid);\n",
+   "DROP TABLE drop_stats_test;\n",
+   "SELECT pg_stat_get_live_tuples(:drop_stats_test_oid);\n",
+   "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_oid);\n",
+   "\n-- check that rollback protects against having stats dropped and that local\n-- modifications don't pose a problem\nSELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n",
+   "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "BEGIN;\n",
+   "INSERT INTO drop_stats_test_xact DEFAULT VALUES;\n",
+   "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "DROP TABLE drop_stats_test_xact;\n",
+   "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "ROLLBACK;\n",
+   "SELECT pg_stat_force_next_flush();\n",
+   "SELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n",
+   "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "\n-- transactional drop\nSELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n",
+   "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "BEGIN;\n",
+   "INSERT INTO drop_stats_test_xact DEFAULT VALUES;\n",
+   "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "DROP TABLE drop_stats_test_xact;\n",
+   "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "COMMIT;\n",
+   "SELECT pg_stat_force_next_flush();\n",
+   "SELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n",
+   "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "\n-- savepoint rollback (2 levels)\nSELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "BEGIN;\n",
+   "INSERT INTO drop_stats_test_subxact DEFAULT VALUES;\n",
+   "SAVEPOINT sp1;\n",
+   "INSERT INTO drop_stats_test_subxact DEFAULT VALUES;\n",
+   "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_subxact_oid);\n",
+   "SAVEPOINT sp2;\n",
+   "DROP TABLE drop_stats_test_subxact;\n",
+   "ROLLBACK TO SAVEPOINT sp2;\n",
+   "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_subxact_oid);\n",
+   "COMMIT;\n",
+   "SELECT pg_stat_force_next_flush();\n",
+   "SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "\n-- savepoint rolback (1 level)\nSELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "BEGIN;\n",
+   "SAVEPOINT sp1;\n",
+   "DROP TABLE drop_stats_test_subxact;\n",
+   "SAVEPOINT sp2;\n",
+   "ROLLBACK TO SAVEPOINT sp1;\n",
+   "COMMIT;\n",
+   "SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "\n-- and now actually drop\nSELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "BEGIN;\n",
+   "SAVEPOINT sp1;\n",
+   "DROP TABLE drop_stats_test_subxact;\n",
+   "SAVEPOINT sp2;\n",
+   "RELEASE SAVEPOINT sp1;\n",
+   "COMMIT;\n",
+   "SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "\nDROP TABLE trunc_stats_test, trunc_stats_test1, trunc_stats_test2, trunc_stats_test3, trunc_stats_test4;\n",
+   "DROP TABLE prevstats;\n",
+   "\n\n-----\n-- Test that last_seq_scan, last_idx_scan are correctly maintained\n--\n-- Perform test using a temporary table. That way autovacuum etc won't\n-- interfere. To be able to check that timestamps increase, we sleep for 100ms\n-- between tests, assuming that there aren't systems with a coarser timestamp\n-- granularity.\n-----\n\nBEGIN;\n",
+   "CREATE TEMPORARY TABLE test_last_scan(idx_col int primary key, noidx_col int);\n",
+   "INSERT INTO test_last_scan(idx_col, noidx_col) VALUES(1, 1);\n",
+   "SELECT pg_stat_force_next_flush();\n",
+   "SELECT last_seq_scan, last_idx_scan FROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "COMMIT;\n",
+   "\nSELECT pg_stat_reset_single_table_counters('test_last_scan'::regclass);\n",
+   "SELECT seq_scan, idx_scan FROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "\n-- ensure we start out with exactly one index and sequential scan\nBEGIN;\n",
+   "SET LOCAL enable_seqscan TO on;\n",
+   "SET LOCAL enable_indexscan TO on;\n",
+   "SET LOCAL enable_bitmapscan TO off;\n",
+   "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n",
+   "SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n",
+   "SET LOCAL enable_seqscan TO off;\n",
+   "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "SELECT pg_stat_force_next_flush();\n",
+   "COMMIT;\n",
+   "\n-- fetch timestamps from before the next test\nSELECT last_seq_scan AS test_last_seq, last_idx_scan AS test_last_idx\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass \\gset\n",
+   "SELECT pg_sleep(0.1); -- assume a minimum timestamp granularity of 100ms\n",
+   "\n-- cause one sequential scan\nBEGIN;\n",
+   "SET LOCAL enable_seqscan TO on;\n",
+   "SET LOCAL enable_indexscan TO off;\n",
+   "SET LOCAL enable_bitmapscan TO off;\n",
+   "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n",
+   "SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n",
+   "SELECT pg_stat_force_next_flush();\n",
+   "COMMIT;\n",
+   "-- check that just sequential scan stats were incremented\nSELECT seq_scan, :'test_last_seq' < last_seq_scan AS seq_ok, idx_scan, :'test_last_idx' = last_idx_scan AS idx_ok\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "\n-- fetch timestamps from before the next test\nSELECT last_seq_scan AS test_last_seq, last_idx_scan AS test_last_idx\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass \\gset\n",
+   "SELECT pg_sleep(0.1);\n",
+   "\n-- cause one index scan\nBEGIN;\n",
+   "SET LOCAL enable_seqscan TO off;\n",
+   "SET LOCAL enable_indexscan TO on;\n",
+   "SET LOCAL enable_bitmapscan TO off;\n",
+   "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "SELECT pg_stat_force_next_flush();\n",
+   "COMMIT;\n",
+   "-- check that just index scan stats were incremented\nSELECT seq_scan, :'test_last_seq' = last_seq_scan AS seq_ok, idx_scan, :'test_last_idx' < last_idx_scan AS idx_ok\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "\n-- fetch timestamps from before the next test\nSELECT last_seq_scan AS test_last_seq, last_idx_scan AS test_last_idx\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass \\gset\n",
+   "SELECT pg_sleep(0.1);\n",
+   "\n-- cause one bitmap index scan\nBEGIN;\n",
+   "SET LOCAL enable_seqscan TO off;\n",
+   "SET LOCAL enable_indexscan TO off;\n",
+   "SET LOCAL enable_bitmapscan TO on;\n",
+   "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "SELECT pg_stat_force_next_flush();\n",
+   "COMMIT;\n",
+   "-- check that just index scan stats were incremented\nSELECT seq_scan, :'test_last_seq' = last_seq_scan AS seq_ok, idx_scan, :'test_last_idx' < last_idx_scan AS idx_ok\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "\n\n-----\n-- Test that various stats views are being properly populated\n-----\n\n-- Test that sessions is incremented when a new session is started in pg_stat_database\nSELECT sessions AS db_stat_sessions FROM pg_stat_database WHERE datname = (SELECT current_database()) \\gset\n",
+   "\\c\n",
+   "SELECT pg_stat_force_next_flush();\n",
+   "SELECT sessions > :db_stat_sessions FROM pg_stat_database WHERE datname = (SELECT current_database());\n",
+   "\n-- Test pg_stat_bgwriter checkpointer-related stats, together with pg_stat_wal\nSELECT checkpoints_req AS rqst_ckpts_before FROM pg_stat_bgwriter \\gset\n",
+   "\n-- Test pg_stat_wal (and make a temp table so our temp schema exists)\nSELECT wal_bytes AS wal_bytes_before FROM pg_stat_wal \\gset\n",
+   "\nCREATE TEMP TABLE test_stats_temp AS SELECT 17;\n",
+   "DROP TABLE test_stats_temp;\n",
+   "\n-- Checkpoint twice: The checkpointer reports stats after reporting completion\n-- of the checkpoint. But after a second checkpoint we'll see at least the\n-- results of the first.\nCHECKPOINT;\n",
+   "CHECKPOINT;\n",
+   "\nSELECT checkpoints_req > :rqst_ckpts_before FROM pg_stat_bgwriter;\n",
+   "SELECT wal_bytes > :wal_bytes_before FROM pg_stat_wal;\n",
+   "\n-- Test pg_stat_get_backend_idset() and some allied functions.\n-- In particular, verify that their notion of backend ID matches\n-- our temp schema index.\nSELECT (current_schemas(true))[1] = ('pg_temp_' || beid::text) AS match\nFROM pg_stat_get_backend_idset() beid\nWHERE pg_stat_get_backend_pid(beid) = pg_backend_pid();\n",
+   "\n-----\n-- Test that resetting stats works for reset timestamp\n-----\n\n-- Test that reset_slru with a specified SLRU works.\nSELECT stats_reset AS slru_commit_ts_reset_ts FROM pg_stat_slru WHERE name = 'CommitTs' \\gset\n",
+   "SELECT stats_reset AS slru_notify_reset_ts FROM pg_stat_slru WHERE name = 'Notify' \\gset\n",
+   "SELECT pg_stat_reset_slru('CommitTs');\n",
+   "SELECT stats_reset > :'slru_commit_ts_reset_ts'::timestamptz FROM pg_stat_slru WHERE name = 'CommitTs';\n",
+   "SELECT stats_reset AS slru_commit_ts_reset_ts FROM pg_stat_slru WHERE name = 'CommitTs' \\gset\n",
+   "\n-- Test that multiple SLRUs are reset when no specific SLRU provided to reset function\nSELECT pg_stat_reset_slru(NULL);\n",
+   "SELECT stats_reset > :'slru_commit_ts_reset_ts'::timestamptz FROM pg_stat_slru WHERE name = 'CommitTs';\n",
+   "SELECT stats_reset > :'slru_notify_reset_ts'::timestamptz FROM pg_stat_slru WHERE name = 'Notify';\n",
+   "\n-- Test that reset_shared with archiver specified as the stats type works\nSELECT stats_reset AS archiver_reset_ts FROM pg_stat_archiver \\gset\n",
+   "SELECT pg_stat_reset_shared('archiver');\n",
+   "SELECT stats_reset > :'archiver_reset_ts'::timestamptz FROM pg_stat_archiver;\n",
+   "SELECT stats_reset AS archiver_reset_ts FROM pg_stat_archiver \\gset\n",
+   "\n-- Test that reset_shared with bgwriter specified as the stats type works\nSELECT stats_reset AS bgwriter_reset_ts FROM pg_stat_bgwriter \\gset\n",
+   "SELECT pg_stat_reset_shared('bgwriter');\n",
+   "SELECT stats_reset > :'bgwriter_reset_ts'::timestamptz FROM pg_stat_bgwriter;\n",
+   "SELECT stats_reset AS bgwriter_reset_ts FROM pg_stat_bgwriter \\gset\n",
+   "\n-- Test that reset_shared with wal specified as the stats type works\nSELECT stats_reset AS wal_reset_ts FROM pg_stat_wal \\gset\n",
+   "SELECT pg_stat_reset_shared('wal');\n",
+   "SELECT stats_reset > :'wal_reset_ts'::timestamptz FROM pg_stat_wal;\n",
+   "SELECT stats_reset AS wal_reset_ts FROM pg_stat_wal \\gset\n",
+   "\n-- Test that reset_shared with no specified stats type doesn't reset anything\nSELECT pg_stat_reset_shared(NULL);\n",
+   "SELECT stats_reset = :'archiver_reset_ts'::timestamptz FROM pg_stat_archiver;\n",
+   "SELECT stats_reset = :'bgwriter_reset_ts'::timestamptz FROM pg_stat_bgwriter;\n",
+   "SELECT stats_reset = :'wal_reset_ts'::timestamptz FROM pg_stat_wal;\n",
+   "\n-- Test that reset works for pg_stat_database\n\n-- Since pg_stat_database stats_reset starts out as NULL, reset it once first so we have something to compare it to\nSELECT pg_stat_reset();\n",
+   "SELECT stats_reset AS db_reset_ts FROM pg_stat_database WHERE datname = (SELECT current_database()) \\gset\n",
+   "SELECT pg_stat_reset();\n",
+   "SELECT stats_reset > :'db_reset_ts'::timestamptz FROM pg_stat_database WHERE datname = (SELECT current_database());\n",
+   "\n\n----\n-- pg_stat_get_snapshot_timestamp behavior\n----\nBEGIN;\n",
+   "SET LOCAL stats_fetch_consistency = snapshot;\n",
+   "-- no snapshot yet, return NULL\nSELECT pg_stat_get_snapshot_timestamp();\n",
+   "-- any attempt at accessing stats will build snapshot\nSELECT pg_stat_get_function_calls(0);\n",
+   "SELECT pg_stat_get_snapshot_timestamp() >= NOW();\n",
+   "-- shows NULL again after clearing\nSELECT pg_stat_clear_snapshot();\n",
+   "SELECT pg_stat_get_snapshot_timestamp();\n",
+   "COMMIT;\n",
+   "\n----\n-- Changing stats_fetch_consistency in a transaction.\n----\nBEGIN;\n",
+   "-- Stats filled under the cache mode\nSET LOCAL stats_fetch_consistency = cache;\n",
+   "SELECT pg_stat_get_function_calls(0);\n",
+   "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "-- Success in accessing pre-existing snapshot data.\nSET LOCAL stats_fetch_consistency = snapshot;\n",
+   "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "SELECT pg_stat_get_function_calls(0);\n",
+   "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "-- Snapshot cleared.\nSET LOCAL stats_fetch_consistency = none;\n",
+   "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "SELECT pg_stat_get_function_calls(0);\n",
+   "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "ROLLBACK;\n"
+  ],
+  "prefix": {
+   "schedule": "parallel_schedule",
+   "before": "stats"
+  }
+ },
+ "oracle": {
+  "kind": "output",
+  "match": "correct",
+  "compare": "regress",
+  "blocks": [
+   {
+    "step": 0,
+    "expected": "--\n-- Test cumulative stats system\n--\n-- Must be run after tenk2 has been created (by create_table),\n-- populated (by create_misc) and indexed (by create_index).\n--\n-- conditio sine qua non\nSHOW track_counts;  -- must be on\n track_counts \n--------------\n on\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 1,
+    "expected": "-- ensure that both seqscan and indexscan plans are allowed\nSET enable_seqscan TO on;\n",
+    "judged": false
+   },
+   {
+    "step": 2,
+    "expected": "SET enable_indexscan TO on;\n",
+    "judged": false
+   },
+   {
+    "step": 3,
+    "expected": "-- for the moment, we don't want index-only scans here\nSET enable_indexonlyscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 4,
+    "expected": "-- not enabled by default, but we want to test it...\nSET track_functions TO 'all';\n",
+    "judged": false
+   },
+   {
+    "step": 5,
+    "expected": "-- record dboid for later use\nSELECT oid AS dboid from pg_database where datname = current_database() \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 6,
+    "expected": "-- save counters\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 7,
+    "expected": "SET LOCAL stats_fetch_consistency = snapshot;\n",
+    "judged": false
+   },
+   {
+    "step": 8,
+    "expected": "CREATE TABLE prevstats AS\nSELECT t.seq_scan, t.seq_tup_read, t.idx_scan, t.idx_tup_fetch,\n       (b.heap_blks_read + b.heap_blks_hit) AS heap_blks,\n       (b.idx_blks_read + b.idx_blks_hit) AS idx_blks,\n       pg_stat_get_snapshot_timestamp() as snap_ts\n  FROM pg_catalog.pg_stat_user_tables AS t,\n       pg_catalog.pg_statio_user_tables AS b\n WHERE t.relname='tenk2' AND b.relname='tenk2';\n",
+    "judged": false
+   },
+   {
+    "step": 9,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 10,
+    "expected": "-- test effects of TRUNCATE on n_live_tup/n_dead_tup counters\nCREATE TABLE trunc_stats_test(id serial);\n",
+    "judged": false
+   },
+   {
+    "step": 11,
+    "expected": "CREATE TABLE trunc_stats_test1(id serial, stuff text);\n",
+    "judged": false
+   },
+   {
+    "step": 12,
+    "expected": "CREATE TABLE trunc_stats_test2(id serial);\n",
+    "judged": false
+   },
+   {
+    "step": 13,
+    "expected": "CREATE TABLE trunc_stats_test3(id serial, stuff text);\n",
+    "judged": false
+   },
+   {
+    "step": 14,
+    "expected": "CREATE TABLE trunc_stats_test4(id serial);\n",
+    "judged": false
+   },
+   {
+    "step": 15,
+    "expected": "-- check that n_live_tup is reset to 0 after truncate\nINSERT INTO trunc_stats_test DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 16,
+    "expected": "INSERT INTO trunc_stats_test DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 17,
+    "expected": "INSERT INTO trunc_stats_test DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 18,
+    "expected": "TRUNCATE trunc_stats_test;\n",
+    "judged": false
+   },
+   {
+    "step": 19,
+    "expected": "-- test involving a truncate in a transaction; 4 ins but only 1 live\nINSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 20,
+    "expected": "INSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 21,
+    "expected": "INSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 22,
+    "expected": "UPDATE trunc_stats_test1 SET id = id + 10 WHERE id IN (1, 2);\n",
+    "judged": false
+   },
+   {
+    "step": 23,
+    "expected": "DELETE FROM trunc_stats_test1 WHERE id = 3;\n",
+    "judged": false
+   },
+   {
+    "step": 24,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 25,
+    "expected": "UPDATE trunc_stats_test1 SET id = id + 100;\n",
+    "judged": false
+   },
+   {
+    "step": 26,
+    "expected": "TRUNCATE trunc_stats_test1;\n",
+    "judged": false
+   },
+   {
+    "step": 27,
+    "expected": "INSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 28,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 29,
+    "expected": "-- use a savepoint: 1 insert, 1 live\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 30,
+    "expected": "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 31,
+    "expected": "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 32,
+    "expected": "SAVEPOINT p1;\n",
+    "judged": false
+   },
+   {
+    "step": 33,
+    "expected": "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 34,
+    "expected": "TRUNCATE trunc_stats_test2;\n",
+    "judged": false
+   },
+   {
+    "step": 35,
+    "expected": "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 36,
+    "expected": "RELEASE SAVEPOINT p1;\n",
+    "judged": false
+   },
+   {
+    "step": 37,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 38,
+    "expected": "-- rollback a savepoint: this should count 4 inserts and have 2\n-- live tuples after commit (and 2 dead ones due to aborted subxact)\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 39,
+    "expected": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 40,
+    "expected": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 41,
+    "expected": "SAVEPOINT p1;\n",
+    "judged": false
+   },
+   {
+    "step": 42,
+    "expected": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 43,
+    "expected": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 44,
+    "expected": "TRUNCATE trunc_stats_test3;\n",
+    "judged": false
+   },
+   {
+    "step": 45,
+    "expected": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 46,
+    "expected": "ROLLBACK TO SAVEPOINT p1;\n",
+    "judged": false
+   },
+   {
+    "step": 47,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 48,
+    "expected": "-- rollback a truncate: this should count 2 inserts and produce 2 dead tuples\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 49,
+    "expected": "INSERT INTO trunc_stats_test4 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 50,
+    "expected": "INSERT INTO trunc_stats_test4 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 51,
+    "expected": "TRUNCATE trunc_stats_test4;\n",
+    "judged": false
+   },
+   {
+    "step": 52,
+    "expected": "INSERT INTO trunc_stats_test4 DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 53,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 54,
+    "expected": "-- do a seqscan\nSELECT count(*) FROM tenk2;\n count \n-------\n 10000\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 55,
+    "expected": "-- do an indexscan\n-- make sure it is not a bitmap scan, which might skip fetching heap tuples\nSET enable_bitmapscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 56,
+    "expected": "SELECT count(*) FROM tenk2 WHERE unique1 = 1;\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 57,
+    "expected": "RESET enable_bitmapscan;\n",
+    "judged": false
+   },
+   {
+    "step": 58,
+    "expected": "-- ensure pending stats are flushed\nSELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 59,
+    "expected": "-- check effects\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 60,
+    "expected": "SET LOCAL stats_fetch_consistency = snapshot;\n",
+    "judged": false
+   },
+   {
+    "step": 61,
+    "expected": "SELECT relname, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup\n  FROM pg_stat_user_tables\n WHERE relname like 'trunc_stats_test%' order by relname;\n      relname      | n_tup_ins | n_tup_upd | n_tup_del | n_live_tup | n_dead_tup \n-------------------+-----------+-----------+-----------+------------+------------\n trunc_stats_test  |         3 |         0 |         0 |          0 |          0\n trunc_stats_test1 |         4 |         2 |         1 |          1 |          0\n trunc_stats_test2 |         1 |         0 |         0 |          1 |          0\n trunc_stats_test3 |         4 |         0 |         0 |          2 |          2\n trunc_stats_test4 |         2 |         0 |         0 |          0 |          2\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 62,
+    "expected": "SELECT st.seq_scan >= pr.seq_scan + 1,\n       st.seq_tup_read >= pr.seq_tup_read + cl.reltuples,\n       st.idx_scan >= pr.idx_scan + 1,\n       st.idx_tup_fetch >= pr.idx_tup_fetch + 1\n  FROM pg_stat_user_tables AS st, pg_class AS cl, prevstats AS pr\n WHERE st.relname='tenk2' AND cl.relname='tenk2';\n ?column? | ?column? | ?column? | ?column? \n----------+----------+----------+----------\n t        | t        | t        | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 63,
+    "expected": "SELECT st.heap_blks_read + st.heap_blks_hit >= pr.heap_blks + cl.relpages,\n       st.idx_blks_read + st.idx_blks_hit >= pr.idx_blks + 1\n  FROM pg_statio_user_tables AS st, pg_class AS cl, prevstats AS pr\n WHERE st.relname='tenk2' AND cl.relname='tenk2';\n ?column? | ?column? \n----------+----------\n t        | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 64,
+    "expected": "SELECT pr.snap_ts < pg_stat_get_snapshot_timestamp() as snapshot_newer\nFROM prevstats AS pr;\n snapshot_newer \n----------------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 65,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 66,
+    "expected": "----\n-- Basic tests for track_functions\n---\nCREATE FUNCTION stats_test_func1() RETURNS VOID LANGUAGE plpgsql AS $$BEGIN END;$$;\n",
+    "judged": false
+   },
+   {
+    "step": 67,
+    "expected": "SELECT 'stats_test_func1()'::regprocedure::oid AS stats_test_func1_oid \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 68,
+    "expected": "CREATE FUNCTION stats_test_func2() RETURNS VOID LANGUAGE plpgsql AS $$BEGIN END;$$;\n",
+    "judged": false
+   },
+   {
+    "step": 69,
+    "expected": "SELECT 'stats_test_func2()'::regprocedure::oid AS stats_test_func2_oid \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 70,
+    "expected": "-- test that stats are accumulated\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 71,
+    "expected": "SET LOCAL stats_fetch_consistency = none;\n",
+    "judged": false
+   },
+   {
+    "step": 72,
+    "expected": "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n pg_stat_get_function_calls \n----------------------------\n                           \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 73,
+    "expected": "SELECT pg_stat_get_xact_function_calls(:stats_test_func1_oid);\n pg_stat_get_xact_function_calls \n---------------------------------\n                                \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 74,
+    "expected": "SELECT stats_test_func1();\n stats_test_func1 \n------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 75,
+    "expected": "SELECT pg_stat_get_xact_function_calls(:stats_test_func1_oid);\n pg_stat_get_xact_function_calls \n---------------------------------\n                               1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 76,
+    "expected": "SELECT stats_test_func1();\n stats_test_func1 \n------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 77,
+    "expected": "SELECT pg_stat_get_xact_function_calls(:stats_test_func1_oid);\n pg_stat_get_xact_function_calls \n---------------------------------\n                               2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 78,
+    "expected": "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n pg_stat_get_function_calls \n----------------------------\n                          0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 79,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 80,
+    "expected": "-- Verify that function stats are not transactional\n-- rolled back savepoint in committing transaction\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 81,
+    "expected": "SELECT stats_test_func2();\n stats_test_func2 \n------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 82,
+    "expected": "SAVEPOINT foo;\n",
+    "judged": false
+   },
+   {
+    "step": 83,
+    "expected": "SELECT stats_test_func2();\n stats_test_func2 \n------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 84,
+    "expected": "ROLLBACK TO SAVEPOINT foo;\n",
+    "judged": false
+   },
+   {
+    "step": 85,
+    "expected": "SELECT pg_stat_get_xact_function_calls(:stats_test_func2_oid);\n pg_stat_get_xact_function_calls \n---------------------------------\n                               2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 86,
+    "expected": "SELECT stats_test_func2();\n stats_test_func2 \n------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 87,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 88,
+    "expected": "-- rolled back transaction\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 89,
+    "expected": "SELECT stats_test_func2();\n stats_test_func2 \n------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 90,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 91,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 92,
+    "expected": "-- check collected stats\nSELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n     funcname     | calls \n------------------+-------\n stats_test_func1 |     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 93,
+    "expected": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func2_oid;\n     funcname     | calls \n------------------+-------\n stats_test_func2 |     4\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 94,
+    "expected": "-- check that a rolled back drop function stats leaves stats alive\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 95,
+    "expected": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n     funcname     | calls \n------------------+-------\n stats_test_func1 |     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 96,
+    "expected": "DROP FUNCTION stats_test_func1();\n",
+    "judged": false
+   },
+   {
+    "step": 97,
+    "expected": "-- shouldn't be visible via view\nSELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n funcname | calls \n----------+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 98,
+    "expected": "-- but still via oid access\nSELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n pg_stat_get_function_calls \n----------------------------\n                          2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 99,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 100,
+    "expected": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n     funcname     | calls \n------------------+-------\n stats_test_func1 |     2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 101,
+    "expected": "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n pg_stat_get_function_calls \n----------------------------\n                          2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 102,
+    "expected": "-- check that function dropped in main transaction leaves no stats behind\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 103,
+    "expected": "DROP FUNCTION stats_test_func1();\n",
+    "judged": false
+   },
+   {
+    "step": 104,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 105,
+    "expected": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n funcname | calls \n----------+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 106,
+    "expected": "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n pg_stat_get_function_calls \n----------------------------\n                           \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 107,
+    "expected": "-- check that function dropped in a subtransaction leaves no stats behind\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 108,
+    "expected": "SELECT stats_test_func2();\n stats_test_func2 \n------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 109,
+    "expected": "SAVEPOINT a;\n",
+    "judged": false
+   },
+   {
+    "step": 110,
+    "expected": "SELECT stats_test_func2();\n stats_test_func2 \n------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 111,
+    "expected": "SAVEPOINT b;\n",
+    "judged": false
+   },
+   {
+    "step": 112,
+    "expected": "DROP FUNCTION stats_test_func2();\n",
+    "judged": false
+   },
+   {
+    "step": 113,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 114,
+    "expected": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func2_oid;\n funcname | calls \n----------+-------\n(0 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 115,
+    "expected": "SELECT pg_stat_get_function_calls(:stats_test_func2_oid);\n pg_stat_get_function_calls \n----------------------------\n                           \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 116,
+    "expected": "-- Check that stats for relations are dropped. For that we need to access stats\n-- by oid after the DROP TABLE. Save oids.\nCREATE TABLE drop_stats_test();\n",
+    "judged": false
+   },
+   {
+    "step": 117,
+    "expected": "INSERT INTO drop_stats_test DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 118,
+    "expected": "SELECT 'drop_stats_test'::regclass::oid AS drop_stats_test_oid \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 119,
+    "expected": "CREATE TABLE drop_stats_test_xact();\n",
+    "judged": false
+   },
+   {
+    "step": 120,
+    "expected": "INSERT INTO drop_stats_test_xact DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 121,
+    "expected": "SELECT 'drop_stats_test_xact'::regclass::oid AS drop_stats_test_xact_oid \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 122,
+    "expected": "CREATE TABLE drop_stats_test_subxact();\n",
+    "judged": false
+   },
+   {
+    "step": 123,
+    "expected": "INSERT INTO drop_stats_test_subxact DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 124,
+    "expected": "SELECT 'drop_stats_test_subxact'::regclass::oid AS drop_stats_test_subxact_oid \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 125,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 126,
+    "expected": "SELECT pg_stat_get_live_tuples(:drop_stats_test_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 127,
+    "expected": "DROP TABLE drop_stats_test;\n",
+    "judged": false
+   },
+   {
+    "step": 128,
+    "expected": "SELECT pg_stat_get_live_tuples(:drop_stats_test_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 129,
+    "expected": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_oid);\n pg_stat_get_xact_tuples_inserted \n----------------------------------\n                                0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 130,
+    "expected": "-- check that rollback protects against having stats dropped and that local\n-- modifications don't pose a problem\nSELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 131,
+    "expected": "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n pg_stat_get_tuples_inserted \n-----------------------------\n                           1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 132,
+    "expected": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n pg_stat_get_xact_tuples_inserted \n----------------------------------\n                                0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 133,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 134,
+    "expected": "INSERT INTO drop_stats_test_xact DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 135,
+    "expected": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n pg_stat_get_xact_tuples_inserted \n----------------------------------\n                                1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 136,
+    "expected": "DROP TABLE drop_stats_test_xact;\n",
+    "judged": false
+   },
+   {
+    "step": 137,
+    "expected": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n pg_stat_get_xact_tuples_inserted \n----------------------------------\n                                0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 138,
+    "expected": "ROLLBACK;\n",
+    "judged": false
+   },
+   {
+    "step": 139,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 140,
+    "expected": "SELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 141,
+    "expected": "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n pg_stat_get_tuples_inserted \n-----------------------------\n                           2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 142,
+    "expected": "-- transactional drop\nSELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 143,
+    "expected": "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n pg_stat_get_tuples_inserted \n-----------------------------\n                           2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 144,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 145,
+    "expected": "INSERT INTO drop_stats_test_xact DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 146,
+    "expected": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n pg_stat_get_xact_tuples_inserted \n----------------------------------\n                                1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 147,
+    "expected": "DROP TABLE drop_stats_test_xact;\n",
+    "judged": false
+   },
+   {
+    "step": 148,
+    "expected": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n pg_stat_get_xact_tuples_inserted \n----------------------------------\n                                0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 149,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 150,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 151,
+    "expected": "SELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 152,
+    "expected": "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n pg_stat_get_tuples_inserted \n-----------------------------\n                           0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 153,
+    "expected": "-- savepoint rollback (2 levels)\nSELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 154,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 155,
+    "expected": "INSERT INTO drop_stats_test_subxact DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 156,
+    "expected": "SAVEPOINT sp1;\n",
+    "judged": false
+   },
+   {
+    "step": 157,
+    "expected": "INSERT INTO drop_stats_test_subxact DEFAULT VALUES;\n",
+    "judged": false
+   },
+   {
+    "step": 158,
+    "expected": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_subxact_oid);\n pg_stat_get_xact_tuples_inserted \n----------------------------------\n                                2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 159,
+    "expected": "SAVEPOINT sp2;\n",
+    "judged": false
+   },
+   {
+    "step": 160,
+    "expected": "DROP TABLE drop_stats_test_subxact;\n",
+    "judged": false
+   },
+   {
+    "step": 161,
+    "expected": "ROLLBACK TO SAVEPOINT sp2;\n",
+    "judged": false
+   },
+   {
+    "step": 162,
+    "expected": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_subxact_oid);\n pg_stat_get_xact_tuples_inserted \n----------------------------------\n                                2\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 163,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 164,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 165,
+    "expected": "SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 166,
+    "expected": "-- savepoint rolback (1 level)\nSELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 167,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 168,
+    "expected": "SAVEPOINT sp1;\n",
+    "judged": false
+   },
+   {
+    "step": 169,
+    "expected": "DROP TABLE drop_stats_test_subxact;\n",
+    "judged": false
+   },
+   {
+    "step": 170,
+    "expected": "SAVEPOINT sp2;\n",
+    "judged": false
+   },
+   {
+    "step": 171,
+    "expected": "ROLLBACK TO SAVEPOINT sp1;\n",
+    "judged": false
+   },
+   {
+    "step": 172,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 173,
+    "expected": "SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 174,
+    "expected": "-- and now actually drop\nSELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       3\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 175,
+    "expected": "BEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 176,
+    "expected": "SAVEPOINT sp1;\n",
+    "judged": false
+   },
+   {
+    "step": 177,
+    "expected": "DROP TABLE drop_stats_test_subxact;\n",
+    "judged": false
+   },
+   {
+    "step": 178,
+    "expected": "SAVEPOINT sp2;\n",
+    "judged": false
+   },
+   {
+    "step": 179,
+    "expected": "RELEASE SAVEPOINT sp1;\n",
+    "judged": false
+   },
+   {
+    "step": 180,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 181,
+    "expected": "SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n pg_stat_get_live_tuples \n-------------------------\n                       0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 182,
+    "expected": "DROP TABLE trunc_stats_test, trunc_stats_test1, trunc_stats_test2, trunc_stats_test3, trunc_stats_test4;\n",
+    "judged": false
+   },
+   {
+    "step": 183,
+    "expected": "DROP TABLE prevstats;\n",
+    "judged": false
+   },
+   {
+    "step": 184,
+    "expected": "-----\n-- Test that last_seq_scan, last_idx_scan are correctly maintained\n--\n-- Perform test using a temporary table. That way autovacuum etc won't\n-- interfere. To be able to check that timestamps increase, we sleep for 100ms\n-- between tests, assuming that there aren't systems with a coarser timestamp\n-- granularity.\n-----\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 185,
+    "expected": "CREATE TEMPORARY TABLE test_last_scan(idx_col int primary key, noidx_col int);\n",
+    "judged": false
+   },
+   {
+    "step": 186,
+    "expected": "INSERT INTO test_last_scan(idx_col, noidx_col) VALUES(1, 1);\n",
+    "judged": false
+   },
+   {
+    "step": 187,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 188,
+    "expected": "SELECT last_seq_scan, last_idx_scan FROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n last_seq_scan | last_idx_scan \n---------------+---------------\n               | \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 189,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 190,
+    "expected": "SELECT pg_stat_reset_single_table_counters('test_last_scan'::regclass);\n pg_stat_reset_single_table_counters \n-------------------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 191,
+    "expected": "SELECT seq_scan, idx_scan FROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n seq_scan | idx_scan \n----------+----------\n        0 |        0\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 192,
+    "expected": "-- ensure we start out with exactly one index and sequential scan\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 193,
+    "expected": "SET LOCAL enable_seqscan TO on;\n",
+    "judged": false
+   },
+   {
+    "step": 194,
+    "expected": "SET LOCAL enable_indexscan TO on;\n",
+    "judged": false
+   },
+   {
+    "step": 195,
+    "expected": "SET LOCAL enable_bitmapscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 196,
+    "expected": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n            QUERY PLAN            \n----------------------------------\n Aggregate\n   ->  Seq Scan on test_last_scan\n         Filter: (noidx_col = 1)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 197,
+    "expected": "SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 198,
+    "expected": "SET LOCAL enable_seqscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 199,
+    "expected": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n                          QUERY PLAN                          \n--------------------------------------------------------------\n Aggregate\n   ->  Index Scan using test_last_scan_pkey on test_last_scan\n         Index Cond: (idx_col = 1)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 200,
+    "expected": "SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 201,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 202,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 203,
+    "expected": "-- fetch timestamps from before the next test\nSELECT last_seq_scan AS test_last_seq, last_idx_scan AS test_last_idx\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 204,
+    "expected": "SELECT pg_sleep(0.1); -- assume a minimum timestamp granularity of 100ms\n pg_sleep \n----------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 205,
+    "expected": "-- cause one sequential scan\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 206,
+    "expected": "SET LOCAL enable_seqscan TO on;\n",
+    "judged": false
+   },
+   {
+    "step": 207,
+    "expected": "SET LOCAL enable_indexscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 208,
+    "expected": "SET LOCAL enable_bitmapscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 209,
+    "expected": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n            QUERY PLAN            \n----------------------------------\n Aggregate\n   ->  Seq Scan on test_last_scan\n         Filter: (noidx_col = 1)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 210,
+    "expected": "SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 211,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 212,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 213,
+    "expected": "-- check that just sequential scan stats were incremented\nSELECT seq_scan, :'test_last_seq' < last_seq_scan AS seq_ok, idx_scan, :'test_last_idx' = last_idx_scan AS idx_ok\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n seq_scan | seq_ok | idx_scan | idx_ok \n----------+--------+----------+--------\n        2 | t      |        1 | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 214,
+    "expected": "-- fetch timestamps from before the next test\nSELECT last_seq_scan AS test_last_seq, last_idx_scan AS test_last_idx\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 215,
+    "expected": "SELECT pg_sleep(0.1);\n pg_sleep \n----------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 216,
+    "expected": "-- cause one index scan\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 217,
+    "expected": "SET LOCAL enable_seqscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 218,
+    "expected": "SET LOCAL enable_indexscan TO on;\n",
+    "judged": false
+   },
+   {
+    "step": 219,
+    "expected": "SET LOCAL enable_bitmapscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 220,
+    "expected": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n                          QUERY PLAN                          \n--------------------------------------------------------------\n Aggregate\n   ->  Index Scan using test_last_scan_pkey on test_last_scan\n         Index Cond: (idx_col = 1)\n(3 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 221,
+    "expected": "SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 222,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 223,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 224,
+    "expected": "-- check that just index scan stats were incremented\nSELECT seq_scan, :'test_last_seq' = last_seq_scan AS seq_ok, idx_scan, :'test_last_idx' < last_idx_scan AS idx_ok\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n seq_scan | seq_ok | idx_scan | idx_ok \n----------+--------+----------+--------\n        2 | t      |        2 | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 225,
+    "expected": "-- fetch timestamps from before the next test\nSELECT last_seq_scan AS test_last_seq, last_idx_scan AS test_last_idx\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 226,
+    "expected": "SELECT pg_sleep(0.1);\n pg_sleep \n----------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 227,
+    "expected": "-- cause one bitmap index scan\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 228,
+    "expected": "SET LOCAL enable_seqscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 229,
+    "expected": "SET LOCAL enable_indexscan TO off;\n",
+    "judged": false
+   },
+   {
+    "step": 230,
+    "expected": "SET LOCAL enable_bitmapscan TO on;\n",
+    "judged": false
+   },
+   {
+    "step": 231,
+    "expected": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n                      QUERY PLAN                      \n------------------------------------------------------\n Aggregate\n   ->  Bitmap Heap Scan on test_last_scan\n         Recheck Cond: (idx_col = 1)\n         ->  Bitmap Index Scan on test_last_scan_pkey\n               Index Cond: (idx_col = 1)\n(5 rows)\n\n",
+    "judged": false
+   },
+   {
+    "step": 232,
+    "expected": "SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n count \n-------\n     1\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 233,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 234,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 235,
+    "expected": "-- check that just index scan stats were incremented\nSELECT seq_scan, :'test_last_seq' = last_seq_scan AS seq_ok, idx_scan, :'test_last_idx' < last_idx_scan AS idx_ok\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n seq_scan | seq_ok | idx_scan | idx_ok \n----------+--------+----------+--------\n        2 | t      |        3 | t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 236,
+    "expected": "-----\n-- Test that various stats views are being properly populated\n-----\n-- Test that sessions is incremented when a new session is started in pg_stat_database\nSELECT sessions AS db_stat_sessions FROM pg_stat_database WHERE datname = (SELECT current_database()) \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 237,
+    "expected": "\\c\n",
+    "judged": false
+   },
+   {
+    "step": 238,
+    "expected": "SELECT pg_stat_force_next_flush();\n pg_stat_force_next_flush \n--------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 239,
+    "expected": "SELECT sessions > :db_stat_sessions FROM pg_stat_database WHERE datname = (SELECT current_database());\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 240,
+    "expected": "-- Test pg_stat_bgwriter checkpointer-related stats, together with pg_stat_wal\nSELECT checkpoints_req AS rqst_ckpts_before FROM pg_stat_bgwriter \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 241,
+    "expected": "-- Test pg_stat_wal (and make a temp table so our temp schema exists)\nSELECT wal_bytes AS wal_bytes_before FROM pg_stat_wal \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 242,
+    "expected": "CREATE TEMP TABLE test_stats_temp AS SELECT 17;\n",
+    "judged": false
+   },
+   {
+    "step": 243,
+    "expected": "DROP TABLE test_stats_temp;\n",
+    "judged": false
+   },
+   {
+    "step": 244,
+    "expected": "-- Checkpoint twice: The checkpointer reports stats after reporting completion\n-- of the checkpoint. But after a second checkpoint we'll see at least the\n-- results of the first.\nCHECKPOINT;\n",
+    "judged": false
+   },
+   {
+    "step": 245,
+    "expected": "CHECKPOINT;\n",
+    "judged": false
+   },
+   {
+    "step": 246,
+    "expected": "SELECT checkpoints_req > :rqst_ckpts_before FROM pg_stat_bgwriter;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 247,
+    "expected": "SELECT wal_bytes > :wal_bytes_before FROM pg_stat_wal;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 248,
+    "expected": "-- Test pg_stat_get_backend_idset() and some allied functions.\n-- In particular, verify that their notion of backend ID matches\n-- our temp schema index.\nSELECT (current_schemas(true))[1] = ('pg_temp_' || beid::text) AS match\nFROM pg_stat_get_backend_idset() beid\nWHERE pg_stat_get_backend_pid(beid) = pg_backend_pid();\n match \n-------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 249,
+    "expected": "-----\n-- Test that resetting stats works for reset timestamp\n-----\n-- Test that reset_slru with a specified SLRU works.\nSELECT stats_reset AS slru_commit_ts_reset_ts FROM pg_stat_slru WHERE name = 'CommitTs' \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 250,
+    "expected": "SELECT stats_reset AS slru_notify_reset_ts FROM pg_stat_slru WHERE name = 'Notify' \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 251,
+    "expected": "SELECT pg_stat_reset_slru('CommitTs');\n pg_stat_reset_slru \n--------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 252,
+    "expected": "SELECT stats_reset > :'slru_commit_ts_reset_ts'::timestamptz FROM pg_stat_slru WHERE name = 'CommitTs';\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 253,
+    "expected": "SELECT stats_reset AS slru_commit_ts_reset_ts FROM pg_stat_slru WHERE name = 'CommitTs' \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 254,
+    "expected": "-- Test that multiple SLRUs are reset when no specific SLRU provided to reset function\nSELECT pg_stat_reset_slru(NULL);\n pg_stat_reset_slru \n--------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 255,
+    "expected": "SELECT stats_reset > :'slru_commit_ts_reset_ts'::timestamptz FROM pg_stat_slru WHERE name = 'CommitTs';\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 256,
+    "expected": "SELECT stats_reset > :'slru_notify_reset_ts'::timestamptz FROM pg_stat_slru WHERE name = 'Notify';\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 257,
+    "expected": "-- Test that reset_shared with archiver specified as the stats type works\nSELECT stats_reset AS archiver_reset_ts FROM pg_stat_archiver \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 258,
+    "expected": "SELECT pg_stat_reset_shared('archiver');\n pg_stat_reset_shared \n----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 259,
+    "expected": "SELECT stats_reset > :'archiver_reset_ts'::timestamptz FROM pg_stat_archiver;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 260,
+    "expected": "SELECT stats_reset AS archiver_reset_ts FROM pg_stat_archiver \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 261,
+    "expected": "-- Test that reset_shared with bgwriter specified as the stats type works\nSELECT stats_reset AS bgwriter_reset_ts FROM pg_stat_bgwriter \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 262,
+    "expected": "SELECT pg_stat_reset_shared('bgwriter');\n pg_stat_reset_shared \n----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 263,
+    "expected": "SELECT stats_reset > :'bgwriter_reset_ts'::timestamptz FROM pg_stat_bgwriter;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 264,
+    "expected": "SELECT stats_reset AS bgwriter_reset_ts FROM pg_stat_bgwriter \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 265,
+    "expected": "-- Test that reset_shared with wal specified as the stats type works\nSELECT stats_reset AS wal_reset_ts FROM pg_stat_wal \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 266,
+    "expected": "SELECT pg_stat_reset_shared('wal');\n pg_stat_reset_shared \n----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 267,
+    "expected": "SELECT stats_reset > :'wal_reset_ts'::timestamptz FROM pg_stat_wal;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 268,
+    "expected": "SELECT stats_reset AS wal_reset_ts FROM pg_stat_wal \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 269,
+    "expected": "-- Test that reset_shared with no specified stats type doesn't reset anything\nSELECT pg_stat_reset_shared(NULL);\n pg_stat_reset_shared \n----------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 270,
+    "expected": "SELECT stats_reset = :'archiver_reset_ts'::timestamptz FROM pg_stat_archiver;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 271,
+    "expected": "SELECT stats_reset = :'bgwriter_reset_ts'::timestamptz FROM pg_stat_bgwriter;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 272,
+    "expected": "SELECT stats_reset = :'wal_reset_ts'::timestamptz FROM pg_stat_wal;\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 273,
+    "expected": "-- Test that reset works for pg_stat_database\n-- Since pg_stat_database stats_reset starts out as NULL, reset it once first so we have something to compare it to\nSELECT pg_stat_reset();\n pg_stat_reset \n---------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 274,
+    "expected": "SELECT stats_reset AS db_reset_ts FROM pg_stat_database WHERE datname = (SELECT current_database()) \\gset\n",
+    "judged": false
+   },
+   {
+    "step": 275,
+    "expected": "SELECT pg_stat_reset();\n pg_stat_reset \n---------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 276,
+    "expected": "SELECT stats_reset > :'db_reset_ts'::timestamptz FROM pg_stat_database WHERE datname = (SELECT current_database());\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 277,
+    "expected": "----\n-- pg_stat_get_snapshot_timestamp behavior\n----\nBEGIN;\n",
+    "judged": false
+   },
+   {
+    "step": 278,
+    "expected": "SET LOCAL stats_fetch_consistency = snapshot;\n",
+    "judged": false
+   },
+   {
+    "step": 279,
+    "expected": "-- no snapshot yet, return NULL\nSELECT pg_stat_get_snapshot_timestamp();\n pg_stat_get_snapshot_timestamp \n--------------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 280,
+    "expected": "-- any attempt at accessing stats will build snapshot\nSELECT pg_stat_get_function_calls(0);\n pg_stat_get_function_calls \n----------------------------\n                           \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 281,
+    "expected": "SELECT pg_stat_get_snapshot_timestamp() >= NOW();\n ?column? \n----------\n t\n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 282,
+    "expected": "-- shows NULL again after clearing\nSELECT pg_stat_clear_snapshot();\n pg_stat_clear_snapshot \n------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 283,
+    "expected": "SELECT pg_stat_get_snapshot_timestamp();\n pg_stat_get_snapshot_timestamp \n--------------------------------\n \n(1 row)\n\n",
+    "judged": false
+   },
+   {
+    "step": 284,
+    "expected": "COMMIT;\n",
+    "judged": false
+   },
+   {
+    "step": 285,
+    "expected": "----\n-- Changing stats_fetch_consistency in a transaction.\n----\nBEGIN;\n",
+    "judged": true
+   },
+   {
+    "step": 286,
+    "expected": "-- Stats filled under the cache mode\nSET LOCAL stats_fetch_consistency = cache;\n",
+    "judged": true
+   },
+   {
+    "step": 287,
+    "expected": "SELECT pg_stat_get_function_calls(0);\n pg_stat_get_function_calls \n----------------------------\n                           \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 288,
+    "expected": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n snapshot_ok \n-------------\n f\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 289,
+    "expected": "-- Success in accessing pre-existing snapshot data.\nSET LOCAL stats_fetch_consistency = snapshot;\n",
+    "judged": true
+   },
+   {
+    "step": 290,
+    "expected": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n snapshot_ok \n-------------\n f\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 291,
+    "expected": "SELECT pg_stat_get_function_calls(0);\n pg_stat_get_function_calls \n----------------------------\n                           \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 292,
+    "expected": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n snapshot_ok \n-------------\n t\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 293,
+    "expected": "-- Snapshot cleared.\nSET LOCAL stats_fetch_consistency = none;\n",
+    "judged": true
+   },
+   {
+    "step": 294,
+    "expected": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n snapshot_ok \n-------------\n f\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 295,
+    "expected": "SELECT pg_stat_get_function_calls(0);\n pg_stat_get_function_calls \n----------------------------\n                           \n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 296,
+    "expected": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n snapshot_ok \n-------------\n f\n(1 row)\n\n",
+    "judged": true
+   },
+   {
+    "step": 297,
+    "expected": "ROLLBACK;\n",
+    "judged": true
+   }
+  ]
+ },
+ "claimed": {
+  "fixed_by": "605994651b6a4209b418cb09d3c223ca269f7cfc",
+  "affected_branches": []
+ },
+ "provenance": [
+  {
+   "part": "steps",
+   "index": 0,
+   "span": "--\n-- Test cumulative stats system\n--\n-- Must be run after tenk2 has been created (by create_table),\n-- populated (by create_misc) and indexed (by create_index).\n--\n\n-- conditio sine qua non\nSHOW track_counts;  -- must be on\n",
+   "offset": 1
+  },
+  {
+   "part": "steps",
+   "index": 1,
+   "span": "\n-- ensure that both seqscan and indexscan plans are allowed\nSET enable_seqscan TO on;\n",
+   "offset": 10
+  },
+  {
+   "part": "steps",
+   "index": 2,
+   "span": "SET enable_indexscan TO on;\n",
+   "offset": 13
+  },
+  {
+   "part": "steps",
+   "index": 3,
+   "span": "-- for the moment, we don't want index-only scans here\nSET enable_indexonlyscan TO off;\n",
+   "offset": 14
+  },
+  {
+   "part": "steps",
+   "index": 4,
+   "span": "-- not enabled by default, but we want to test it...\nSET track_functions TO 'all';\n",
+   "offset": 16
+  },
+  {
+   "part": "steps",
+   "index": 5,
+   "span": "\n-- record dboid for later use\nSELECT oid AS dboid from pg_database where datname = current_database() \\gset\n",
+   "offset": 18
+  },
+  {
+   "part": "steps",
+   "index": 6,
+   "span": "\n-- save counters\nBEGIN;\n",
+   "offset": 21
+  },
+  {
+   "part": "steps",
+   "index": 7,
+   "span": "SET LOCAL stats_fetch_consistency = snapshot;\n",
+   "offset": 24
+  },
+  {
+   "part": "steps",
+   "index": 8,
+   "span": "CREATE TABLE prevstats AS\nSELECT t.seq_scan, t.seq_tup_read, t.idx_scan, t.idx_tup_fetch,\n       (b.heap_blks_read + b.heap_blks_hit) AS heap_blks,\n       (b.idx_blks_read + b.idx_blks_hit) AS idx_blks,\n       pg_stat_get_snapshot_timestamp() as snap_ts\n  FROM pg_catalog.pg_stat_user_tables AS t,\n       pg_catalog.pg_statio_user_tables AS b\n WHERE t.relname='tenk2' AND b.relname='tenk2';\n",
+   "offset": 25
+  },
+  {
+   "part": "steps",
+   "index": 9,
+   "span": "COMMIT;\n",
+   "offset": 33
+  },
+  {
+   "part": "steps",
+   "index": 10,
+   "span": "\n-- test effects of TRUNCATE on n_live_tup/n_dead_tup counters\nCREATE TABLE trunc_stats_test(id serial);\n",
+   "offset": 34
+  },
+  {
+   "part": "steps",
+   "index": 11,
+   "span": "CREATE TABLE trunc_stats_test1(id serial, stuff text);\n",
+   "offset": 37
+  },
+  {
+   "part": "steps",
+   "index": 12,
+   "span": "CREATE TABLE trunc_stats_test2(id serial);\n",
+   "offset": 38
+  },
+  {
+   "part": "steps",
+   "index": 13,
+   "span": "CREATE TABLE trunc_stats_test3(id serial, stuff text);\n",
+   "offset": 39
+  },
+  {
+   "part": "steps",
+   "index": 14,
+   "span": "CREATE TABLE trunc_stats_test4(id serial);\n",
+   "offset": 40
+  },
+  {
+   "part": "steps",
+   "index": 15,
+   "span": "\n-- check that n_live_tup is reset to 0 after truncate\nINSERT INTO trunc_stats_test DEFAULT VALUES;\n",
+   "offset": 41
+  },
+  {
+   "part": "steps",
+   "index": 16,
+   "span": "INSERT INTO trunc_stats_test DEFAULT VALUES;\n",
+   "offset": 44
+  },
+  {
+   "part": "steps",
+   "index": 17,
+   "span": "INSERT INTO trunc_stats_test DEFAULT VALUES;\n",
+   "offset": 45
+  },
+  {
+   "part": "steps",
+   "index": 18,
+   "span": "TRUNCATE trunc_stats_test;\n",
+   "offset": 46
+  },
+  {
+   "part": "steps",
+   "index": 19,
+   "span": "\n-- test involving a truncate in a transaction; 4 ins but only 1 live\nINSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+   "offset": 47
+  },
+  {
+   "part": "steps",
+   "index": 20,
+   "span": "INSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+   "offset": 50
+  },
+  {
+   "part": "steps",
+   "index": 21,
+   "span": "INSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+   "offset": 51
+  },
+  {
+   "part": "steps",
+   "index": 22,
+   "span": "UPDATE trunc_stats_test1 SET id = id + 10 WHERE id IN (1, 2);\n",
+   "offset": 52
+  },
+  {
+   "part": "steps",
+   "index": 23,
+   "span": "DELETE FROM trunc_stats_test1 WHERE id = 3;\n",
+   "offset": 53
+  },
+  {
+   "part": "steps",
+   "index": 24,
+   "span": "\nBEGIN;\n",
+   "offset": 54
+  },
+  {
+   "part": "steps",
+   "index": 25,
+   "span": "UPDATE trunc_stats_test1 SET id = id + 100;\n",
+   "offset": 56
+  },
+  {
+   "part": "steps",
+   "index": 26,
+   "span": "TRUNCATE trunc_stats_test1;\n",
+   "offset": 57
+  },
+  {
+   "part": "steps",
+   "index": 27,
+   "span": "INSERT INTO trunc_stats_test1 DEFAULT VALUES;\n",
+   "offset": 58
+  },
+  {
+   "part": "steps",
+   "index": 28,
+   "span": "COMMIT;\n",
+   "offset": 59
+  },
+  {
+   "part": "steps",
+   "index": 29,
+   "span": "\n-- use a savepoint: 1 insert, 1 live\nBEGIN;\n",
+   "offset": 60
+  },
+  {
+   "part": "steps",
+   "index": 30,
+   "span": "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+   "offset": 63
+  },
+  {
+   "part": "steps",
+   "index": 31,
+   "span": "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+   "offset": 64
+  },
+  {
+   "part": "steps",
+   "index": 32,
+   "span": "SAVEPOINT p1;\n",
+   "offset": 65
+  },
+  {
+   "part": "steps",
+   "index": 33,
+   "span": "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+   "offset": 66
+  },
+  {
+   "part": "steps",
+   "index": 34,
+   "span": "TRUNCATE trunc_stats_test2;\n",
+   "offset": 67
+  },
+  {
+   "part": "steps",
+   "index": 35,
+   "span": "INSERT INTO trunc_stats_test2 DEFAULT VALUES;\n",
+   "offset": 68
+  },
+  {
+   "part": "steps",
+   "index": 36,
+   "span": "RELEASE SAVEPOINT p1;\n",
+   "offset": 69
+  },
+  {
+   "part": "steps",
+   "index": 37,
+   "span": "COMMIT;\n",
+   "offset": 70
+  },
+  {
+   "part": "steps",
+   "index": 38,
+   "span": "\n-- rollback a savepoint: this should count 4 inserts and have 2\n-- live tuples after commit (and 2 dead ones due to aborted subxact)\nBEGIN;\n",
+   "offset": 71
+  },
+  {
+   "part": "steps",
+   "index": 39,
+   "span": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "offset": 75
+  },
+  {
+   "part": "steps",
+   "index": 40,
+   "span": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "offset": 76
+  },
+  {
+   "part": "steps",
+   "index": 41,
+   "span": "SAVEPOINT p1;\n",
+   "offset": 77
+  },
+  {
+   "part": "steps",
+   "index": 42,
+   "span": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "offset": 78
+  },
+  {
+   "part": "steps",
+   "index": 43,
+   "span": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "offset": 79
+  },
+  {
+   "part": "steps",
+   "index": 44,
+   "span": "TRUNCATE trunc_stats_test3;\n",
+   "offset": 80
+  },
+  {
+   "part": "steps",
+   "index": 45,
+   "span": "INSERT INTO trunc_stats_test3 DEFAULT VALUES;\n",
+   "offset": 81
+  },
+  {
+   "part": "steps",
+   "index": 46,
+   "span": "ROLLBACK TO SAVEPOINT p1;\n",
+   "offset": 82
+  },
+  {
+   "part": "steps",
+   "index": 47,
+   "span": "COMMIT;\n",
+   "offset": 83
+  },
+  {
+   "part": "steps",
+   "index": 48,
+   "span": "\n-- rollback a truncate: this should count 2 inserts and produce 2 dead tuples\nBEGIN;\n",
+   "offset": 84
+  },
+  {
+   "part": "steps",
+   "index": 49,
+   "span": "INSERT INTO trunc_stats_test4 DEFAULT VALUES;\n",
+   "offset": 87
+  },
+  {
+   "part": "steps",
+   "index": 50,
+   "span": "INSERT INTO trunc_stats_test4 DEFAULT VALUES;\n",
+   "offset": 88
+  },
+  {
+   "part": "steps",
+   "index": 51,
+   "span": "TRUNCATE trunc_stats_test4;\n",
+   "offset": 89
+  },
+  {
+   "part": "steps",
+   "index": 52,
+   "span": "INSERT INTO trunc_stats_test4 DEFAULT VALUES;\n",
+   "offset": 90
+  },
+  {
+   "part": "steps",
+   "index": 53,
+   "span": "ROLLBACK;\n",
+   "offset": 91
+  },
+  {
+   "part": "steps",
+   "index": 54,
+   "span": "\n-- do a seqscan\nSELECT count(*) FROM tenk2;\n",
+   "offset": 92
+  },
+  {
+   "part": "steps",
+   "index": 55,
+   "span": "-- do an indexscan\n-- make sure it is not a bitmap scan, which might skip fetching heap tuples\nSET enable_bitmapscan TO off;\n",
+   "offset": 95
+  },
+  {
+   "part": "steps",
+   "index": 56,
+   "span": "SELECT count(*) FROM tenk2 WHERE unique1 = 1;\n",
+   "offset": 98
+  },
+  {
+   "part": "steps",
+   "index": 57,
+   "span": "RESET enable_bitmapscan;\n",
+   "offset": 99
+  },
+  {
+   "part": "steps",
+   "index": 58,
+   "span": "\n-- ensure pending stats are flushed\nSELECT pg_stat_force_next_flush();\n",
+   "offset": 100
+  },
+  {
+   "part": "steps",
+   "index": 59,
+   "span": "\n-- check effects\nBEGIN;\n",
+   "offset": 103
+  },
+  {
+   "part": "steps",
+   "index": 60,
+   "span": "SET LOCAL stats_fetch_consistency = snapshot;\n",
+   "offset": 106
+  },
+  {
+   "part": "steps",
+   "index": 61,
+   "span": "\nSELECT relname, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup\n  FROM pg_stat_user_tables\n WHERE relname like 'trunc_stats_test%' order by relname;\n",
+   "offset": 107
+  },
+  {
+   "part": "steps",
+   "index": 62,
+   "span": "\nSELECT st.seq_scan >= pr.seq_scan + 1,\n       st.seq_tup_read >= pr.seq_tup_read + cl.reltuples,\n       st.idx_scan >= pr.idx_scan + 1,\n       st.idx_tup_fetch >= pr.idx_tup_fetch + 1\n  FROM pg_stat_user_tables AS st, pg_class AS cl, prevstats AS pr\n WHERE st.relname='tenk2' AND cl.relname='tenk2';\n",
+   "offset": 111
+  },
+  {
+   "part": "steps",
+   "index": 63,
+   "span": "\nSELECT st.heap_blks_read + st.heap_blks_hit >= pr.heap_blks + cl.relpages,\n       st.idx_blks_read + st.idx_blks_hit >= pr.idx_blks + 1\n  FROM pg_statio_user_tables AS st, pg_class AS cl, prevstats AS pr\n WHERE st.relname='tenk2' AND cl.relname='tenk2';\n",
+   "offset": 118
+  },
+  {
+   "part": "steps",
+   "index": 64,
+   "span": "\nSELECT pr.snap_ts < pg_stat_get_snapshot_timestamp() as snapshot_newer\nFROM prevstats AS pr;\n",
+   "offset": 123
+  },
+  {
+   "part": "steps",
+   "index": 65,
+   "span": "\nCOMMIT;\n",
+   "offset": 126
+  },
+  {
+   "part": "steps",
+   "index": 66,
+   "span": "\n----\n-- Basic tests for track_functions\n---\nCREATE FUNCTION stats_test_func1() RETURNS VOID LANGUAGE plpgsql AS $$BEGIN END;$$;\n",
+   "offset": 128
+  },
+  {
+   "part": "steps",
+   "index": 67,
+   "span": "SELECT 'stats_test_func1()'::regprocedure::oid AS stats_test_func1_oid \\gset\n",
+   "offset": 133
+  },
+  {
+   "part": "steps",
+   "index": 68,
+   "span": "CREATE FUNCTION stats_test_func2() RETURNS VOID LANGUAGE plpgsql AS $$BEGIN END;$$;\n",
+   "offset": 134
+  },
+  {
+   "part": "steps",
+   "index": 69,
+   "span": "SELECT 'stats_test_func2()'::regprocedure::oid AS stats_test_func2_oid \\gset\n",
+   "offset": 135
+  },
+  {
+   "part": "steps",
+   "index": 70,
+   "span": "\n-- test that stats are accumulated\nBEGIN;\n",
+   "offset": 136
+  },
+  {
+   "part": "steps",
+   "index": 71,
+   "span": "SET LOCAL stats_fetch_consistency = none;\n",
+   "offset": 139
+  },
+  {
+   "part": "steps",
+   "index": 72,
+   "span": "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "offset": 140
+  },
+  {
+   "part": "steps",
+   "index": 73,
+   "span": "SELECT pg_stat_get_xact_function_calls(:stats_test_func1_oid);\n",
+   "offset": 141
+  },
+  {
+   "part": "steps",
+   "index": 74,
+   "span": "SELECT stats_test_func1();\n",
+   "offset": 142
+  },
+  {
+   "part": "steps",
+   "index": 75,
+   "span": "SELECT pg_stat_get_xact_function_calls(:stats_test_func1_oid);\n",
+   "offset": 143
+  },
+  {
+   "part": "steps",
+   "index": 76,
+   "span": "SELECT stats_test_func1();\n",
+   "offset": 144
+  },
+  {
+   "part": "steps",
+   "index": 77,
+   "span": "SELECT pg_stat_get_xact_function_calls(:stats_test_func1_oid);\n",
+   "offset": 145
+  },
+  {
+   "part": "steps",
+   "index": 78,
+   "span": "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "offset": 146
+  },
+  {
+   "part": "steps",
+   "index": 79,
+   "span": "COMMIT;\n",
+   "offset": 147
+  },
+  {
+   "part": "steps",
+   "index": 80,
+   "span": "\n-- Verify that function stats are not transactional\n\n-- rolled back savepoint in committing transaction\nBEGIN;\n",
+   "offset": 148
+  },
+  {
+   "part": "steps",
+   "index": 81,
+   "span": "SELECT stats_test_func2();\n",
+   "offset": 153
+  },
+  {
+   "part": "steps",
+   "index": 82,
+   "span": "SAVEPOINT foo;\n",
+   "offset": 154
+  },
+  {
+   "part": "steps",
+   "index": 83,
+   "span": "SELECT stats_test_func2();\n",
+   "offset": 155
+  },
+  {
+   "part": "steps",
+   "index": 84,
+   "span": "ROLLBACK TO SAVEPOINT foo;\n",
+   "offset": 156
+  },
+  {
+   "part": "steps",
+   "index": 85,
+   "span": "SELECT pg_stat_get_xact_function_calls(:stats_test_func2_oid);\n",
+   "offset": 157
+  },
+  {
+   "part": "steps",
+   "index": 86,
+   "span": "SELECT stats_test_func2();\n",
+   "offset": 158
+  },
+  {
+   "part": "steps",
+   "index": 87,
+   "span": "COMMIT;\n",
+   "offset": 159
+  },
+  {
+   "part": "steps",
+   "index": 88,
+   "span": "\n-- rolled back transaction\nBEGIN;\n",
+   "offset": 160
+  },
+  {
+   "part": "steps",
+   "index": 89,
+   "span": "SELECT stats_test_func2();\n",
+   "offset": 163
+  },
+  {
+   "part": "steps",
+   "index": 90,
+   "span": "ROLLBACK;\n",
+   "offset": 164
+  },
+  {
+   "part": "steps",
+   "index": 91,
+   "span": "\nSELECT pg_stat_force_next_flush();\n",
+   "offset": 165
+  },
+  {
+   "part": "steps",
+   "index": 92,
+   "span": "\n-- check collected stats\nSELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "offset": 167
+  },
+  {
+   "part": "steps",
+   "index": 93,
+   "span": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func2_oid;\n",
+   "offset": 170
+  },
+  {
+   "part": "steps",
+   "index": 94,
+   "span": "\n\n-- check that a rolled back drop function stats leaves stats alive\nBEGIN;\n",
+   "offset": 171
+  },
+  {
+   "part": "steps",
+   "index": 95,
+   "span": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "offset": 175
+  },
+  {
+   "part": "steps",
+   "index": 96,
+   "span": "DROP FUNCTION stats_test_func1();\n",
+   "offset": 176
+  },
+  {
+   "part": "steps",
+   "index": 97,
+   "span": "-- shouldn't be visible via view\nSELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "offset": 177
+  },
+  {
+   "part": "steps",
+   "index": 98,
+   "span": "-- but still via oid access\nSELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "offset": 179
+  },
+  {
+   "part": "steps",
+   "index": 99,
+   "span": "ROLLBACK;\n",
+   "offset": 181
+  },
+  {
+   "part": "steps",
+   "index": 100,
+   "span": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "offset": 182
+  },
+  {
+   "part": "steps",
+   "index": 101,
+   "span": "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "offset": 183
+  },
+  {
+   "part": "steps",
+   "index": 102,
+   "span": "\n\n-- check that function dropped in main transaction leaves no stats behind\nBEGIN;\n",
+   "offset": 184
+  },
+  {
+   "part": "steps",
+   "index": 103,
+   "span": "DROP FUNCTION stats_test_func1();\n",
+   "offset": 188
+  },
+  {
+   "part": "steps",
+   "index": 104,
+   "span": "COMMIT;\n",
+   "offset": 189
+  },
+  {
+   "part": "steps",
+   "index": 105,
+   "span": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func1_oid;\n",
+   "offset": 190
+  },
+  {
+   "part": "steps",
+   "index": 106,
+   "span": "SELECT pg_stat_get_function_calls(:stats_test_func1_oid);\n",
+   "offset": 191
+  },
+  {
+   "part": "steps",
+   "index": 107,
+   "span": "\n-- check that function dropped in a subtransaction leaves no stats behind\nBEGIN;\n",
+   "offset": 192
+  },
+  {
+   "part": "steps",
+   "index": 108,
+   "span": "SELECT stats_test_func2();\n",
+   "offset": 195
+  },
+  {
+   "part": "steps",
+   "index": 109,
+   "span": "SAVEPOINT a;\n",
+   "offset": 196
+  },
+  {
+   "part": "steps",
+   "index": 110,
+   "span": "SELECT stats_test_func2();\n",
+   "offset": 197
+  },
+  {
+   "part": "steps",
+   "index": 111,
+   "span": "SAVEPOINT b;\n",
+   "offset": 198
+  },
+  {
+   "part": "steps",
+   "index": 112,
+   "span": "DROP FUNCTION stats_test_func2();\n",
+   "offset": 199
+  },
+  {
+   "part": "steps",
+   "index": 113,
+   "span": "COMMIT;\n",
+   "offset": 200
+  },
+  {
+   "part": "steps",
+   "index": 114,
+   "span": "SELECT funcname, calls FROM pg_stat_user_functions WHERE funcid = :stats_test_func2_oid;\n",
+   "offset": 201
+  },
+  {
+   "part": "steps",
+   "index": 115,
+   "span": "SELECT pg_stat_get_function_calls(:stats_test_func2_oid);\n",
+   "offset": 202
+  },
+  {
+   "part": "steps",
+   "index": 116,
+   "span": "\n\n-- Check that stats for relations are dropped. For that we need to access stats\n-- by oid after the DROP TABLE. Save oids.\nCREATE TABLE drop_stats_test();\n",
+   "offset": 203
+  },
+  {
+   "part": "steps",
+   "index": 117,
+   "span": "INSERT INTO drop_stats_test DEFAULT VALUES;\n",
+   "offset": 208
+  },
+  {
+   "part": "steps",
+   "index": 118,
+   "span": "SELECT 'drop_stats_test'::regclass::oid AS drop_stats_test_oid \\gset\n",
+   "offset": 209
+  },
+  {
+   "part": "steps",
+   "index": 119,
+   "span": "\nCREATE TABLE drop_stats_test_xact();\n",
+   "offset": 210
+  },
+  {
+   "part": "steps",
+   "index": 120,
+   "span": "INSERT INTO drop_stats_test_xact DEFAULT VALUES;\n",
+   "offset": 212
+  },
+  {
+   "part": "steps",
+   "index": 121,
+   "span": "SELECT 'drop_stats_test_xact'::regclass::oid AS drop_stats_test_xact_oid \\gset\n",
+   "offset": 213
+  },
+  {
+   "part": "steps",
+   "index": 122,
+   "span": "\nCREATE TABLE drop_stats_test_subxact();\n",
+   "offset": 214
+  },
+  {
+   "part": "steps",
+   "index": 123,
+   "span": "INSERT INTO drop_stats_test_subxact DEFAULT VALUES;\n",
+   "offset": 216
+  },
+  {
+   "part": "steps",
+   "index": 124,
+   "span": "SELECT 'drop_stats_test_subxact'::regclass::oid AS drop_stats_test_subxact_oid \\gset\n",
+   "offset": 217
+  },
+  {
+   "part": "steps",
+   "index": 125,
+   "span": "\nSELECT pg_stat_force_next_flush();\n",
+   "offset": 218
+  },
+  {
+   "part": "steps",
+   "index": 126,
+   "span": "\nSELECT pg_stat_get_live_tuples(:drop_stats_test_oid);\n",
+   "offset": 220
+  },
+  {
+   "part": "steps",
+   "index": 127,
+   "span": "DROP TABLE drop_stats_test;\n",
+   "offset": 222
+  },
+  {
+   "part": "steps",
+   "index": 128,
+   "span": "SELECT pg_stat_get_live_tuples(:drop_stats_test_oid);\n",
+   "offset": 223
+  },
+  {
+   "part": "steps",
+   "index": 129,
+   "span": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_oid);\n",
+   "offset": 224
+  },
+  {
+   "part": "steps",
+   "index": 130,
+   "span": "\n-- check that rollback protects against having stats dropped and that local\n-- modifications don't pose a problem\nSELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n",
+   "offset": 225
+  },
+  {
+   "part": "steps",
+   "index": 131,
+   "span": "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "offset": 229
+  },
+  {
+   "part": "steps",
+   "index": 132,
+   "span": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "offset": 230
+  },
+  {
+   "part": "steps",
+   "index": 133,
+   "span": "BEGIN;\n",
+   "offset": 231
+  },
+  {
+   "part": "steps",
+   "index": 134,
+   "span": "INSERT INTO drop_stats_test_xact DEFAULT VALUES;\n",
+   "offset": 232
+  },
+  {
+   "part": "steps",
+   "index": 135,
+   "span": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "offset": 233
+  },
+  {
+   "part": "steps",
+   "index": 136,
+   "span": "DROP TABLE drop_stats_test_xact;\n",
+   "offset": 234
+  },
+  {
+   "part": "steps",
+   "index": 137,
+   "span": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "offset": 235
+  },
+  {
+   "part": "steps",
+   "index": 138,
+   "span": "ROLLBACK;\n",
+   "offset": 236
+  },
+  {
+   "part": "steps",
+   "index": 139,
+   "span": "SELECT pg_stat_force_next_flush();\n",
+   "offset": 237
+  },
+  {
+   "part": "steps",
+   "index": 140,
+   "span": "SELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n",
+   "offset": 238
+  },
+  {
+   "part": "steps",
+   "index": 141,
+   "span": "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "offset": 239
+  },
+  {
+   "part": "steps",
+   "index": 142,
+   "span": "\n-- transactional drop\nSELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n",
+   "offset": 240
+  },
+  {
+   "part": "steps",
+   "index": 143,
+   "span": "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "offset": 243
+  },
+  {
+   "part": "steps",
+   "index": 144,
+   "span": "BEGIN;\n",
+   "offset": 244
+  },
+  {
+   "part": "steps",
+   "index": 145,
+   "span": "INSERT INTO drop_stats_test_xact DEFAULT VALUES;\n",
+   "offset": 245
+  },
+  {
+   "part": "steps",
+   "index": 146,
+   "span": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "offset": 246
+  },
+  {
+   "part": "steps",
+   "index": 147,
+   "span": "DROP TABLE drop_stats_test_xact;\n",
+   "offset": 247
+  },
+  {
+   "part": "steps",
+   "index": 148,
+   "span": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "offset": 248
+  },
+  {
+   "part": "steps",
+   "index": 149,
+   "span": "COMMIT;\n",
+   "offset": 249
+  },
+  {
+   "part": "steps",
+   "index": 150,
+   "span": "SELECT pg_stat_force_next_flush();\n",
+   "offset": 250
+  },
+  {
+   "part": "steps",
+   "index": 151,
+   "span": "SELECT pg_stat_get_live_tuples(:drop_stats_test_xact_oid);\n",
+   "offset": 251
+  },
+  {
+   "part": "steps",
+   "index": 152,
+   "span": "SELECT pg_stat_get_tuples_inserted(:drop_stats_test_xact_oid);\n",
+   "offset": 252
+  },
+  {
+   "part": "steps",
+   "index": 153,
+   "span": "\n-- savepoint rollback (2 levels)\nSELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "offset": 253
+  },
+  {
+   "part": "steps",
+   "index": 154,
+   "span": "BEGIN;\n",
+   "offset": 256
+  },
+  {
+   "part": "steps",
+   "index": 155,
+   "span": "INSERT INTO drop_stats_test_subxact DEFAULT VALUES;\n",
+   "offset": 257
+  },
+  {
+   "part": "steps",
+   "index": 156,
+   "span": "SAVEPOINT sp1;\n",
+   "offset": 258
+  },
+  {
+   "part": "steps",
+   "index": 157,
+   "span": "INSERT INTO drop_stats_test_subxact DEFAULT VALUES;\n",
+   "offset": 259
+  },
+  {
+   "part": "steps",
+   "index": 158,
+   "span": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_subxact_oid);\n",
+   "offset": 260
+  },
+  {
+   "part": "steps",
+   "index": 159,
+   "span": "SAVEPOINT sp2;\n",
+   "offset": 261
+  },
+  {
+   "part": "steps",
+   "index": 160,
+   "span": "DROP TABLE drop_stats_test_subxact;\n",
+   "offset": 262
+  },
+  {
+   "part": "steps",
+   "index": 161,
+   "span": "ROLLBACK TO SAVEPOINT sp2;\n",
+   "offset": 263
+  },
+  {
+   "part": "steps",
+   "index": 162,
+   "span": "SELECT pg_stat_get_xact_tuples_inserted(:drop_stats_test_subxact_oid);\n",
+   "offset": 264
+  },
+  {
+   "part": "steps",
+   "index": 163,
+   "span": "COMMIT;\n",
+   "offset": 265
+  },
+  {
+   "part": "steps",
+   "index": 164,
+   "span": "SELECT pg_stat_force_next_flush();\n",
+   "offset": 266
+  },
+  {
+   "part": "steps",
+   "index": 165,
+   "span": "SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "offset": 267
+  },
+  {
+   "part": "steps",
+   "index": 166,
+   "span": "\n-- savepoint rolback (1 level)\nSELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "offset": 268
+  },
+  {
+   "part": "steps",
+   "index": 167,
+   "span": "BEGIN;\n",
+   "offset": 271
+  },
+  {
+   "part": "steps",
+   "index": 168,
+   "span": "SAVEPOINT sp1;\n",
+   "offset": 272
+  },
+  {
+   "part": "steps",
+   "index": 169,
+   "span": "DROP TABLE drop_stats_test_subxact;\n",
+   "offset": 273
+  },
+  {
+   "part": "steps",
+   "index": 170,
+   "span": "SAVEPOINT sp2;\n",
+   "offset": 274
+  },
+  {
+   "part": "steps",
+   "index": 171,
+   "span": "ROLLBACK TO SAVEPOINT sp1;\n",
+   "offset": 275
+  },
+  {
+   "part": "steps",
+   "index": 172,
+   "span": "COMMIT;\n",
+   "offset": 276
+  },
+  {
+   "part": "steps",
+   "index": 173,
+   "span": "SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "offset": 277
+  },
+  {
+   "part": "steps",
+   "index": 174,
+   "span": "\n-- and now actually drop\nSELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "offset": 278
+  },
+  {
+   "part": "steps",
+   "index": 175,
+   "span": "BEGIN;\n",
+   "offset": 281
+  },
+  {
+   "part": "steps",
+   "index": 176,
+   "span": "SAVEPOINT sp1;\n",
+   "offset": 282
+  },
+  {
+   "part": "steps",
+   "index": 177,
+   "span": "DROP TABLE drop_stats_test_subxact;\n",
+   "offset": 283
+  },
+  {
+   "part": "steps",
+   "index": 178,
+   "span": "SAVEPOINT sp2;\n",
+   "offset": 284
+  },
+  {
+   "part": "steps",
+   "index": 179,
+   "span": "RELEASE SAVEPOINT sp1;\n",
+   "offset": 285
+  },
+  {
+   "part": "steps",
+   "index": 180,
+   "span": "COMMIT;\n",
+   "offset": 286
+  },
+  {
+   "part": "steps",
+   "index": 181,
+   "span": "SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);\n",
+   "offset": 287
+  },
+  {
+   "part": "steps",
+   "index": 182,
+   "span": "\nDROP TABLE trunc_stats_test, trunc_stats_test1, trunc_stats_test2, trunc_stats_test3, trunc_stats_test4;\n",
+   "offset": 288
+  },
+  {
+   "part": "steps",
+   "index": 183,
+   "span": "DROP TABLE prevstats;\n",
+   "offset": 290
+  },
+  {
+   "part": "steps",
+   "index": 184,
+   "span": "\n\n-----\n-- Test that last_seq_scan, last_idx_scan are correctly maintained\n--\n-- Perform test using a temporary table. That way autovacuum etc won't\n-- interfere. To be able to check that timestamps increase, we sleep for 100ms\n-- between tests, assuming that there aren't systems with a coarser timestamp\n-- granularity.\n-----\n\nBEGIN;\n",
+   "offset": 291
+  },
+  {
+   "part": "steps",
+   "index": 185,
+   "span": "CREATE TEMPORARY TABLE test_last_scan(idx_col int primary key, noidx_col int);\n",
+   "offset": 303
+  },
+  {
+   "part": "steps",
+   "index": 186,
+   "span": "INSERT INTO test_last_scan(idx_col, noidx_col) VALUES(1, 1);\n",
+   "offset": 304
+  },
+  {
+   "part": "steps",
+   "index": 187,
+   "span": "SELECT pg_stat_force_next_flush();\n",
+   "offset": 305
+  },
+  {
+   "part": "steps",
+   "index": 188,
+   "span": "SELECT last_seq_scan, last_idx_scan FROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "offset": 306
+  },
+  {
+   "part": "steps",
+   "index": 189,
+   "span": "COMMIT;\n",
+   "offset": 307
+  },
+  {
+   "part": "steps",
+   "index": 190,
+   "span": "\nSELECT pg_stat_reset_single_table_counters('test_last_scan'::regclass);\n",
+   "offset": 308
+  },
+  {
+   "part": "steps",
+   "index": 191,
+   "span": "SELECT seq_scan, idx_scan FROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "offset": 310
+  },
+  {
+   "part": "steps",
+   "index": 192,
+   "span": "\n-- ensure we start out with exactly one index and sequential scan\nBEGIN;\n",
+   "offset": 311
+  },
+  {
+   "part": "steps",
+   "index": 193,
+   "span": "SET LOCAL enable_seqscan TO on;\n",
+   "offset": 314
+  },
+  {
+   "part": "steps",
+   "index": 194,
+   "span": "SET LOCAL enable_indexscan TO on;\n",
+   "offset": 315
+  },
+  {
+   "part": "steps",
+   "index": 195,
+   "span": "SET LOCAL enable_bitmapscan TO off;\n",
+   "offset": 316
+  },
+  {
+   "part": "steps",
+   "index": 196,
+   "span": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n",
+   "offset": 317
+  },
+  {
+   "part": "steps",
+   "index": 197,
+   "span": "SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n",
+   "offset": 318
+  },
+  {
+   "part": "steps",
+   "index": 198,
+   "span": "SET LOCAL enable_seqscan TO off;\n",
+   "offset": 319
+  },
+  {
+   "part": "steps",
+   "index": 199,
+   "span": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "offset": 320
+  },
+  {
+   "part": "steps",
+   "index": 200,
+   "span": "SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "offset": 321
+  },
+  {
+   "part": "steps",
+   "index": 201,
+   "span": "SELECT pg_stat_force_next_flush();\n",
+   "offset": 322
+  },
+  {
+   "part": "steps",
+   "index": 202,
+   "span": "COMMIT;\n",
+   "offset": 323
+  },
+  {
+   "part": "steps",
+   "index": 203,
+   "span": "\n-- fetch timestamps from before the next test\nSELECT last_seq_scan AS test_last_seq, last_idx_scan AS test_last_idx\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass \\gset\n",
+   "offset": 324
+  },
+  {
+   "part": "steps",
+   "index": 204,
+   "span": "SELECT pg_sleep(0.1); -- assume a minimum timestamp granularity of 100ms\n",
+   "offset": 328
+  },
+  {
+   "part": "steps",
+   "index": 205,
+   "span": "\n-- cause one sequential scan\nBEGIN;\n",
+   "offset": 329
+  },
+  {
+   "part": "steps",
+   "index": 206,
+   "span": "SET LOCAL enable_seqscan TO on;\n",
+   "offset": 332
+  },
+  {
+   "part": "steps",
+   "index": 207,
+   "span": "SET LOCAL enable_indexscan TO off;\n",
+   "offset": 333
+  },
+  {
+   "part": "steps",
+   "index": 208,
+   "span": "SET LOCAL enable_bitmapscan TO off;\n",
+   "offset": 334
+  },
+  {
+   "part": "steps",
+   "index": 209,
+   "span": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n",
+   "offset": 335
+  },
+  {
+   "part": "steps",
+   "index": 210,
+   "span": "SELECT count(*) FROM test_last_scan WHERE noidx_col = 1;\n",
+   "offset": 336
+  },
+  {
+   "part": "steps",
+   "index": 211,
+   "span": "SELECT pg_stat_force_next_flush();\n",
+   "offset": 337
+  },
+  {
+   "part": "steps",
+   "index": 212,
+   "span": "COMMIT;\n",
+   "offset": 338
+  },
+  {
+   "part": "steps",
+   "index": 213,
+   "span": "-- check that just sequential scan stats were incremented\nSELECT seq_scan, :'test_last_seq' < last_seq_scan AS seq_ok, idx_scan, :'test_last_idx' = last_idx_scan AS idx_ok\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "offset": 339
+  },
+  {
+   "part": "steps",
+   "index": 214,
+   "span": "\n-- fetch timestamps from before the next test\nSELECT last_seq_scan AS test_last_seq, last_idx_scan AS test_last_idx\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass \\gset\n",
+   "offset": 342
+  },
+  {
+   "part": "steps",
+   "index": 215,
+   "span": "SELECT pg_sleep(0.1);\n",
+   "offset": 346
+  },
+  {
+   "part": "steps",
+   "index": 216,
+   "span": "\n-- cause one index scan\nBEGIN;\n",
+   "offset": 347
+  },
+  {
+   "part": "steps",
+   "index": 217,
+   "span": "SET LOCAL enable_seqscan TO off;\n",
+   "offset": 350
+  },
+  {
+   "part": "steps",
+   "index": 218,
+   "span": "SET LOCAL enable_indexscan TO on;\n",
+   "offset": 351
+  },
+  {
+   "part": "steps",
+   "index": 219,
+   "span": "SET LOCAL enable_bitmapscan TO off;\n",
+   "offset": 352
+  },
+  {
+   "part": "steps",
+   "index": 220,
+   "span": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "offset": 353
+  },
+  {
+   "part": "steps",
+   "index": 221,
+   "span": "SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "offset": 354
+  },
+  {
+   "part": "steps",
+   "index": 222,
+   "span": "SELECT pg_stat_force_next_flush();\n",
+   "offset": 355
+  },
+  {
+   "part": "steps",
+   "index": 223,
+   "span": "COMMIT;\n",
+   "offset": 356
+  },
+  {
+   "part": "steps",
+   "index": 224,
+   "span": "-- check that just index scan stats were incremented\nSELECT seq_scan, :'test_last_seq' = last_seq_scan AS seq_ok, idx_scan, :'test_last_idx' < last_idx_scan AS idx_ok\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "offset": 357
+  },
+  {
+   "part": "steps",
+   "index": 225,
+   "span": "\n-- fetch timestamps from before the next test\nSELECT last_seq_scan AS test_last_seq, last_idx_scan AS test_last_idx\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass \\gset\n",
+   "offset": 360
+  },
+  {
+   "part": "steps",
+   "index": 226,
+   "span": "SELECT pg_sleep(0.1);\n",
+   "offset": 364
+  },
+  {
+   "part": "steps",
+   "index": 227,
+   "span": "\n-- cause one bitmap index scan\nBEGIN;\n",
+   "offset": 365
+  },
+  {
+   "part": "steps",
+   "index": 228,
+   "span": "SET LOCAL enable_seqscan TO off;\n",
+   "offset": 368
+  },
+  {
+   "part": "steps",
+   "index": 229,
+   "span": "SET LOCAL enable_indexscan TO off;\n",
+   "offset": 369
+  },
+  {
+   "part": "steps",
+   "index": 230,
+   "span": "SET LOCAL enable_bitmapscan TO on;\n",
+   "offset": 370
+  },
+  {
+   "part": "steps",
+   "index": 231,
+   "span": "EXPLAIN (COSTS off) SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "offset": 371
+  },
+  {
+   "part": "steps",
+   "index": 232,
+   "span": "SELECT count(*) FROM test_last_scan WHERE idx_col = 1;\n",
+   "offset": 372
+  },
+  {
+   "part": "steps",
+   "index": 233,
+   "span": "SELECT pg_stat_force_next_flush();\n",
+   "offset": 373
+  },
+  {
+   "part": "steps",
+   "index": 234,
+   "span": "COMMIT;\n",
+   "offset": 374
+  },
+  {
+   "part": "steps",
+   "index": 235,
+   "span": "-- check that just index scan stats were incremented\nSELECT seq_scan, :'test_last_seq' = last_seq_scan AS seq_ok, idx_scan, :'test_last_idx' < last_idx_scan AS idx_ok\nFROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;\n",
+   "offset": 375
+  },
+  {
+   "part": "steps",
+   "index": 236,
+   "span": "\n\n-----\n-- Test that various stats views are being properly populated\n-----\n\n-- Test that sessions is incremented when a new session is started in pg_stat_database\nSELECT sessions AS db_stat_sessions FROM pg_stat_database WHERE datname = (SELECT current_database()) \\gset\n",
+   "offset": 378
+  },
+  {
+   "part": "steps",
+   "index": 237,
+   "span": "\\c\n",
+   "offset": 386
+  },
+  {
+   "part": "steps",
+   "index": 238,
+   "span": "SELECT pg_stat_force_next_flush();\n",
+   "offset": 387
+  },
+  {
+   "part": "steps",
+   "index": 239,
+   "span": "SELECT sessions > :db_stat_sessions FROM pg_stat_database WHERE datname = (SELECT current_database());\n",
+   "offset": 388
+  },
+  {
+   "part": "steps",
+   "index": 240,
+   "span": "\n-- Test pg_stat_bgwriter checkpointer-related stats, together with pg_stat_wal\nSELECT checkpoints_req AS rqst_ckpts_before FROM pg_stat_bgwriter \\gset\n",
+   "offset": 389
+  },
+  {
+   "part": "steps",
+   "index": 241,
+   "span": "\n-- Test pg_stat_wal (and make a temp table so our temp schema exists)\nSELECT wal_bytes AS wal_bytes_before FROM pg_stat_wal \\gset\n",
+   "offset": 392
+  },
+  {
+   "part": "steps",
+   "index": 242,
+   "span": "\nCREATE TEMP TABLE test_stats_temp AS SELECT 17;\n",
+   "offset": 395
+  },
+  {
+   "part": "steps",
+   "index": 243,
+   "span": "DROP TABLE test_stats_temp;\n",
+   "offset": 397
+  },
+  {
+   "part": "steps",
+   "index": 244,
+   "span": "\n-- Checkpoint twice: The checkpointer reports stats after reporting completion\n-- of the checkpoint. But after a second checkpoint we'll see at least the\n-- results of the first.\nCHECKPOINT;\n",
+   "offset": 398
+  },
+  {
+   "part": "steps",
+   "index": 245,
+   "span": "CHECKPOINT;\n",
+   "offset": 403
+  },
+  {
+   "part": "steps",
+   "index": 246,
+   "span": "\nSELECT checkpoints_req > :rqst_ckpts_before FROM pg_stat_bgwriter;\n",
+   "offset": 404
+  },
+  {
+   "part": "steps",
+   "index": 247,
+   "span": "SELECT wal_bytes > :wal_bytes_before FROM pg_stat_wal;\n",
+   "offset": 406
+  },
+  {
+   "part": "steps",
+   "index": 248,
+   "span": "\n-- Test pg_stat_get_backend_idset() and some allied functions.\n-- In particular, verify that their notion of backend ID matches\n-- our temp schema index.\nSELECT (current_schemas(true))[1] = ('pg_temp_' || beid::text) AS match\nFROM pg_stat_get_backend_idset() beid\nWHERE pg_stat_get_backend_pid(beid) = pg_backend_pid();\n",
+   "offset": 407
+  },
+  {
+   "part": "steps",
+   "index": 249,
+   "span": "\n-----\n-- Test that resetting stats works for reset timestamp\n-----\n\n-- Test that reset_slru with a specified SLRU works.\nSELECT stats_reset AS slru_commit_ts_reset_ts FROM pg_stat_slru WHERE name = 'CommitTs' \\gset\n",
+   "offset": 414
+  },
+  {
+   "part": "steps",
+   "index": 250,
+   "span": "SELECT stats_reset AS slru_notify_reset_ts FROM pg_stat_slru WHERE name = 'Notify' \\gset\n",
+   "offset": 421
+  },
+  {
+   "part": "steps",
+   "index": 251,
+   "span": "SELECT pg_stat_reset_slru('CommitTs');\n",
+   "offset": 422
+  },
+  {
+   "part": "steps",
+   "index": 252,
+   "span": "SELECT stats_reset > :'slru_commit_ts_reset_ts'::timestamptz FROM pg_stat_slru WHERE name = 'CommitTs';\n",
+   "offset": 423
+  },
+  {
+   "part": "steps",
+   "index": 253,
+   "span": "SELECT stats_reset AS slru_commit_ts_reset_ts FROM pg_stat_slru WHERE name = 'CommitTs' \\gset\n",
+   "offset": 424
+  },
+  {
+   "part": "steps",
+   "index": 254,
+   "span": "\n-- Test that multiple SLRUs are reset when no specific SLRU provided to reset function\nSELECT pg_stat_reset_slru(NULL);\n",
+   "offset": 425
+  },
+  {
+   "part": "steps",
+   "index": 255,
+   "span": "SELECT stats_reset > :'slru_commit_ts_reset_ts'::timestamptz FROM pg_stat_slru WHERE name = 'CommitTs';\n",
+   "offset": 428
+  },
+  {
+   "part": "steps",
+   "index": 256,
+   "span": "SELECT stats_reset > :'slru_notify_reset_ts'::timestamptz FROM pg_stat_slru WHERE name = 'Notify';\n",
+   "offset": 429
+  },
+  {
+   "part": "steps",
+   "index": 257,
+   "span": "\n-- Test that reset_shared with archiver specified as the stats type works\nSELECT stats_reset AS archiver_reset_ts FROM pg_stat_archiver \\gset\n",
+   "offset": 430
+  },
+  {
+   "part": "steps",
+   "index": 258,
+   "span": "SELECT pg_stat_reset_shared('archiver');\n",
+   "offset": 433
+  },
+  {
+   "part": "steps",
+   "index": 259,
+   "span": "SELECT stats_reset > :'archiver_reset_ts'::timestamptz FROM pg_stat_archiver;\n",
+   "offset": 434
+  },
+  {
+   "part": "steps",
+   "index": 260,
+   "span": "SELECT stats_reset AS archiver_reset_ts FROM pg_stat_archiver \\gset\n",
+   "offset": 435
+  },
+  {
+   "part": "steps",
+   "index": 261,
+   "span": "\n-- Test that reset_shared with bgwriter specified as the stats type works\nSELECT stats_reset AS bgwriter_reset_ts FROM pg_stat_bgwriter \\gset\n",
+   "offset": 436
+  },
+  {
+   "part": "steps",
+   "index": 262,
+   "span": "SELECT pg_stat_reset_shared('bgwriter');\n",
+   "offset": 439
+  },
+  {
+   "part": "steps",
+   "index": 263,
+   "span": "SELECT stats_reset > :'bgwriter_reset_ts'::timestamptz FROM pg_stat_bgwriter;\n",
+   "offset": 440
+  },
+  {
+   "part": "steps",
+   "index": 264,
+   "span": "SELECT stats_reset AS bgwriter_reset_ts FROM pg_stat_bgwriter \\gset\n",
+   "offset": 441
+  },
+  {
+   "part": "steps",
+   "index": 265,
+   "span": "\n-- Test that reset_shared with wal specified as the stats type works\nSELECT stats_reset AS wal_reset_ts FROM pg_stat_wal \\gset\n",
+   "offset": 442
+  },
+  {
+   "part": "steps",
+   "index": 266,
+   "span": "SELECT pg_stat_reset_shared('wal');\n",
+   "offset": 445
+  },
+  {
+   "part": "steps",
+   "index": 267,
+   "span": "SELECT stats_reset > :'wal_reset_ts'::timestamptz FROM pg_stat_wal;\n",
+   "offset": 446
+  },
+  {
+   "part": "steps",
+   "index": 268,
+   "span": "SELECT stats_reset AS wal_reset_ts FROM pg_stat_wal \\gset\n",
+   "offset": 447
+  },
+  {
+   "part": "steps",
+   "index": 269,
+   "span": "\n-- Test that reset_shared with no specified stats type doesn't reset anything\nSELECT pg_stat_reset_shared(NULL);\n",
+   "offset": 448
+  },
+  {
+   "part": "steps",
+   "index": 270,
+   "span": "SELECT stats_reset = :'archiver_reset_ts'::timestamptz FROM pg_stat_archiver;\n",
+   "offset": 451
+  },
+  {
+   "part": "steps",
+   "index": 271,
+   "span": "SELECT stats_reset = :'bgwriter_reset_ts'::timestamptz FROM pg_stat_bgwriter;\n",
+   "offset": 452
+  },
+  {
+   "part": "steps",
+   "index": 272,
+   "span": "SELECT stats_reset = :'wal_reset_ts'::timestamptz FROM pg_stat_wal;\n",
+   "offset": 453
+  },
+  {
+   "part": "steps",
+   "index": 273,
+   "span": "\n-- Test that reset works for pg_stat_database\n\n-- Since pg_stat_database stats_reset starts out as NULL, reset it once first so we have something to compare it to\nSELECT pg_stat_reset();\n",
+   "offset": 454
+  },
+  {
+   "part": "steps",
+   "index": 274,
+   "span": "SELECT stats_reset AS db_reset_ts FROM pg_stat_database WHERE datname = (SELECT current_database()) \\gset\n",
+   "offset": 459
+  },
+  {
+   "part": "steps",
+   "index": 275,
+   "span": "SELECT pg_stat_reset();\n",
+   "offset": 460
+  },
+  {
+   "part": "steps",
+   "index": 276,
+   "span": "SELECT stats_reset > :'db_reset_ts'::timestamptz FROM pg_stat_database WHERE datname = (SELECT current_database());\n",
+   "offset": 461
+  },
+  {
+   "part": "steps",
+   "index": 277,
+   "span": "\n\n----\n-- pg_stat_get_snapshot_timestamp behavior\n----\nBEGIN;\n",
+   "offset": 462
+  },
+  {
+   "part": "steps",
+   "index": 278,
+   "span": "SET LOCAL stats_fetch_consistency = snapshot;\n",
+   "offset": 468
+  },
+  {
+   "part": "steps",
+   "index": 279,
+   "span": "-- no snapshot yet, return NULL\nSELECT pg_stat_get_snapshot_timestamp();\n",
+   "offset": 469
+  },
+  {
+   "part": "steps",
+   "index": 280,
+   "span": "-- any attempt at accessing stats will build snapshot\nSELECT pg_stat_get_function_calls(0);\n",
+   "offset": 471
+  },
+  {
+   "part": "steps",
+   "index": 281,
+   "span": "SELECT pg_stat_get_snapshot_timestamp() >= NOW();\n",
+   "offset": 473
+  },
+  {
+   "part": "steps",
+   "index": 282,
+   "span": "-- shows NULL again after clearing\nSELECT pg_stat_clear_snapshot();\n",
+   "offset": 474
+  },
+  {
+   "part": "steps",
+   "index": 283,
+   "span": "SELECT pg_stat_get_snapshot_timestamp();\n",
+   "offset": 476
+  },
+  {
+   "part": "steps",
+   "index": 284,
+   "span": "COMMIT;\n",
+   "offset": 477
+  },
+  {
+   "part": "steps",
+   "index": 285,
+   "span": "\n----\n-- Changing stats_fetch_consistency in a transaction.\n----\nBEGIN;\n",
+   "offset": 478
+  },
+  {
+   "part": "steps",
+   "index": 286,
+   "span": "-- Stats filled under the cache mode\nSET LOCAL stats_fetch_consistency = cache;\n",
+   "offset": 483
+  },
+  {
+   "part": "steps",
+   "index": 287,
+   "span": "SELECT pg_stat_get_function_calls(0);\n",
+   "offset": 485
+  },
+  {
+   "part": "steps",
+   "index": 288,
+   "span": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "offset": 486
+  },
+  {
+   "part": "steps",
+   "index": 289,
+   "span": "-- Success in accessing pre-existing snapshot data.\nSET LOCAL stats_fetch_consistency = snapshot;\n",
+   "offset": 487
+  },
+  {
+   "part": "steps",
+   "index": 290,
+   "span": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "offset": 489
+  },
+  {
+   "part": "steps",
+   "index": 291,
+   "span": "SELECT pg_stat_get_function_calls(0);\n",
+   "offset": 490
+  },
+  {
+   "part": "steps",
+   "index": 292,
+   "span": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "offset": 491
+  },
+  {
+   "part": "steps",
+   "index": 293,
+   "span": "-- Snapshot cleared.\nSET LOCAL stats_fetch_consistency = none;\n",
+   "offset": 492
+  },
+  {
+   "part": "steps",
+   "index": 294,
+   "span": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "offset": 494
+  },
+  {
+   "part": "steps",
+   "index": 295,
+   "span": "SELECT pg_stat_get_function_calls(0);\n",
+   "offset": 495
+  },
+  {
+   "part": "steps",
+   "index": 296,
+   "span": "SELECT pg_stat_get_snapshot_timestamp() IS NOT NULL AS snapshot_ok;\n",
+   "offset": 496
+  },
+  {
+   "part": "steps",
+   "index": 297,
+   "span": "ROLLBACK;\n",
+   "offset": 497
+  }
+ ],
+ "notes": "{\"claim_layout\": \"v3\", \"copy_without_data\": [], \"database\": \"regression\", \"expected_choice\": \"only expected file\", \"expected_file\": \"src/test/regress/expected/stats.out\", \"first_judged_line\": 478, \"judged_steps\": [285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297], \"other_test_files\": [], \"runner_guard\": \"ok\", \"selection_sha256\": \"76d71eb116064bbadb2e645b39d04a7e1b33bb3f89d7635c10ce9ee9c82fbe4d\", \"session_flags\": [\"psql_variable\", \"set\", \"temp_object\"], \"setup_files\": [], \"steps_lines\": [1, 497], \"test_file\": \"src/test/regress/sql/stats.sql\", \"unechoed_steps\": []}"
+}
