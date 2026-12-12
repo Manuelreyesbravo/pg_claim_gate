@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """E3 part C: the 14 E2 direct bisects that ended BOUNDS_INVALID, run again with the opt-in
 lower bound further back (bisect --lo-back, round r30d).

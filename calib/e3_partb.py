@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """E3 part B (results/e3/preregistration-b.md): the r30b rule on the 26 recorded E2
 direct-bisect cases, from their final states, plus the P-B2 ancestry check of each
