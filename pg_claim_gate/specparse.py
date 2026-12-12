@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Isolation specs on the host: parse, check, render with a nonce, split and judge the output.
 

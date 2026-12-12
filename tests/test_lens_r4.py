@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Regression tests for the r4/e2 lens findings (integration round 2). Pure: no build, no
 cluster, no sandbox, no git. Observations are the real K1 verdict rows that test_bisect's

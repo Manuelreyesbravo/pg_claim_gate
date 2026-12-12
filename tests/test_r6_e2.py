@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Round r6/e2: the round-6 sync (SYNC-R6-1), WP3 M2 (run_isolation) and WP4 (Profile.BUILD).
 
 SYNC-R6-1 round 6 made 'full' provenance mean "the reproducer IS the harness's extraction".

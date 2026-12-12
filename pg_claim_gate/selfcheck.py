@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """The kits' in-sandbox preflight items (round 8). Shared by hard-run/afuera.sh (E1) and
 hard-run-e2/noche-a.sh (E2):

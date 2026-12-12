@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Campaign scheduler (design-e2 9.2-9.7). L0: it decides what to build and check next; the
 executor it is given builds (L1, builds.acquire_sha) and runs checks (L2, verify.measure).

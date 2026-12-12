@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Copy the specparse fixtures out of the PostgreSQL origin, read-only (git ls-tree / git show).
 

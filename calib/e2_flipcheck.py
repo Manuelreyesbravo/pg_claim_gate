@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r25: the flip check of every generated probe mutant (registered before any run).
 
   e2_flipcheck.py write  --out <dir> [--grid-cache DIR] [--only ID..]  the campaign

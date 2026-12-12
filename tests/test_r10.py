@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round 10 (hard/r10/fix-r10.md): every test here FAILS (or errors) on the round-9 copy
 (hard/r10/r9-before) and passes after, except the R9-V4 test, which covers round-9 code and

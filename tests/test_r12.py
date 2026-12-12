@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round 12 (hard/r12/fix-r12.md, D12-CAPFACT): who blames the gate's cap rests on facts the
 reporter cannot write. Every test marked "fails before" FAILS (or errors) on hard/r11/e1/tree

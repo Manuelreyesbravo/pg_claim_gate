@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Oracles: pure functions from (claim, RunResult) to an outcome. Rules: contract.md section 2.
 

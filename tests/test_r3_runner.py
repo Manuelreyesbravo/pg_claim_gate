@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round-3 runner rows (hardening-e1.md: X01 X02 X04 X06 X07 X13 X16 X20 X21).
 

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round 11 (hard/r11/fix-r11-e1.md): the round-10 verifier's findings. Every test marked
 "fails before" FAILS (or errors) on freeze-e1.1f and passes after; the rest are controls or

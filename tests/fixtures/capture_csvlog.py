@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Capture a real csvlog (verbose) from a throwaway cluster: a RAISE LOG that quotes a crash
 line, a self pg_terminate_backend, a RAISE with ERRCODE 22012, a real 1/0, and a real backend
 SIGSEGV sent by this script (restart_after_crash=off, so the postmaster exits).

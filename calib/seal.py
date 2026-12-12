@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Stage seal gate: a stage is sealed only when every required capability negative ran and
 passed and the results text is the rendering of the results files.

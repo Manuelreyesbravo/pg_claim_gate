@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r17j (e2-status.md section 29): nights A 20261114T104324Z and 20261116T013600Z passed
 every suite step, then the negatives step failed one test,

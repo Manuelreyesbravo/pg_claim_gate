@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """k3patch2 (round r29e, decisions 3 and 4 of r27): the design 8.9 negative patch set as claim
 files with patches[], on the same bases as k1patch2.

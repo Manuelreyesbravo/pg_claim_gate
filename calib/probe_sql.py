@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Error probes for generated claims that PostgreSQL cannot fold at plan time (round r25).
 
 A constant subexpression is evaluated by the planner, so `CASE WHEN cond THEN 1/0 ELSE 1 END`

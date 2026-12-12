@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round 11 (hard/r11/setup-caphit.patch, from the E2 agent): a cap hit in the setup phase.
 

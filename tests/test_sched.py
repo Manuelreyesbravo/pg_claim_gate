@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Tests for pg_claim_gate.sched and calib/e2_run.py (WP8, design-e2 9.2-9.7). Pure: no build,
 no cluster, no sandbox. The fake executor replays real per-build verdict entries

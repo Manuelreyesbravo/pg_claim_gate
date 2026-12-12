@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Round-3 integrator, second pass: the attack findings on the round-3 tree.
 
 * LAYER tests (seccomp + Landlock applied alone, tests.test_r3_sandbox.in_child) for the

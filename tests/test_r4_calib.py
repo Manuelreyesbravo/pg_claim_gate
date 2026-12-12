@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 4, calib package: the WRONG figure of the round-3 audit (kerror not-in-K1
 recall 4/19 printed 0.210: a rate stored at 4 places printed again at 3), D4-K3 (the explicit
 --calib-unsourced-ok flag, recorded everywhere, refused for truth sets; a provenance-forgery

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """End-to-end tests of run.py + runner_inner.py against a real install.
 Run: python3 -m unittest tests.test_runner   (PCG_TEST_PGBIN=<bindir>, default ~/pg19/bin)"""
 import json

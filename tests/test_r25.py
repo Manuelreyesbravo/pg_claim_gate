@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r25: probe mutants the planner cannot fold, and the flip check that proves they flip.
 
 Night C 20261125T035357Z: the twelve K3e2 steering mutants raised 22012 on every major from

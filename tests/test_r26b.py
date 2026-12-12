@@ -1,4 +1,5 @@
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r26b: the blame flip-check smoke pilot accepts the boundary outcome of decision 2,
 checked on the results.json the real smoke test of 2026-11-26 wrote (captured, not invented)."""
 import copy

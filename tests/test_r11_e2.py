@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round 11, E2 only (hard/r11/fix-r11-e2.md, item 1): isolationtester rc 96.
 

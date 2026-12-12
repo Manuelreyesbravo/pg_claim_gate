@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Night C campaign writers (round r22; design-e2 7.3, 7.4, 8.5; e2-nights night C/D).
 

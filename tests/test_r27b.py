@@ -1,4 +1,5 @@
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r27b: R1's 7-branch matrix pinned to E1's tips (decision 2 of hard/r27/decisiones-p7.md),
 checked against E1's own matrix (tests/fixtures/r27b/k1e1-matrix.json, captured from
 hard/calib/k1e1/results.json)."""

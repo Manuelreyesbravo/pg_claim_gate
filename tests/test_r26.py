@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r26: Manu's decisions of 2026-11-26 (hard/r26/decisiones-p7.md), registered before
 night E.
 

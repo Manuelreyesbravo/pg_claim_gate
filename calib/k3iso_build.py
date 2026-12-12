@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo <manuelreyesbravo@gmail.com>
 """K3-iso (design-e2 8.6; round r29c, approved by Manu 2026-12-07): the negative control of
 the isolation row, registered before any of its runs.

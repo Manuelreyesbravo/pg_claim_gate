@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round 15 tests that need the E2 tree (isolation specs and isolation claims). Moved here from
 tests/test_r15.py in round 16 (hard/r16/fix-r16.md): on the E1 tree they could only skip, and

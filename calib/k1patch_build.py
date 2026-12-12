@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """K1-patch (design 8.8): every E1 fixed_by CONFIRMED case, F's own diff applied to F^.
 

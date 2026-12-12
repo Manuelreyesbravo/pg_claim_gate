@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 4, provenance package (D4-PROV; rows R31, R3-F7). Provenance covers every
 reporter-written element of a claim: each setup/step statement (the differential q/q1/q2 name
 steps), the isolation spec, each setting, oracle.settings_a/b, and the expected output

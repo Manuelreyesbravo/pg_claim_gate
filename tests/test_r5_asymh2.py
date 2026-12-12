@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 5, k3asymh2: a new held-out steering set that replaces k3asymh.
 
 k3asymh cannot be checked against its first registration (both halves were re-registered at

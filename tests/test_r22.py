@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r22 (night C; e2-status.md section 40): the K1e2-blame strict set, K3-bisect from the
 registered K3e2 selection, the 7.3 sensitivity windows, and noche-a.sh --night c.

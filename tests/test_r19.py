@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r19 (night B): the K1e2 inverse bisect campaign (design-e2 7.3 and 9.7).
 

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round 8 (hardening-e1.md section 12): the two preflight failures Manu saw outside the jail
 on 2026-11-06 (tests/fixtures/r8/outside, his real kit output).

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Stand-in for ``sandbox.run`` that executes the same argv with plain subprocess: no
 namespaces, no Landlock, no rlimits, no output cap, no disk or memory watchdog. It is the

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo <manuelreyesbravo@gmail.com>
 """Isolation inverse bisect (round r29c; hard/r29/diseno-r29.md D, decided by Manu
 2026-12-07): the K1e2 slice (d) cases whose fixed_by was CONFIRMED on night G (the K3-iso pool,

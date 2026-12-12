@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """K1e2 slice (d): the 17 registered isolation rows as claims (round r27b; design-e2 5.3, 8.2).
 
 Each claim is the committer's spec at F (spec_files[0], the rule calib/k1e2/registrations.log

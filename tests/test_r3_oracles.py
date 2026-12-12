@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Round 3 of the E1 hardening, oracles package: rows R06, A04, X05, X10, X15, X18, X19 and the
 lead decision D-H25 (hardening-e1.md). Run: python3 -m unittest tests.test_r3_oracles
 

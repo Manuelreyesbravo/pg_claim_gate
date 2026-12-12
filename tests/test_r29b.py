@@ -1,4 +1,5 @@
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r29b: the bisect rerun (calib/e2_rerun.py, design-e2 8.4), K1e2 set B's registration
 rule (calib/k1_build.py k1e2b) and night I (noche-a.sh --night i). The rerun is checked on three
 real jobs of night B 20261207T000425Z (FOUND, BOUNDS_INVALID, AMBIGUOUS), captured with their

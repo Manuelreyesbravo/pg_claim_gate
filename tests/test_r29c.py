@@ -1,4 +1,5 @@
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r29c: night J (noche-a.sh --night j) and the fixes night I and night H asked for.
 
 Night I (20261208T051853Z) refused its 16 re-search jobs: e2_run needs the registered

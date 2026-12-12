@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Bisect engine (design-e2 4.3, reconciled in e2-status 3.4). Pure: no git, no builds, no runs.
 

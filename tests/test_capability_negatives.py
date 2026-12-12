@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Capability negatives: each capability's own test suite must PASS on the current package and
 FAIL on a copy with that capability taken away (calib/negatives: variant.py, mutants.py).
 The repository is never edited; variants live under $PCG_HOME/neg/variants/.
@@ -464,8 +464,8 @@ class TrackedSources(unittest.TestCase):
             self.assertTrue(ign[p], f"{p} is tracked (runs and caches must not be)")
         with open(os.path.join(ROOT, "LICENSE")) as f:
             head = f.read(400)
-        self.assertIn("Apache License", head)
-        self.assertIn("Version 2.0", head)
+        self.assertIn("PostgreSQL License", head)
+        self.assertIn("Manuel Reyes Bravo", head)
 
     def test_seal_refuses_not_run(self):
         sys.path.insert(0, os.path.join(ROOT, "calib"))

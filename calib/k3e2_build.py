@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """K3e2 negative sets (design 8.5 K3-bisect, 8.6 K3-iso, 8.9 K3-patch).
 

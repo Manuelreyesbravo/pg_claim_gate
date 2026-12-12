@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Each mutant takes one capability away from a copy of the package (variant.py). Patches are
 exact text replacements that must apply exactly once, so a mutant never silently becomes a

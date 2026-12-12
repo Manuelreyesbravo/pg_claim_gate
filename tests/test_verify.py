@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Tests for verify.py, verdict.py and cli.py.
 
 Unit tests use fake builds and fake runs (RunResult objects built in place). The integration

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r17k (e2-status.md section 30): the K1 oracle negative lost runs with "runner wrote no
 result" (night stamps 20261114T104324Z 24/36 not evaluable, 20261116T013600Z 1/36,
