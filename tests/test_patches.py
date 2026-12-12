@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Tests for pg_claim_gate.patches (design-e2 6.1, 6.2, 6.4, 6.7, 6.8).
 

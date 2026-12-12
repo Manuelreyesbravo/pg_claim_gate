@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """A tokenizer for report SQL that follows PostgreSQL's own lexers (round 13, NEW-R12-2).
 

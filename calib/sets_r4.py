@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round-4 calibration strata, each pre-registered before any run (calib/registry.py).
 

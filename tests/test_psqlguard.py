@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """psql meta-command allowlist. Run: python3 -m unittest tests.test_psqlguard"""
 import os
 import sys

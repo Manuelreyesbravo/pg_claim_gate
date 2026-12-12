@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Round r7/e2: the round-7 sync (E1.1 round 7, NEW-PROV-2) on the E2 claim layouts.
 
 Round 7 compares the WHOLE oracle with one the harness's case builders derive for

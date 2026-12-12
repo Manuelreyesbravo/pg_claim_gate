@@ -1,4 +1,5 @@
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r27 (decision 1): a cross_version claim that pins its expected outputs to commit shas
 (oracle.expect_by_branch) is decided on the builds labelled with exactly those shas. Checked on
 the registered k2v2 claims (calib/k2v2/claims, captured from the real set), not invented ones."""

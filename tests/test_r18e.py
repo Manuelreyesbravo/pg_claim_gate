@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r18e: the anchor is sent with \\g, and a step inside a psql pipeline has no anchor of
 its own (e2-status.md section 36).

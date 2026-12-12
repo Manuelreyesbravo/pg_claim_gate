@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r18 (e2-status.md section 32; hard/r18/design-v3.md): claim layout v3 and pg_regress
 fidelity, after night A's false positive tp-34740b90bc12 (two judged EXPLAIN plans needed an

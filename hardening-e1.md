@@ -278,7 +278,8 @@ refuted. Tests are named `file::test`; details of each fix follow the table.
 - R23 (k1_build.py:1118, selection.json strata). Add stratum-weighted recall/precision
   (weights = eligible stratum share of 269) with a stratified interval next to the raw ones.
 - R36 (.gitignore:45, e1/verificado.sha256). Add `!/calib/negatives/` (sources only); add
-  LICENSE (Apache-2.0, root; outside the package list, flagged to the lead); the E2 seal script
+  LICENSE (Apache-2.0, root; outside the package list, flagged to the lead) (relicensed under the
+  PostgreSQL License on 2026-12-11; see NOTICE); the E2 seal script
   refuses to seal while a required negative is NOT RUN. Test: `git check-ignore` (local) says
   calib/negatives/capabilities.py is not ignored.
 

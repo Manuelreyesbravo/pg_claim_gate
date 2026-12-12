@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo <manuelreyesbravo@gmail.com>
 """K3-iso runner (design-e2 8.6; round r29c): the 28 registered false isolation claims of
 calib/k3iso at fixed_by and fixed_by^ (10 reps, the isolation default), with the flags of the

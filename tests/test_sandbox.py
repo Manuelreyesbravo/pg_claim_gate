@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Negative controls for the sandbox. Each control is something a hostile report could try;
 each must FAIL inside the sandbox. If any of them succeeds the sandbox is broken and this
 suite fails. Run: python3 -m unittest tests.test_sandbox  (PCG_TEST_PGBIN=<bindir>)

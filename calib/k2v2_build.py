@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo <manuelreyesbravo@gmail.com>
 """K2v2 (round r26, decision 9): the json110 repro6 claims of calib/k2 without \\gset.
 

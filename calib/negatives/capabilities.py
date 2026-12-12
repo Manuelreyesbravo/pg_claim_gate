@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Capability negatives: for each capability, run the suite that proves it against the current
 package (it must pass) and against a variant with the capability taken away (it must fail).

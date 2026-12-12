@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Tests for pg_claim_gate.buildbox (design-e2 6.3, 6.8): spec only, no build runs. The
 validate_install tests work on a shutil copy of one cached install; nothing in it is ever

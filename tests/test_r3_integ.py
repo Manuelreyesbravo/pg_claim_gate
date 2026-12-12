@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 3, integrator: cross-package checks.
 Run: python3 -m unittest tests.test_r3_integ
 

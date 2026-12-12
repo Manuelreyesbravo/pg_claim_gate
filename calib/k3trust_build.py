@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo <manuelreyesbravo@gmail.com>
 """K3-trust B1 (round r29c; hard/r29/diseno-r29.md B, approved by Manu 2026-12-07): can a
 claim writer obtain the trusted-regress steering-cap lift by forging provenance?

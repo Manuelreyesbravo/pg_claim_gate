@@ -1,4 +1,5 @@
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r29d: night K (noche-a.sh --night k) and the root guard night J asked for.
 
 Night J (20261208T160027Z) measured nothing on kcrashiso: 6/6 INCONCLUSIVE(superuser report).

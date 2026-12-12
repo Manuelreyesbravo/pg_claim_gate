@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Tests for calib/k3_build.py: each mutation changes exactly what its class says, and every
 mutant is a schema-valid claim."""

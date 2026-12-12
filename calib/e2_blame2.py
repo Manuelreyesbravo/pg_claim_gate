@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Register K1e2-blame2 from a read blame flip check (round r27; decision 2 of round r26).
 
 The rule was registered before night E ran (hard/r26/decisiones-p7.md, decision 2):

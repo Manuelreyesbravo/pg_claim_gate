@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r18b (e2-status.md section 33): night 20261119T210338Z passed SMOKE and closed G1 on
 K1OracleNegative.test_each_mutant_changes_k1_numbers_on_at_least_5_cases: oracle_ignores_judged

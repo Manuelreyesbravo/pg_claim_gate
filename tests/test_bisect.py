@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Tests for pg_claim_gate.bisect (WP7, design-e2 4.3-4.6). Pure: no build, no run.
 

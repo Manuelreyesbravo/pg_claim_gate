@@ -1,4 +1,5 @@
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r29a: night H (noche-a.sh --night h) runs the registered K3-forge (44) and kcrash (47)
 sets through kset_run on this tree; its smoke test runs one case of each. The pilot's verdict is
 checked on two real kset_run case directories captured from night E 20261126T073713Z

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo <manuelreyesbravo@gmail.com>
 """K2v2 equivalence (round r26, decision 9): the sent json110 script (with \\gset) and its K2v2
 rewrite, run by plain psql on one install, each in a fresh database of one throwaway cluster,

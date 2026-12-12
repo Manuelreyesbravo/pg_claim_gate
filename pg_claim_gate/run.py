@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Host side of one sandboxed run: prepare the run directory, call sandbox.run with the
 trusted runner, parse result.json into a RunResult and attach the server-log evidence.

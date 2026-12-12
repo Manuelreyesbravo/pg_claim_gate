@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 # Executed by the unittest driver (PCG_NEG_PRELOAD) with ROOT = the variant root.
 import importlib.util

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo <manuelreyesbravo@gmail.com>
 """K3-direct (round r29c; hard/r29/diseno-r29.md A, approved by Manu 2026-12-07): the false
 claim control of the direct bisect (blame.bisect), registered before any of its runs.

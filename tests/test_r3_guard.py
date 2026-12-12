@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 3, guard package (rows R28/H04, D-H25, X21, A03, A14).
 Run: python3 -m unittest tests.test_r3_guard
 

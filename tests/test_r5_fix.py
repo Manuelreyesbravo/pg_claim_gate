@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 5: the round-4 verifier's blockers, closed at the root.
 
 F1 span order: the harness locates every provenance span in the source file itself, in

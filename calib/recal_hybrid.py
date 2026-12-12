@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """The HYBRID recalibration report of the E1 sets (K1-56, K3-116, the 6-case matrix), generated.
 

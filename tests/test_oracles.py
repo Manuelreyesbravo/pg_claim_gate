@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Oracles: unit tests on real captured log lines + positive/negative end-to-end cases.
 Run: python3 -m unittest tests.test_oracles   (PCG_TEST_PGBIN=<bindir>, default ~/pg19/bin)
 

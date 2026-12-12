@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """How tests/fixtures/r17l/k1e2-twopoint-5 was made (run once; kept for review).
 

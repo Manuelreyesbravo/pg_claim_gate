@@ -71,4 +71,7 @@ on, and what it changes.
 
 ## License
 
-Apache License 2.0. Copyright 2026 Manuel Reyes Bravo.
+PostgreSQL License. Copyright 2026 Manuel Reyes Bravo. See LICENSE.
+Up to commit fef5955 (2026-12-10) the repository was published under the Apache License 2.0;
+from the next commit on, all of it, sealed records included, is under the PostgreSQL License
+(see NOTICE).

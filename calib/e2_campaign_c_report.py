@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """E2 calibration reports of night C (round r23): the 7.3 sensitivity and K1e2-blame (7.4).
 

@@ -1,4 +1,5 @@
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """Round r27d: the smoke test's K1e2 slice (d) criterion (e2_pilots.k1e2iso_verdict) on the two
 real smoke verdicts of night G (tests/fixtures/r27d, captured from hard/e2-smoke/20261201T211856Z
 and 20261206T074831Z pilots/k1e2iso/run/verdict.json) and on mutations of them."""

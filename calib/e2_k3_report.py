@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """K3e2 K3-bisect report (design-e2 8.5; round r24), written and frozen before any K3e2 run.
 

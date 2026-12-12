@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """k1patch2 (round r29e, decision 3 of r27): the 44 K1-patch cases as claim files with patches[].
 

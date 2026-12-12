@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Round-3 sandbox controls: native code that needs no file (D-X12), host memory held by the
 run's tmpfs (H14), the podman command, and the mount-layer rows that need a host where
 mount(2) works.

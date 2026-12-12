@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Isolation spec parser (WP6). Run: python3 -m unittest tests.test_specparse
 
 Every spec and expected file is a fixture copied by tests/fixtures/specparse/capture.py with

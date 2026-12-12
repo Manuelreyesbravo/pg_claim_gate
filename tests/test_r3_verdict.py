@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 3, verdict and calibration package: R21/A16 (no favourable default in a
 results text; the recalibration reports generated), R31 (provenance absent in the headline;
 calibration sets refuse such claims), R32 (an unusable verdict key gives an unsigned verdict,

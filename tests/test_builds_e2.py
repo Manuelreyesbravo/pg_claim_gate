@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """E2 build layer (design-e2 section 3, e2-status 3.1/5.1): acquire_sha, keep-lists under D2,
 the negative build cache, Install.isolationtester / pg_major, the patches refusal, the tree

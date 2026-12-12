@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r29e: the patch lanes wired end to end (design-e2 6, hard/r29e/diseno-r29e.md).
 

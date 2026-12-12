@@ -1,6 +1,6 @@
 # K1 oracle negative: disclosure for selection 7a1832fa0e79
 
-Author: Manuel Reyes Bravo <manuelreyesbravo@gmail.com>. License: Apache 2.0.
+Author: Manuel Reyes Bravo <manuelreyesbravo@gmail.com>. License: PostgreSQL License.
 
 The selection `calib/negatives/k1_selection.json` (sha256 7a1832fa0e79..., 36 of the 56 K1
 cases, created 2026-11-05 by `k1_oracle.py select`) is pre-registered and is not changed after

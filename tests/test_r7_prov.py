@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 7: the round-6 verifier's NEW-PROV-2 and the n1x calibration label.
 
 H1 'full' provenance compares the WHOLE oracle object as well as the whole reproducer: the

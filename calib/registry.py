@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Pre-registration of calibration sets: a selection.json and an append-only registrations.log,
 written BEFORE any run of the set.

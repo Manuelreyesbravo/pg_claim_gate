@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Tests for calib/k1_build.py: psql splitting, expected-block alignment, the schema
 validator, sampling, and the five hand-checked commits compared with ``git show``."""

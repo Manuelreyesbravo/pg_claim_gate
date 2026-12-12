@@ -2,7 +2,8 @@
 
 Read first: `contract.md` (the law), `claim.schema.json`, `pg_claim_gate/sandbox.py` (done, 13/13
 negative controls in `tests/test_sandbox.py`; do not weaken it). Python 3.15 stdlib only, no pip.
-Everything published is English, Apache-2.0, never names internal tools. Lines <= 100 columns.
+Everything published is English, PostgreSQL License, never names internal tools.
+Lines <= 100 columns.
 
 ## Measured facts you must not re-learn the hard way
 

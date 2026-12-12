@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round 9: the first run of the suite outside the agent jail (stamp 20261106T172218Z, host
 NoNewPrivs=0, Landlock ABI 10, kernel 7.2.13) and its root cause.

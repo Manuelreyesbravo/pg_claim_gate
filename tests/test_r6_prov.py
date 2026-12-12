@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 6: the round-5 verifier's NEW-PROV-1 and the P3 superuser exemption.
 
 G1 'full' provenance means the reproducer IS the harness's own extraction of the committer

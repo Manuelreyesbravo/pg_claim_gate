@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r17i (e2-status.md section 28): night A 20261110T160405Z passed its preflight and every
 suite step (rc 0), then gate.suite closed G1 on two lines nobody had seen in a round:

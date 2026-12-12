@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r18d: the steps session's anchor is an empty query, and a step that re-sends psql's
 previous query has no anchor of its own (e2-status.md section 35).

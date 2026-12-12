@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Licensed under the Apache License, Version 2.0. Author: Manuel Reyes Bravo
+# SPDX-License-Identifier: PostgreSQL
+# Copyright 2026 Manuel Reyes Bravo
 """K1e2 slice (d): the 17 isolation claims at F^ and F, N=10 (round r27b; design-e2 8.2).
 
   k1e2iso_run.py verify                       the registered claims are the files

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Content-addressed PostgreSQL installs: (sha, flags) -> inst/<sha12>-<flags8>.
 

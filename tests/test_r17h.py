@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Round r17h (e2-status.md section 27): why s2.patched-build ended `make install` rc 2 on night A
 20261110T044639Z, and a smoke test to run before the next night.

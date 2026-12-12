@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """Run each WP7 mutant (mutants.json, shape {capability, what, swaps: {file: [old, new]}},
 replace-once) on a copy of the tree and report which tests fail. A mutant whose tests all pass

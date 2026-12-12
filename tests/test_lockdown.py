@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Negative controls for the exec lockdown: a report step running as superuser must not be able
 to run a shell, forge the crash oracle, or learn the step-marker nonce. Each control must fail
 inside; a positive control proves the steps ran at all.

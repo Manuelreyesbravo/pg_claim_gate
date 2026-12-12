@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """The E2 night-A pilots (design-e2 13 night A; 9.4, 9.6, 3.1, 5). Out of the jail only: every
 subcommand but `plan` builds or copies trees. Each writes one JSON record (--out) and exits

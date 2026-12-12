@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 """Hardening round 5, refreeze for the out-of-jail kit.
 
 The kit ran k3forge and k3steer without --calib-unsourced-ok. Every claim of both sets has

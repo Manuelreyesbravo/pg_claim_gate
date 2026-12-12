@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: PostgreSQL
 # Copyright 2026 Manuel Reyes Bravo
 """E2 after the E1.1 round-5 sync (hard/r5/e2): what the merge and the WP10 wiring left open.
 
