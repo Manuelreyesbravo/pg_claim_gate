@@ -1039,6 +1039,9 @@ def _bisect_obj(res: dict, key: str) -> dict:
         out["first_fixed_commit"] = sha if st == "FOUND" else None
     if st == "FLIPS_AT":
         out["flips_at"] = sha
+    if st == "PRESENT_SINCE":
+        # r30b: the first commit where the claim runs, never a first bad commit
+        out["present_since"] = sha
     return out
 
 

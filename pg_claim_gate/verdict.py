@@ -1117,6 +1117,8 @@ def render_md(doc: dict) -> str:
             L.append(f"- {k} bisect ({b.get('direction')}, uncalibrated outside K1e2): "
                      f"**{b.get('status')}**" + (f" at `{f['sha'][:12]}` {f.get('subject', '')}"
                                                  if f.get("sha") else "")
+                     + (" (the first commit where the claim can run; the behaviour may be "
+                        "older)" if b.get("status") == "PRESENT_SINCE" else "")
                      + f"; {b.get('steps_used')} of {b.get('cap')} probes, "
                      f"{b.get('builds_used')} fresh builds"
                      + ("; steering_risk" if b.get("steering_risk") else ""))
@@ -1513,7 +1515,7 @@ def _rerun_bisects(old: dict, plan) -> dict:
         k = p["key"]
         src = cvm.get(k) or {}
         out[k] = {x: src[x] for x in ("bisect", "first_bad_commit", "first_fixed_commit",
-                                      "flips_at") if x in src}
+                                      "flips_at", "present_since") if x in src}
     return out
 
 

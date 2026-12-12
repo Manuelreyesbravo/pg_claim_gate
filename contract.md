@@ -527,6 +527,14 @@ for that build and, inside a bisect, a skip (exit 125).
   verdict carries the provenance suffix in its headline (`provenance: partial`) and is
   admissible for internal use only. Nothing in this section means that `CONFIRMED` implies
   `full` provenance.
+- **bisect** (the `bisect` object of blame or fixed_upstream, from `check --bisect auto` or the
+  `bisect` command; schema `pg_claim_gate/bisect/v2`): `FOUND` (X^ observed old, X observed
+  new; blame gets `first_bad_commit` X), `FLIPS_AT` (the same, capped by P6; `flips_at` X),
+  `PRESENT_SINCE` (direct only: X^ observed `feature_absent` and X observed new, so X is the
+  first commit where the claim can run; the behaviour is present from X on and may be older;
+  `present_since` X and never `first_bad_commit`), `AMBIGUOUS`, `BUDGET`, `BOUNDS_INVALID`,
+  `STOPPED` or `ABORTED`. A `bisect/v1` document (E1, E2) has no `PRESENT_SINCE`: a feature
+  boundary there is `FOUND` with `boundary: "feature"`, and a rerun replays it under that rule.
 - **branches**: `confirmed` (claimed affected and reproduced), `claimed_but_not_reproduced`,
   `reproduced_but_not_claimed` (an under-declared backpatch range),
   `claimed_unaffected_but_reproduced`.

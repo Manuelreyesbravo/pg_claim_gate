@@ -229,10 +229,11 @@ class Engine(unittest.TestCase):
             self.assertEqual((res["status"], res["first"]["idx"]), ("FOUND", t))
 
     def test_direct_fa_old_side_flagged(self):
-        # FA all the way to the transition: the last old observation is FA
+        # FA all the way to the transition: the last old observation is FA; round r30b: a
+        # feature boundary is PRESENT_SINCE (bisect/v2), never FOUND
         res, _ = go("direct", 0, 1024, monotone("direct", 700, fa_below=700))
         self.assertEqual((res["status"], res["first"]["idx"], res["boundary"]),
-                         ("FOUND", 700, "feature"))
+                         ("PRESENT_SINCE", 700, "feature"))
         # NR between the feature and the transition: strict
         res, _ = go("direct", 0, 1024, monotone("direct", 700, fa_below=300))
         self.assertEqual((res["status"], res["first"]["idx"], res["boundary"]),

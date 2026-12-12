@@ -23,6 +23,10 @@ sections before quoting a number. In short:
 - Inverse bisect (find the commit where a committed fix's own test starts passing): EXACT 81 of
   88 on the registered set and 107 of 110 on a second, disjoint set; no case named a wrong commit.
   A bisect result means "behaviour flips at X", not "X introduced the bug".
+- Direct bisect (where the behaviour starts): it names X only when X^ was observed without the
+  behaviour. When the claim cannot run before X (the feature it uses is newer), the answer is
+  `PRESENT_SINCE` X: present from X on, possibly older (since `bisect/v2`; the E2 direct-bisect
+  figures in the table were measured under the earlier rule, which reported such an X as found).
 - Two-point check (bug present at the fix's parent, gone at the fix) on 141 fixes no one had
   looked at: precision 124/125, recall 124/141. This is with the committer's own test and expected
   output as the oracle; it does not transfer to claims without one.

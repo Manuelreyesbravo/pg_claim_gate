@@ -28,6 +28,13 @@ stop; INFRA is retried once and then aborts; the cap counts every distinct probe
 not, endpoints and skips included. A FOUND on a claim the steering policy caps
 (psqlguard.steering_policy(...)["cap"]) is reported as FLIPS_AT with steering_risk (P6).
 
+Round r30b (schema bisect/v2): a direct bisect whose transition has a feature boundary (the last
+old observation was FA: the claim cannot run at X^) is PRESENT_SINCE, never FOUND. X is the
+first commit where the claim can run and the behaviour is there from X on; it may be older,
+and X is not named as the commit that introduced it. In E2 (bisect/v1) these were FOUND with
+boundary "feature": 6 of 8 named a commit that adds the feature the test uses, thousands of
+commits after the cited one. A v1 document replays under the v1 rule (no PRESENT_SINCE).
+
 trusted_regress is recorded from the caller's argument (the command line) only; rerun_plan
 refuses (claim_refused) a document that was run trusted when the rerun's own flag is absent.
 """
@@ -39,7 +46,9 @@ from dataclasses import dataclass, field
 from . import psqlguard
 
 OBS = ("R", "NR", "FA", "SKIP", "FLAKY", "INFRA", "RES", "REFUSED")
-BISECT_SCHEMA = "pg_claim_gate/bisect/v1"
+BISECT_SCHEMA = "pg_claim_gate/bisect/v2"       # r30b: PRESENT_SINCE at a feature boundary
+BISECT_SCHEMA_V1 = "pg_claim_gate/bisect/v1"    # E1/E2: FOUND with boundary "feature"
+ACCEPTED_BISECT_SCHEMAS = (BISECT_SCHEMA_V1, BISECT_SCHEMA)
 VERDICT_SCHEMA_V0 = "pg_claim_gate/verdict/v0"
 VERDICT_SCHEMA_V1 = "pg_claim_gate/verdict/v1"
 ACCEPTED_VERDICT_SCHEMAS = (VERDICT_SCHEMA_V0, VERDICT_SCHEMA_V1)
@@ -124,7 +133,9 @@ class BisectJob:
 
     def __init__(self, spec: BisectSpec, grid, *, claim_sha256: str = "",
                  steering=(), trusted_regress: bool = False, flavor: str = "cassert",
-                 subject_of=None, id: str = ""):
+                 subject_of=None, id: str = "", present_since: bool = True):
+        if present_since is not True and present_since is not False:
+            raise ValueError("present_since must be a bool")
         if trusted_regress is not True and trusted_regress is not False:
             raise ValueError("trusted_regress must be a bool from the command line")
         self.spec, self.grid = spec, grid
@@ -134,6 +145,7 @@ class BisectJob:
         self.steering = [str(s) for s in (steering or ())][:10]
         self.policy = psqlguard.steering_policy(self.steering, trusted_regress=trusted_regress)
         self.subject_of = subject_of
+        self.present_since = present_since      # False only to replay a bisect/v1 document
         self.lo, self.hi = spec.lo, spec.hi
         self.lo_obs = None
         self.phase = "lo"
@@ -341,6 +353,11 @@ class BisectJob:
             self._stop("FLIPS_AT", "steering_risk",
                        "the outcome flips here, but the reproducer may steer on the build ("
                        + "; ".join(self.steering)[:200] + ")")
+        elif self.boundary == "feature" and self.present_since:
+            self._stop("PRESENT_SINCE", "feature_boundary",
+                       f"{self.grid.at(first)[:12]} is the first commit where the claim runs and "
+                       f"it is observed new there; {self.grid.at(first - 1)[:12]} has the "
+                       "feature absent: present since then, possibly older")
         else:
             self._stop("FOUND", "", f"{self.grid.at(first - 1)[:12]} observed old, "
                                     f"{self.grid.at(first)[:12]} observed new")
@@ -362,7 +379,8 @@ class BisectJob:
         def pt(i):
             return None if i is None else {"sha": g.at(i), "idx": i}
         return {
-            "schema": BISECT_SCHEMA, "status": self.status, "reason": self.reason,
+            "schema": BISECT_SCHEMA if self.present_since else BISECT_SCHEMA_V1,
+            "status": self.status, "reason": self.reason,
             "direction": s.direction, "cap": s.cap, "bound_moves": s.bound_moves,
             "reps": s.reps, "steps_used": len(self.seen), "builds_used": self.builds_used,
             "steering_risk": bool(self.policy["steering_risk"]), "steering": self.steering,
@@ -460,7 +478,7 @@ def _ref_from_step(st: dict) -> dict:
                         "install_digest": st["install_digest"]}}
 
 
-_REPLAY_KEYS = ("status", "reason", "direction", "cap", "bound_moves", "reps", "steps_used",
+_REPLAY_KEYS = ("schema", "status", "reason", "direction", "cap", "bound_moves", "reps", "steps_used",
                 "builds_used", "steering_risk", "steering", "trusted_regress", "boundary",
                 "range", "skipped", "grid", "window", "at", "bounds_obs")
 
@@ -477,11 +495,14 @@ def replay_consistent(result: dict, grid=None) -> bool:
             g = grid
         else:
             g = _StepGrid(result)
+        if result.get("schema") not in ACCEPTED_BISECT_SCHEMAS:
+            return False
         w = result["window"]
         spec = BisectSpec(result["direction"], w["lo_idx"], w["hi_idx"], cap=result["cap"],
                           bound_moves=result.get("bound_moves", 2), reps=result.get("reps", 3))
         job = BisectJob(spec, g, steering=result.get("steering") or (),
-                        trusted_regress=result["trusted_regress"])
+                        trusted_regress=result["trusted_regress"],
+                        present_since=result["schema"] == BISECT_SCHEMA)
         for st in result["steps"]:
             n = job.need()
             if n is None or n.idx != st["idx"] or n.sha != st["sha"]:
