@@ -128,7 +128,8 @@ def build_jobs(camp: dict, claims: dict, *, trusted_regress: bool, grid=None,
             hi = grid.idx(_sha40(j.get("hi"), f"job {jid} hi"))
             spec = bisect.BisectSpec(direction=j.get("direction"), lo=lo, hi=hi,
                                      cap=int(j.get("cap", bisect.CAP_DEFAULT)),
-                                     bound_moves=int(j.get("bound_moves", 2)), reps=reps)
+                                     bound_moves=int(j.get("bound_moves", 2)), reps=reps,
+                                     lo_back=int(j.get("lo_back", 0)))
             out.append(bisect.BisectJob(spec, grid, claim_sha256=csha,
                                         steering=verify.steering_flags(claims[csha]),
                                         trusted_regress=bisect.steering_trusted(

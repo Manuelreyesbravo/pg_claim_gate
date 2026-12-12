@@ -46,3 +46,28 @@ owns this file and rewrites it for the release.
   steps from the spec. verify.validate_claim enforces at least one step for kind sql and cluster.
 - Isolation interface (WP6): Spec.permutations keeps blocker annotations
   (tuple of PermStep), and compare() takes the spec; see specparse.py.
+
+## E3 (round r30, 2026-12-11): bisect bound, Hou recheck, new direct-bisect set
+
+- r30a (buildbox): the regress SPI modules are installed only when their source is in the tree.
+  master dropped contrib/spi/refint in 5e90e0914cf, so every patched master build ended
+  build_failed (a false DOES_NOT_BUILD on Hou's patch). The log of a failed patched build is now
+  kept next to the untrusted tree (`<key>.failed.build.log`); before, it was kept only with
+  out_dir, so the real path lost it. Tests: tests/test_r30a.py.
+- r30b (bisect/v2): a direct bisect whose last old observation is feature_absent is
+  PRESENT_SINCE (reason feature_boundary), never FOUND; the verdict gets `present_since`, not
+  first_bad_commit. bisect/v1 documents (E1, E2) replay under the v1 rule, and a campaign
+  without `bisect_schema` runs under v1. The rule was fixed after reading 6 E2 cases; part D is
+  the new set measured under it. Tests: tests/test_r30b.py, tests/test_r30c.py.
+- r30b, part B: the rule applied to the 26 recorded E2 final states (not an engine replay: the
+  per-probe observations are in the frozen tree). results/e3/partb, preregistered in
+  results/e3/preregistration-b.md before the recomputation.
+- r30c, part D: 18 eligible cases, not the brief's ~40. Universe: 589 Reported-by commits since
+  2023 touching the K1 test paths; 362 of them are already in a calib/**/*.json file (E1/E2) and
+  are left out; 162 v3 claims remain, 18 of them blame-eligible (the K1e2 strict rule). No top-up
+  (D1). Preregistered in results/e3/preregistration-d.md.
+- r30d (lo_back): `bisect --lo-back N`, off by default, direct only. CAP_DEFAULT (16) and
+  MAX_WINDOW (16384) are unchanged; the part C jobs ask for cap 24 because each move back is one
+  more probe (4 moves + 2 endpoints + at most 14 midpoints = 20 <= 24). A gallop is bounded by
+  the grid's first commit (d747dc85aec5, 2023), so an older behaviour stays BOUNDS_INVALID
+  (reason lo_back). Tests: tests/test_r30d.py.

@@ -8,7 +8,7 @@
     pg_claim_gate rerun verdict.json [--out DIR] [--trusted-regress] [--patch-backend local]
                         [--no-negative-cache]
     pg_claim_gate bisect claim.json --direction inverse|direct --good REF --bad REF
-                        [--max-steps 16] [--grid-root R] [--grid-tip R] [--out DIR]
+                        [--max-steps 16] [--lo-back N] [--grid-root R] [--grid-tip R] [--out DIR]
                         [--trusted-regress] [--reps N]
     pg_claim_gate bisect-step --claim c.json --direction inverse|direct [--sha REF]
     pg_claim_gate matrix [claim.json] [--branches ..]     resolve the build list, build nothing
@@ -99,7 +99,8 @@ def _cmd_rerun(a) -> int:
 def _cmd_bisect(a) -> int:
     opts = verify.Options(reps=a.reps, flavor=a.flavor, build_timeout_s=a.build_timeout,
                           log=None if a.quiet else _log, trusted_regress=a.trusted_regress,
-                          bisect_cap=a.max_steps, grid_root=a.grid_root or "",
+                          bisect_cap=a.max_steps, bisect_lo_back=a.lo_back,
+                          grid_root=a.grid_root or "",
                           grid_tip=a.grid_tip or "",
                           negative_cache=not a.no_negative_cache)
     try:
@@ -226,6 +227,9 @@ def main(argv=None) -> int:
     bi.add_argument("--good", required=True)
     bi.add_argument("--bad", required=True)
     bi.add_argument("--max-steps", type=int, default=16)
+    bi.add_argument("--lo-back", type=int, default=0,
+                    help="direct only: when the good ref reproduces, gallop it back up to N "
+                         "times (default 0: off; each move is one more probe)")
     bi.add_argument("--out")
     st = sub.add_parser("bisect-step", help="one git-bisect-run step (exit 0/1/125/128)")
     st.add_argument("--claim", required=True)
@@ -261,6 +265,10 @@ def main(argv=None) -> int:
         p.error("--reps must be between 1 and 50")
     if a.cmd == "bisect" and not 2 <= a.max_steps <= 64:
         p.error("--max-steps must be between 2 and 64")
+    if a.cmd == "bisect" and not 0 <= a.lo_back <= 16:
+        p.error("--lo-back must be between 0 and 16")
+    if a.cmd == "bisect" and a.lo_back and a.direction != "direct":
+        p.error("--lo-back is for --direction direct")
     if a.cmd == "bisect-step":
         try:
             return _cmd_bisect_step(a)

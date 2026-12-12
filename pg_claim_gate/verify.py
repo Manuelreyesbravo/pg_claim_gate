@@ -413,6 +413,7 @@ class Options:
     regress_assets: bool | None = None   # None: the builds default; bisect probes pass mode
     bisect: str = "off"                  # check --bisect auto|off (direct bisect on WRONG)
     bisect_cap: int = bisect_mod.CAP_DEFAULT
+    bisect_lo_back: int = 0              # bisect --lo-back N (direct only; off by default)
     grid_root: str = ""                  # "" = REGISTERED_GRID_ROOT
     grid_tip: str = ""                   # "" = the measured master tip (check), hi ref (bisect)
     grid: object = None                  # a grid.Grid (tests, or one the CLI loaded)
@@ -1105,7 +1106,8 @@ def bisect_request(claim: dict, opts: Options, *, direction: str, good: str, bad
     lo, hi = bisect_mod.window_from_refs(grid, direction, good=good, bad=bad, resolve=resolve)
     kind = (claim.get("reproducer") or {}).get("kind", "sql")
     spec = bisect_mod.BisectSpec(direction, lo, hi, cap=opts.bisect_cap,
-                                 reps=opts.reps or REPS.get(kind, 3))
+                                 reps=opts.reps or REPS.get(kind, 3),
+                                 lo_back=opts.bisect_lo_back if direction == "direct" else 0)
     m = Measured()
     cache: dict = {}
     t0 = time.monotonic()

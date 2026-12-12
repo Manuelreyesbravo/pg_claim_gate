@@ -535,6 +535,13 @@ for that build and, inside a bisect, a skip (exit 125).
   `present_since` X and never `first_bad_commit`), `AMBIGUOUS`, `BUDGET`, `BOUNDS_INVALID`,
   `STOPPED` or `ABORTED`. A `bisect/v1` document (E1, E2) has no `PRESENT_SINCE`: a feature
   boundary there is `FOUND` with `boundary: "feature"`, and a rerun replays it under that rule.
+  `bisect --lo-back N` (direct only; default 0, off): when the good ref reproduces, that ref
+  becomes the new side and the good side moves back by a step that doubles (the first step is
+  the window; never past the grid's first commit, never wider than 16384 commits), at most N
+  times; each move is one more probe and counts against `--max-steps`. Out of moves it is
+  `BOUNDS_INVALID` (reason `lo_back`). A result that used it records `lo_back` and each move
+  in `window.moves` (side `lo_back`); a default result has no `lo_back` key. `check --bisect
+  auto` does not use it.
 - **branches**: `confirmed` (claimed affected and reproduced), `claimed_but_not_reproduced`,
   `reproduced_but_not_claimed` (an under-declared backpatch range),
   `claimed_unaffected_but_reproduced`.

@@ -116,16 +116,19 @@ class BisectSpec:
     bound_moves: int = 2
     reps: int = 3
     max_window: int = MAX_WINDOW
+    lo_back: int = 0               # direct only, off by default: gallop the old bound back
 
     def __post_init__(self):
         if self.direction not in ("inverse", "direct"):
             raise ValueError("BisectSpec.direction must be inverse or direct")
-        for name in ("lo", "hi", "cap", "bound_moves", "reps", "max_window"):
+        for name in ("lo", "hi", "cap", "bound_moves", "reps", "max_window", "lo_back"):
             _int(getattr(self, name), name)
         if not 0 <= self.lo < self.hi:
             raise ValueError("BisectSpec: 0 <= lo < hi required")
         if self.cap < 2 or self.bound_moves < 0 or not 1 <= self.reps <= 50:
             raise ValueError("BisectSpec: cap >= 2, bound_moves >= 0, reps 1..50")
+        if not 0 <= self.lo_back <= 16 or (self.lo_back and self.direction != "direct"):
+            raise ValueError("BisectSpec: lo_back 0..16, and only for a direct bisect")
 
 
 class BisectJob:
@@ -154,7 +157,8 @@ class BisectJob:
         self.infra: dict[int, int] = {}
         self.retry: int | None = None
         self.moves: list[dict] = []
-        self.moves_used = {"lo": 0, "hi": 0}
+        self.moves_used = {"lo": 0, "hi": 0, "lo_back": 0}
+        self.back_step = spec.hi - spec.lo      # lo_back: the next step back doubles this
         self.skipped: list[int] = []
         self.steps: list[dict] = []
         self.builds_used = 0
@@ -283,6 +287,8 @@ class BisectJob:
             if (obs == "R") if inverse else obs in ("NR", "FA"):
                 self.lo_obs = obs
                 self.phase = "hi"
+            elif obs == "R" and self.spec.lo_back:
+                self._back(obs)
             else:
                 self._move("lo", obs)
             return
@@ -321,6 +327,27 @@ class BisectJob:
             self.lo = mid
         else:
             self.hi = mid
+
+    def _back(self, obs: str) -> None:
+        """lo_back (direct, opt-in): the old bound reproduces, so the behaviour is older than the
+        window. That bound becomes the new side (it is observed R) and the old bound gallops
+        back by a step that doubles each move (never past index 0, never a window wider than
+        max_window). Out of moves, or at index 0, it stops BOUNDS_INVALID as without lo_back."""
+        used = self.moves_used["lo_back"]
+        if used >= self.spec.lo_back or self.lo == 0:
+            self._stop("BOUNDS_INVALID", "lo_back",
+                       f"lo observed {obs} after {used} moves back"
+                       + (" (at the grid's first index)" if self.lo == 0 else ""), self.lo)
+            self.bounds_obs = obs
+            return
+        step = self.back_step if used == 0 else min(2 * self.back_step, self.spec.max_window)
+        step = max(1, min(step, self.spec.max_window))
+        frm, to = self.lo, max(0, self.lo - step)
+        self.back_step = step
+        self.moves.append({"side": "lo_back", "from_idx": frm, "to_idx": to, "obs": obs,
+                           "from_sha": self.grid.at(frm), "to_sha": self.grid.at(to)})
+        self.moves_used["lo_back"] += 1
+        self.hi, self.lo = frm, to
 
     def _contradictions(self, first: int) -> list[int]:
         """Recorded decisive observations that a transition at `first` does not explain: an
@@ -396,7 +423,9 @@ class BisectJob:
                        "lo_sha": g.at(self.range[0]), "hi_sha": g.at(self.range[1])}),
             "steps": [dict(x) for x in self.steps],
             "skipped": [g.at(i) for i in self.skipped],
-            "why": self.why}
+            "why": self.why,
+            # recorded only when used: a default result stays the one E1/E2 recorded
+            **({"lo_back": s.lo_back} if s.lo_back else {})}
 
 
 def window_from_refs(grid, direction: str, *, good: str, bad: str,
@@ -478,9 +507,9 @@ def _ref_from_step(st: dict) -> dict:
                         "install_digest": st["install_digest"]}}
 
 
-_REPLAY_KEYS = ("schema", "status", "reason", "direction", "cap", "bound_moves", "reps", "steps_used",
-                "builds_used", "steering_risk", "steering", "trusted_regress", "boundary",
-                "range", "skipped", "grid", "window", "at", "bounds_obs")
+_REPLAY_KEYS = ("schema", "status", "reason", "direction", "cap", "bound_moves", "reps",
+                "steps_used", "builds_used", "steering_risk", "steering", "trusted_regress",
+                "boundary", "range", "skipped", "grid", "window", "at", "bounds_obs")
 
 
 def replay_consistent(result: dict, grid=None) -> bool:
@@ -499,7 +528,8 @@ def replay_consistent(result: dict, grid=None) -> bool:
             return False
         w = result["window"]
         spec = BisectSpec(result["direction"], w["lo_idx"], w["hi_idx"], cap=result["cap"],
-                          bound_moves=result.get("bound_moves", 2), reps=result.get("reps", 3))
+                          bound_moves=result.get("bound_moves", 2), reps=result.get("reps", 3),
+                          lo_back=result.get("lo_back", 0))
         job = BisectJob(spec, g, steering=result.get("steering") or (),
                         trusted_regress=result["trusted_regress"],
                         present_since=result["schema"] == BISECT_SCHEMA)
@@ -516,7 +546,8 @@ def replay_consistent(result: dict, grid=None) -> bool:
         if job.need() is not None:
             return False
         new = job.result()
-        if any(new[k] != result.get(k) for k in _REPLAY_KEYS):
+        if any(new[k] != result.get(k) for k in _REPLAY_KEYS) or (
+                new.get("lo_back", 0) != result.get("lo_back", 0)):
             return False
         a, b = new["first"], result.get("first")
         if (a is None) != (b is None) or (a is not None and (a["sha"], a["idx"]) != (

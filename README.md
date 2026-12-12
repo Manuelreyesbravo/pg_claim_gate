@@ -27,6 +27,8 @@ sections before quoting a number. In short:
   behaviour. When the claim cannot run before X (the feature it uses is newer), the answer is
   `PRESENT_SINCE` X: present from X on, possibly older (since `bisect/v2`; the E2 direct-bisect
   figures in the table were measured under the earlier rule, which reported such an X as found).
+  When the good ref already shows the behaviour, `bisect --lo-back N` (off by default) looks
+  further back, one more probe per move; raise `--max-steps` to match.
 - Two-point check (bug present at the fix's parent, gone at the fix) on 141 fixes no one had
   looked at: precision 124/125, recall 124/141. This is with the committer's own test and expected
   output as the oracle; it does not transfer to claims without one.

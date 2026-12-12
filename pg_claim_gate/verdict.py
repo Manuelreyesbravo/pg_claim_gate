@@ -1326,7 +1326,7 @@ def bisect_doc(claim_path: str, opts: "verify.Options", *, direction: str, good:
                                    **kw)
     doc = make_doc(claim, raw, m, opts, claim_path=claim_path, bisects=bis)
     doc["bisect_request"] = {"direction": direction, "good": good, "bad": bad,
-                             "cap": opts.bisect_cap,
+                             "cap": opts.bisect_cap, "lo_back": opts.bisect_lo_back,
                              "grid_root": opts.grid_root or verify.REGISTERED_GRID_ROOT,
                              "grid_tip": opts.grid_tip or "",
                              "calibrated": False}
